@@ -1,176 +1,171 @@
-import { useState } from 'react';
+import React, { useState } from 'react';
 import {
-  Cable,
   Check,
   Copy,
+  Eye,
   RefreshCw,
   Terminal,
   Usb,
+  Wrench,
   X,
 } from 'lucide-react';
 
 interface BridgeSetupOverlayProps {
-  bridgeUrl: string;
-  isProbing: boolean;
+  apiBaseUrl: string;
   lastError: string | null;
-  onRetryConnection: () => void;
+  isProbing: boolean;
+  onRetry: () => void;
+  onEnterPreview: () => void;
   onDismiss: () => void;
 }
 
-const BOOTSTRAP_CMD = 'chmod +x setup_and_run.sh && ./setup_and_run.sh';
+const SETUP_COMMAND = 'chmod +x setup_and_run.sh && ./setup_and_run.sh';
 
-export function BridgeSetupOverlay({
-  bridgeUrl,
-  isProbing,
+export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
+  apiBaseUrl,
   lastError,
-  onRetryConnection,
+  isProbing,
+  onRetry,
+  onEnterPreview,
   onDismiss,
-}: BridgeSetupOverlayProps) {
+}) => {
   const [copied, setCopied] = useState(false);
 
-  const handleCopyCommand = async () => {
+  const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(BOOTSTRAP_CMD);
+      await navigator.clipboard.writeText(SETUP_COMMAND);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard fallback ignored if blocked by sandbox
+      // Clipboard API may be restricted
     }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#06090E]/85 backdrop-blur-xs p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="bridge-setup-title"
-    >
-      <div className="w-full max-w-2xl bg-[#131922] border border-[#1E293B] rounded-lg overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#070A0F]/85 backdrop-blur-sm p-4">
+      <div className="w-full max-w-2xl rounded-lg border border-slate-800 bg-[#0D121A] shadow-2xl">
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-[#1E293B]">
+        <div className="flex items-start justify-between border-b border-slate-800 px-6 py-4">
           <div>
-            <p className="text-xs font-mono text-[#F59E0B] mb-1">
-              ● Local macOS Bridge Unreachable · {bridgeUrl}
-            </p>
-            <h2
-              id="bridge-setup-title"
-              className="text-xl font-semibold text-[#F1F5F9] tracking-tight"
-            >
+            <div className="flex items-center gap-2 text-xs font-mono text-amber-400">
+              <span>Local macOS Bridge Unreachable</span>
+              <span className="text-slate-700">·</span>
+              <span className="text-slate-400">{apiBaseUrl}</span>
+            </div>
+            <h2 className="mt-1 text-lg font-semibold text-slate-100">
               Connect Local macOS Hardware Bridge
             </h2>
           </div>
           <button
             type="button"
             onClick={onDismiss}
-            className="p-2 text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#1E293B]/60 rounded-md transition-colors shrink-0"
-            aria-label="Dismiss setup overlay"
+            className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200 transition-colors"
+            aria-label="Close setup overlay"
           >
-            <X className="w-4 h-4" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Body */}
         <div className="px-6 py-5 space-y-5">
-          <p className="text-sm text-[#CBD5E1] leading-relaxed">
-            This workbench communicates directly with your Mac&apos;s USB-C ports,{' '}
-            <span className="font-mono text-[#F1F5F9]">macvdmtool</span>,{' '}
-            <span className="font-mono text-[#F1F5F9]">cfgutil</span>,{' '}
-            <span className="font-mono text-[#F1F5F9]">idevicerestore</span>, and{' '}
-            <span className="font-mono text-[#F1F5F9]">/dev/cu.debug-console</span>{' '}
-            through a local Python FastAPI daemon running on port{' '}
-            <span className="font-mono text-[#F1F5F9]">8765</span>.
+          <p className="text-sm leading-relaxed text-slate-300">
+            This workbench talks directly to your Mac’s USB-C ports,{' '}
+            <code className="text-slate-100">macvdmtool</code>,{' '}
+            <code className="text-slate-100">cfgutil -v</code>,{' '}
+            <code className="text-slate-100">irecovery</code>, and{' '}
+            <code className="text-slate-100">/dev/cu.debug-console</code> via the local FastAPI daemon on port{' '}
+            <code className="text-slate-100">8765</code>.
           </p>
 
-          {/* Step 1: One-click command */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs text-[#94A3B8]">
-              <span className="font-medium text-[#E2E8F0]">
-                1. Export project to macOS and run the zero-touch bootstrapper
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-200">
+                1. Export project to macOS and run the automated bootstrapper
               </span>
-              <span className="font-mono">macOS arm64 / x86_64</span>
+              <span className="font-mono text-slate-500">macOS arm64 / x86_64</span>
             </div>
-            <div className="flex items-center justify-between gap-3 px-4 py-3 bg-[#0A0E14] border border-[#1E293B] rounded-md">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Terminal className="w-4 h-4 text-[#3B82F6] shrink-0" />
-                <code className="text-sm font-mono text-[#F1F5F9] truncate">
-                  {BOOTSTRAP_CMD}
+            <div className="flex items-center justify-between gap-3 rounded-md border border-slate-800 bg-[#070A0F] px-3.5 py-2.5">
+              <div className="flex items-center gap-2.5 overflow-x-auto">
+                <Terminal className="h-4 w-4 shrink-0 text-blue-400" />
+                <code className="font-mono text-xs text-slate-100 whitespace-nowrap">
+                  {SETUP_COMMAND}
                 </code>
               </div>
               <button
                 type="button"
-                onClick={handleCopyCommand}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#E2E8F0] bg-[#1E293B] hover:bg-[#2A374C] rounded transition-colors whitespace-nowrap shrink-0"
+                onClick={() => void handleCopy()}
+                className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-[#111822] px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
               >
                 {copied ? (
                   <>
-                    <Check className="w-3.5 h-3.5 text-[#10B981]" />
-                    Copied
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    <span className="text-emerald-400">Copied</span>
                   </>
                 ) : (
                   <>
-                    <Copy className="w-3.5 h-3.5" />
-                    Copy
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>Copy</span>
                   </>
                 )}
               </button>
             </div>
-            <p className="text-xs text-[#94A3B8]">
-              Installs Homebrew, libimobiledevice, libirecovery, idevicerestore, compiles{' '}
-              <span className="font-mono text-[#CBD5E1]">AsahiLinux/macvdmtool</span>, sets up{' '}
-              <span className="font-mono text-[#CBD5E1]">./ipsw_cache</span> and{' '}
-              <span className="font-mono text-[#CBD5E1]">./device_db</span>, and launches both services.
+            <p className="text-xs text-slate-500">
+              Installs Homebrew, libimobiledevice, libirecovery, compiles AsahiLinux/macvdmtool, creates{' '}
+              <code className="text-slate-400">./ipsw_cache</code> &amp;{' '}
+              <code className="text-slate-400">./device_db</code>, and launches both services on localhost.
             </p>
           </div>
 
-          {/* Step 2: Physical bench checklist */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-[#1E293B]">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#E2E8F0]">
-                <Cable className="w-3.5 h-3.5 text-[#3B82F6]" />
-                SuperSpeed USB-C Data Cable
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="rounded-md border border-slate-800 bg-[#090D14] p-3.5">
+              <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
+                <Usb className="h-4 w-4 text-blue-400 shrink-0" />
+                <span>SuperSpeed USB-C Data Cable</span>
               </div>
-              <p className="text-xs text-[#94A3B8] leading-relaxed">
-                Use a USB 3.x (5–10 Gbps) or passive Thunderbolt 3/4 cable. Apple&apos;s white USB-C charging cable lacks SBU/SuperSpeed lines for VDM and 1.2V UART serial.
+              <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                Use a USB 3.x (5–10 Gbps) or passive Thunderbolt 3/4 cable. Apple’s white 2.0 charging cable lacks SBU1/SBU2 UART lines.
               </p>
             </div>
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#E2E8F0]">
-                <Usb className="w-3.5 h-3.5 text-[#10B981]" />
-                Designated Target DFU Port
+            <div className="rounded-md border border-slate-800 bg-[#090D14] p-3.5">
+              <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
+                <Wrench className="h-4 w-4 text-emerald-400 shrink-0" />
+                <span>Designated DFU Receptacle</span>
               </div>
-              <p className="text-xs text-[#94A3B8] leading-relaxed">
-                Connect directly to the target Mac&apos;s DFU port (left rear port next to hinge/MagSafe on Apple Silicon MacBooks; left front on Intel T2).
+              <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                Left-rear port beside MagSafe on Apple Silicon MacBooks; left-front port closest to trackpad on Intel T2 MacBooks.
               </p>
             </div>
           </div>
 
           {lastError && (
-            <p className="text-xs font-mono text-[#94A3B8] pt-2 border-t border-[#1E293B]">
+            <div className="border-t border-slate-800/80 pt-3 font-mono text-xs text-slate-500">
               Last probe: {lastError}
-            </p>
+            </div>
           )}
         </div>
 
-        {/* Footer actions */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 bg-[#0F141C] border-t border-[#1E293B]">
+        {/* Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 bg-[#090D14] px-6 py-4 rounded-b-lg">
           <button
             type="button"
-            onClick={onDismiss}
-            className="px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:text-white border border-[#1E293B] hover:border-[#334155] rounded-md transition-colors whitespace-nowrap shrink-0"
+            onClick={onEnterPreview}
+            className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-[#111822] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 hover:bg-slate-800 whitespace-nowrap shrink-0"
           >
-            Dismiss &amp; Inspect Workbench UI
+            <Eye className="h-3.5 w-3.5 text-blue-400" />
+            <span>Explore Interactive Lab Preview</span>
           </button>
+
           <button
             type="button"
-            onClick={onRetryConnection}
+            onClick={onRetry}
             disabled={isProbing}
-            className="flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap shrink-0"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isProbing ? 'animate-spin' : ''}`} />
-            {isProbing ? 'Probing 127.0.0.1:8765...' : 'Retry Bridge Connection'}
+            <RefreshCw className={`h-3.5 w-3.5 ${isProbing ? 'animate-spin' : ''}`} />
+            <span>{isProbing ? 'Probing Localhost:8765...' : 'Retry Bridge Connection'}</span>
           </button>
         </div>
       </div>
     </div>
   );
-}
+};

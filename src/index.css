@@ -5,19 +5,22 @@
   --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  --color-obsidian: #0A0E14;
-  --color-panel: #131922;
-  --color-panel-alt: #0F141C;
+  --color-obsidian: #070A0F;
+  --color-surface: #0D121A;
+  --color-panel: #111822;
+  --color-panel-alt: #0B1017;
   --color-hairline: #1E293B;
 }
 
 @layer base {
   html,
   body {
-    background-color: #0A0E14;
+    background-color: #070A0F;
     color: #F1F5F9;
     font-family: var(--font-sans);
     letter-spacing: 0.005em;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   h1,
@@ -35,25 +38,64 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #3B82F6;
+    outline-offset: 2px;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
+/* Precision engineering schematic grid background (subtle, flat) */
+.schematic-grid {
+  background-color: #090D14;
+  background-image:
+    linear-gradient(to right, rgba(30, 41, 59, 0.28) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(30, 41, 59, 0.28) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Subtle signal flow animation for active USB-C data path */
+@keyframes busSignalFlow {
+  0% {
+    stroke-dashoffset: 24;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.signal-flow-line {
+  stroke-dasharray: 6 6;
+  animation: busSignalFlow 1.25s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .signal-flow-line {
+    animation: none;
+  }
+}
+
 /* Crisp hardware workbench scrollbars */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0A0E14;
+  background: #070A0F;
 }
 
 ::-webkit-scrollbar-thumb {
   background: #1E293B;
-  border-radius: 4px;
+  border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {

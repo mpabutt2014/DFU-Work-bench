@@ -218,10 +218,19 @@ class RestoreRequest(BaseModel):
 class SerialStartRequest(BaseModel):
     mode: Literal["attach", "reboot_serial", "idevicesyslog"] = "attach"
     port: Optional[str] = None
-    baudrate: int = 115200
+    baudrate: Literal[115200, 230400, 460800, 921600] = 115200
     ecid: Optional[str] = None
     serialNumber: Optional[str] = None
     useElevation: bool = True
+
+
+class SerialSendRequest(BaseModel):
+    command: str = Field(..., min_length=1, max_length=512)
+    appendNewline: bool = True
+
+
+class DiagnoseErrorRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=4000)
 
 
 class DemoToggleRequest(BaseModel):
@@ -229,22 +238,49 @@ class DemoToggleRequest(BaseModel):
 
 
 # ------------------------------------------------------------------------------
-# Safe Helpers & Validation
+# Safe Helpers, Canonical Apple Register Parsers & DFU Error Diagnostics
 # ------------------------------------------------------------------------------
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def normalize_ecid(raw: Optional[str]) -> Optional[str]:
-    if not raw:
+def normalize_ecid(raw: Any, base_hint: Optional[int] = None) -> Optional[str]:
+    """
+    Canonicalize an Apple ECID to 0x<16 uppercase hex digits>.
+    Handles native ints (cfgutil JSON), explicit decimal strings (ideviceinfo UniqueChipID),
+    and hex strings (irecovery / system_profiler SPUSBDataType) without misparsing decimal as hex.
+    """
+    if raw is None or isinstance(raw, bool):
         return None
-    cleaned = raw.strip()
-    m = ECID_RE.match(cleaned)
-    if not m:
+    if isinstance(raw, int):
+        if raw <= 0:
+            return None
+        return f"0x{raw:016X}"
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if cleaned.lower().startswith("0x"):
+        hex_part = cleaned[2:]
+        if re.match(r"^[0-9A-Fa-f]{4,32}$", hex_part):
+            return f"0x{int(hex_part, 16):016X}"
+        return None
+    if base_hint == 10:
         if cleaned.isdigit() and 4 <= len(cleaned) <= 24:
-            return f"0x{int(cleaned):016X}"
+            return f"0x{int(cleaned, 10):016X}"
         return None
-    return f"0x{m.group(1).upper().zfill(16)}"
+    if base_hint == 16:
+        if re.match(r"^[0-9A-Fa-f]{4,32}$", cleaned):
+            return f"0x{int(cleaned, 16):016X}"
+        return None
+    if re.search(r"[A-Fa-f]", cleaned) and re.match(r"^[0-9A-Fa-f]{4,32}$", cleaned):
+        return f"0x{int(cleaned, 16):016X}"
+    if cleaned.isdigit():
+        # 16-digit zero-padded string is typically hex; otherwise treat long decimal appropriately
+        if len(cleaned) == 16 and cleaned.startswith("00"):
+            return f"0x{int(cleaned, 16):016X}"
+        if 4 <= len(cleaned) <= 24:
+            return f"0x{int(cleaned, 10):016X}"
+    return None
 
 
 def ecid_to_decimal(canonical_hex: str) -> str:
@@ -258,7 +294,12 @@ def ecid_slug(canonical_hex: str) -> str:
     return canonical_hex.replace("0x", "").upper()
 
 
-def validate_safe_path(base_dir: Path, filename: str, allowed_suffix: str) -> Path:
+def validate_safe_path(
+    base_dir: Path,
+    filename: str,
+    allowed_suffix: str,
+    allow_symlink_file: bool = False,
+) -> Path:
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
         raise HTTPException(status_code=400, detail="Invalid filename.")
     if not SAFE_FILENAME_RE.match(filename) or not filename.lower().endswith(allowed_suffix):
@@ -267,7 +308,22 @@ def validate_safe_path(base_dir: Path, filename: str, allowed_suffix: str) -> Pa
             detail=f"Filename must match safe characters and end with {allowed_suffix}.",
         )
     resolved_base = base_dir.resolve()
-    resolved_target = (resolved_base / filename).resolve()
+    lexical_target = Path(os.path.normpath(os.path.join(str(resolved_base), filename)))
+    if lexical_target.parent != resolved_base:
+        raise HTTPException(status_code=400, detail="Path escapes target directory.")
+
+    if lexical_target.is_symlink():
+        if not allow_symlink_file:
+            raise HTTPException(status_code=400, detail="Symbolic links are not permitted in this directory.")
+        try:
+            real_target = lexical_target.resolve(strict=True)
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Cached firmware symlink target no longer exists on disk.") from exc
+        if not real_target.is_file() or not real_target.name.lower().endswith(allowed_suffix):
+            raise HTTPException(status_code=400, detail=f"Symlink target must be a valid {allowed_suffix} file.")
+        return lexical_target
+
+    resolved_target = lexical_target.resolve()
     if not str(resolved_target).startswith(str(resolved_base) + os.sep):
         raise HTTPException(status_code=400, detail="Path escapes target directory.")
     return resolved_target
@@ -284,6 +340,208 @@ def validate_firmware_url(url: str) -> str:
             detail=f"Host '{host}' is not in the official Apple / IPSW.me allowlist.",
         )
     return url.strip()
+
+
+# Apple Firmware / AMRestore / BootROM DFU Error Knowledge Base
+DFU_ERROR_KB: dict[str, dict[str, Any]] = {
+    "9": {
+        "code": "9",
+        "domain": "AMRestoreErrorDomain",
+        "title": "USB Bulk Transport Timeout / Unexpected Disconnect",
+        "stage": "iBSS / iBEC / RestoreOS Handoff",
+        "severity": "critical",
+        "likelyCause": "Target Mac dropped off the USB bus during iBEC or RestoreOS handoff. Frequently caused by a USB-C hub, non-SuperSpeed charge cable, loose DFU port, or NAND/PMU brownout.",
+        "steps": [
+            "Connect Host Mac directly to the Target Mac's designated DFU port with a certified USB 3.x (5-10 Gbps) or passive Thunderbolt 3/4 cable.",
+            "Remove all docks, hubs, and external peripherals; ensure target Mac has stable power.",
+            "Check UART console for ANS2 NAND timeout or PMU VBUS drop during iBEC transition.",
+        ],
+    },
+    "4013": {
+        "code": "4013",
+        "domain": "AMRestoreErrorDomain",
+        "title": "BootROM / RestoreOS Handshake Lost (Error 4013)",
+        "stage": "Sending iBSS/iBEC -> RestoreOS Boot",
+        "severity": "critical",
+        "likelyCause": "Host lost communication while target transitioned from DFU/iBEC to RestoreOS kernel. Common causes: defective cable, corrupted APFS/NAND controller, or SoC/RAM rail instability.",
+        "steps": [
+            "Swap to a known-good SuperSpeed USB-C data cable and verify you are using the exact DFU port.",
+            "Attempt non-destructive Revive first; if 4013 repeats at the exact same percentage, inspect NAND/PPBUS/SoC rails and UART panic logs.",
+            "On T2 Macs, verify the IPSW is an iBridgeOS image (not UniversalMac) and check BridgeOS SoC power rails.",
+        ],
+    },
+    "4014": {
+        "code": "4014",
+        "domain": "AMRestoreErrorDomain",
+        "title": "Early DFU Stage Failure / Memory Init Fault (Error 4014)",
+        "stage": "Sending iBSS / DRAM Calibration",
+        "severity": "critical",
+        "likelyCause": "Target failed immediately after receiving iBSS before iBEC could boot — often points to SoC/DRAM initialization fault, low battery voltage, or severe USB-PD drop.",
+        "steps": [
+            "Verify Target Mac battery / DC-in rail voltage (20V negotiated on USB-C meter).",
+            "Switch Host USB-C port and retry Revive while capturing 115200-baud UART boot logs.",
+            "If UART halts during iBoot DRAM init, inspect SoC / LPDDR power rails on the logic board.",
+        ],
+    },
+    "4042": {
+        "code": "4042",
+        "domain": "AMRestoreErrorDomain",
+        "title": "DFU Target Communication / USB-PD Controller Fault (Error 4042)",
+        "stage": "DFU Enumeration / iBSS Transfer",
+        "severity": "critical",
+        "likelyCause": "Target is plugged into a non-DFU USB-C port, macOS Host USB-C stack stalled, or the target's CD3217/ACE2 USB-PD controller reset mid-transfer.",
+        "steps": [
+            "Confirm cable is in the designated DFU port (Left Rear next to hinge on Apple Silicon MacBooks; Left Front on Intel T2).",
+            "Power-cycle target completely, re-enter DFU via USB-C VDM, and avoid Apple's white USB-C charge cable.",
+            "If on macOS Sequoia/Sonoma, ensure Apple Configurator / Finder is not simultaneously grabbing the DFU device.",
+        ],
+    },
+    "4005": {
+        "code": "4005",
+        "domain": "AMRestoreErrorDomain",
+        "title": "Device Failed to Re-Enumerate Into Restore Mode (Error 4005)",
+        "stage": "iBEC -> RestoreOS Enumeration",
+        "severity": "critical",
+        "likelyCause": "Device accepted iBSS/iBEC but failed to enumerate USB PID 0x1881 (Restore Mode) in time, or host macOS failed to load the USB restore driver.",
+        "steps": [
+            "Close Finder/Apple Configurator windows so only one restore client owns the USB device.",
+            "Retry with a fresh Revive; if T2 Mac, confirm host macOS has latest Device Support installed.",
+        ],
+    },
+    "21": {
+        "code": "21",
+        "domain": "AMRestoreErrorDomain",
+        "title": "Unexpected Device Mode / Security Software Interference (Error 21)",
+        "stage": "DFU / Recovery Transition",
+        "severity": "warning",
+        "likelyCause": "Device was in Recovery Mode instead of true BootROM DFU (0x1227), or host firewall/VPN/antivirus intercepted Apple TSS signing requests.",
+        "steps": [
+            "Verify target shows DFU ACTIVE (0x1227) with a valid SRTG BootROM tag before starting Revive.",
+            "Disable VPNs, proxies, or endpoint security tools blocking gs.apple.com.",
+        ],
+    },
+    "75": {
+        "code": "75",
+        "domain": "AMRestoreErrorDomain",
+        "title": "BridgeOS / SoC Firmware Personalization Error (Error 75)",
+        "stage": "TSS Personalization / BridgeOS Update",
+        "severity": "warning",
+        "likelyCause": "Host macOS or Apple Configurator version is too old for the target IPSW, or TSS personalization failed for the target's ECID/APNonce.",
+        "steps": [
+            "Update Host macOS and Apple Configurator to the latest release.",
+            "Verify internet access to Apple's TSS server (gs.apple.com) for SHSH personalization.",
+            "Try Erase & Restore if Revive repeatedly fails with Error 75 on corrupted BridgeOS.",
+        ],
+    },
+    "3194": {
+        "code": "3194",
+        "domain": "AMRestoreErrorDomain",
+        "title": "Firmware Not Signed / TSS Server Unreachable (Error 3194)",
+        "stage": "TSS SHSH Signature Verification",
+        "severity": "warning",
+        "likelyCause": "The selected .ipsw build is no longer signed by Apple for this BoardID/ECID, or host /etc/hosts / network blocks gs.apple.com.",
+        "steps": [
+            "Click 'Check Apple API' or 'Auto-Fetch IPSW' to download the latest currently signed build.",
+            "Check /etc/hosts and firewall rules to ensure gs.apple.com resolves to Apple servers.",
+        ],
+    },
+    "14": {
+        "code": "14",
+        "domain": "AMRestoreErrorDomain",
+        "title": "Corrupted IPSW Archive or Storage Write Failure (Error 14)",
+        "stage": "Updating SoC/BridgeOS / APFS Write",
+        "severity": "critical",
+        "likelyCause": "Local .ipsw archive is truncated/corrupted (SHA1 mismatch), or target NAND storage encountered an unrecoverable write fault.",
+        "steps": [
+            "Delete the cached .ipsw in Local IPSW Manager and re-download with SHA1 verification.",
+            "Inspect UART serial output for ANS2 NVMe / NAND block write errors.",
+        ],
+    },
+    "53": {
+        "code": "53",
+        "domain": "AMRestoreErrorDomain",
+        "title": "SEP / Biometric Enclave Firmware Verification Failed (Error 53)",
+        "stage": "Updating SEP / Secure Enclave",
+        "severity": "critical",
+        "likelyCause": "Secure Enclave Processor (SEP) or paired Touch ID / Mesa sensor failed hardware verification during firmware flashing.",
+        "steps": [
+            "Check flex cable and board connectors for Touch ID / Lid Angle Sensor / SEP rails.",
+            "Inspect UART logs for 'SEP' or 'SEPOS' panic messages during stage 3.",
+        ],
+    },
+    "2009": {
+        "code": "2009",
+        "domain": "AMRestoreErrorDomain",
+        "title": "USB Link Stability / Cable Integrity Failure (Error 2009)",
+        "stage": "USB Bulk Data Transfer",
+        "severity": "warning",
+        "likelyCause": "High USB packet retry rate caused by damaged cable, adapter, or unpowered USB hub.",
+        "steps": [
+            "Replace the USB-C cable with a short (<1m) SuperSpeed USB 3.2 or passive Thunderbolt cable.",
+            "Plug directly into a different Thunderbolt port on the Host Mac.",
+        ],
+    },
+    "100": {
+        "code": "100",
+        "domain": "AMRestoreErrorDomain",
+        "title": "Firmware Image Incompatible or T2/UniversalMac Mismatch (Error 100)",
+        "stage": "BuildManifest Verification",
+        "severity": "warning",
+        "likelyCause": "The selected IPSW does not contain a matching BuildIdentity for this device's ChipID (CPID) and BoardID (BDID) — e.g., attempting UniversalMac on a T2 Mac or vice versa.",
+        "steps": [
+            "Confirm ChipID: 0x8012 requires iBridgeOS (.ipsw), while 0x8103/0x6000+ requires UniversalMac (.ipsw).",
+            "Run Whole-MacBook Firmware Analyzer or Auto-Fetch IPSW to pull the exact matching architecture.",
+        ],
+    },
+}
+
+
+def diagnose_dfu_failure(log_text: str) -> Optional[dict[str, Any]]:
+    """Extract known Apple AMRestore / BootROM / hardware DFU error codes from console logs."""
+    if not log_text or not log_text.strip():
+        return None
+    # Match explicit Apple error numbers: (4013), code=4042, AMRestoreErrorDomain error 9, error -1, etc.
+    code_patterns = [
+        re.compile(r"AMRestoreErrorDomain[^0-9\n]{0,40}(\d{1,5})", re.IGNORECASE),
+        re.compile(r"error\s*(?:code)?\s*[:=(#]\s*(\d{1,5})\b", re.IGNORECASE),
+        re.compile(r"\b(4013|4014|4042|4005|3194|2009|2003|1100|75|53|21|14|100|9)\b"),
+    ]
+    for pat in code_patterns:
+        for m in pat.finditer(log_text):
+            code = m.group(1)
+            if code in DFU_ERROR_KB:
+                return dict(DFU_ERROR_KB[code])
+
+    low = log_text.lower()
+    if "macvdmtool" in low and ("hpm" in low or "permission" in low or "failed to open" in low):
+        return {
+            "code": "VDM-HPM",
+            "domain": "AppleHPM / macvdmtool",
+            "title": "USB-C PD VDM Controller Access Denied or Unsupported Host",
+            "stage": "Sending USB-PD VDM",
+            "severity": "warning",
+            "likelyCause": "macvdmtool requires an Apple Silicon Host Mac with administrator privileges and a SuperSpeed USB-C cable wired for SBU1/SBU2.",
+            "steps": [
+                "Approve the macOS administrator prompt when triggering USB-C VDM.",
+                "Ensure Host Mac is Apple Silicon (M1/M2/M3/M4) and connected directly to Target's DFU port.",
+            ],
+        }
+    if "panic(cpu" in low or "nand" in low and ("timeout" in low or "error" in low):
+        return {
+            "code": "PANIC-NAND",
+            "domain": "iBoot / ANS2 NVMe",
+            "title": "Target Hardware Kernel / NAND Panic Detected in UART Console",
+            "stage": "RestoreOS / Storage Initialization",
+            "severity": "critical",
+            "likelyCause": "Target device reported a kernel or ANS2 NAND controller panic over the serial console during restore.",
+            "steps": [
+                "Capture the full panic stack in USB-C Serial Console and inspect NAND power rails (PP2V5_NAND / PP0V9_NAND).",
+                "Attempt Erase & Restore if APFS metadata corruption is causing panic on boot.",
+            ],
+        }
+    if "0x1227" in low and ("not detected" in low or "did not enumerate" in low):
+        return dict(DFU_ERROR_KB["4042"])
+    return None
 
 
 def resolve_tool_binary(name: str) -> Optional[str]:
@@ -493,25 +751,48 @@ class DeviceDatabase:
         if not canonical:
             raise ValueError("Invalid ECID")
         now = utc_now_iso()
+        now_mono = time.monotonic()
         async with self._lock:
             existing = self._data.get(canonical, {})
+            new_serial = live_serial or existing.get("serialNumber") or ""
+            new_ptype = product_type or existing.get("productType") or "Unknown"
+            new_model = model_name or existing.get("modelName") or product_type or "Apple Device"
+            new_chip = chip_id or existing.get("chipId") or ""
+            new_board = board_id or existing.get("boardId") or ""
+            new_udid = udid or existing.get("udid") or ""
+
+            changed = (
+                not existing
+                or new_serial != existing.get("serialNumber")
+                or new_ptype != existing.get("productType")
+                or new_model != existing.get("modelName")
+                or new_chip != existing.get("chipId")
+                or new_board != existing.get("boardId")
+                or new_udid != existing.get("udid")
+            )
+
             record = {
                 "ecid": canonical,
                 "ecidDecimal": ecid_to_decimal(canonical),
-                "serialNumber": live_serial or existing.get("serialNumber") or "",
-                "productType": product_type or existing.get("productType") or "Unknown",
-                "modelName": model_name or existing.get("modelName") or product_type or "Apple Device",
-                "chipId": chip_id or existing.get("chipId") or "",
-                "boardId": board_id or existing.get("boardId") or "",
-                "udid": udid or existing.get("udid") or "",
+                "serialNumber": new_serial,
+                "productType": new_ptype,
+                "modelName": new_model,
+                "chipId": new_chip,
+                "boardId": new_board,
+                "udid": new_udid,
                 "firstSeen": existing.get("firstSeen") or now,
-                "lastSeen": now,
+                "lastSeen": now if changed else (existing.get("lastSeen") or now),
                 "repairNotes": existing.get("repairNotes") or "",
                 "activeSessionLogFile": existing.get("activeSessionLogFile") or self._primary_log_filename(canonical),
                 "history": existing.get("history") or [],
             }
             self._data[canonical] = record
-            atomic_write_json(self.db_path, self._data)
+            # Prevent SSD thrashing: only flush devices.json when metadata changes or >30s elapsed
+            last_flush = getattr(self, "_last_flush_mono", 0.0)
+            if changed or (now_mono - last_flush) >= 30.0:
+                record["lastSeen"] = now
+                atomic_write_json(self.db_path, self._data)
+                self._last_flush_mono = now_mono
             return self._decorate(record)
 
     async def update_manual_fields(
@@ -732,6 +1013,7 @@ class DeviceDatabase:
         failure_reason: Optional[str] = None,
         ipsw_filename: Optional[str] = None,
         build_id: Optional[str] = None,
+        diagnosis: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         canonical = normalize_ecid(ecid)
         if not canonical:
@@ -752,6 +1034,11 @@ class DeviceDatabase:
         ]
         if failure_reason:
             footer_lines.append(f"Failure Cause : {failure_reason}")
+        if diagnosis:
+            footer_lines.append(
+                f"DFU Diagnosis : [{diagnosis.get('code')}] {diagnosis.get('title')} (Stage: {diagnosis.get('stage')})"
+            )
+            footer_lines.append(f"Root Cause    : {diagnosis.get('rootCause')}")
         footer_lines.append("================================================================")
         try:
             with attempt_path.open("a", encoding="utf-8") as fh:
@@ -789,6 +1076,7 @@ class DeviceDatabase:
                 "outcome": outcome,
                 "summary": summary,
                 "failureReason": failure_reason,
+                "diagnosis": diagnosis,
                 "toolUsed": tool_used,
                 "buildId": build_id,
                 "ipswFilename": ipsw_filename,
@@ -860,8 +1148,14 @@ async def run_cmd(args: list[str], timeout: float = 10.0) -> tuple[int, str, str
 
 
 async def run_macvdmtool(
-    subcommand: Literal["dfu", "serial", "reboot_serial"], use_elevation: bool = True
+    subcommand: Literal["dfu", "serial", "reboot_serial", "reboot"], use_elevation: bool = True
 ) -> tuple[int, str, str]:
+    if IS_MACOS and platform.machine().lower() != "arm64":
+        return (
+            1,
+            "",
+            "macvdmtool requires an Apple Silicon (arm64) Host Mac with AppleHPM USB-C PD controllers. On Intel Host Macs, enter DFU using the target Mac's physical keyboard sequence.",
+        )
     binary = resolve_tool_binary("macvdmtool")
     if not binary:
         return 127, "", "macvdmtool binary not found in ./tools/macvdmtool. Run ./setup_and_run.sh on Apple Silicon macOS."
@@ -872,6 +1166,8 @@ async def run_macvdmtool(
         cmd_args = ["serial"]
     elif subcommand == "reboot_serial":
         cmd_args = ["reboot", "serial"]
+    elif subcommand == "reboot":
+        cmd_args = ["reboot"]
     else:
         return 1, "", "Unsupported macvdmtool subcommand."
 
@@ -903,20 +1199,39 @@ APPLE_MODEL_MAP = {
     "Mac13,1": "Mac Studio (M1 Max, 2022)",
     "Mac13,2": "Mac Studio (M1 Ultra, 2022)",
     "Mac14,2": "MacBook Air 13\" (M2, 2022)",
+    "Mac14,3": "Mac mini (M2, 2023)",
     "Mac14,5": "MacBook Pro 14\" (M2 Max, 2023)",
     "Mac14,6": "MacBook Pro 16\" (M2 Max, 2023)",
     "Mac14,7": "MacBook Pro 13\" (M2, 2022)",
+    "Mac14,8": "Mac Pro (M2 Ultra, 2023)",
     "Mac14,9": "MacBook Pro 14\" (M2 Pro, 2023)",
     "Mac14,10": "MacBook Pro 16\" (M2 Pro/Max, 2023)",
+    "Mac14,12": "Mac mini (M2 Pro, 2023)",
+    "Mac14,13": "Mac Studio (M2 Max, 2023)",
+    "Mac14,14": "Mac Studio (M2 Ultra, 2023)",
     "Mac14,15": "MacBook Air 15\" (M2, 2023)",
     "Mac15,3": "MacBook Pro 14\" (M3, Nov 2023)",
+    "Mac15,4": "iMac 24\" (M3, 2-Port, 2023)",
+    "Mac15,5": "iMac 24\" (M3, 4-Port, 2023)",
     "Mac15,6": "MacBook Pro 14\" (M3 Pro, Nov 2023)",
     "Mac15,7": "MacBook Pro 16\" (M3 Pro, Nov 2023)",
     "Mac15,8": "MacBook Pro 14\" (M3 Max, Nov 2023)",
+    "Mac15,9": "MacBook Pro 16\" (M3 Max, Nov 2023)",
+    "Mac15,10": "MacBook Pro 14\" (M3 Max 14-Core, Nov 2023)",
+    "Mac15,11": "MacBook Pro 16\" (M3 Max 14-Core, Nov 2023)",
     "Mac15,12": "MacBook Air 13\" (M3, 2024)",
     "Mac15,13": "MacBook Air 15\" (M3, 2024)",
     "Mac16,1": "MacBook Pro 14\" (M4, 2024)",
-    "Mac16,6": "MacBook Pro 14\" (M4 Pro, 2024)",
+    "Mac16,2": "iMac 24\" (M4, 2-Port, 2024)",
+    "Mac16,3": "iMac 24\" (M4, 4-Port, 2024)",
+    "Mac16,5": "MacBook Pro 16\" (M4 Max, 2024)",
+    "Mac16,6": "MacBook Pro 14\" (M4 Pro/Max, 2024)",
+    "Mac16,7": "MacBook Pro 16\" (M4 Pro, 2024)",
+    "Mac16,8": "MacBook Pro 14\" (M4 Pro, 2024)",
+    "Mac16,10": "Mac mini (M4, 2024)",
+    "Mac16,11": "Mac mini (M4 Pro, 2024)",
+    "Mac16,12": "MacBook Air 13\" (M4, 2025)",
+    "Mac16,13": "MacBook Air 15\" (M4, 2025)",
     "MacBookAir10,1": "MacBook Air (M1, 2020)",
     "MacBookPro17,1": "MacBook Pro 13\" (M1, 2020)",
     "MacBookPro18,1": "MacBook Pro 16\" (M1 Pro, 2021)",
@@ -924,7 +1239,8 @@ APPLE_MODEL_MAP = {
     "MacBookPro18,3": "MacBook Pro 14\" (M1 Pro, 2021)",
     "MacBookPro18,4": "MacBook Pro 14\" (M1 Max, 2021)",
     "Macmini9,1": "Mac mini (M1, 2020)",
-    "iMac21,1": "iMac 24\" (M1, 2021)",
+    "iMac21,1": "iMac 24\" (M1, 4-Port, 2021)",
+    "iMac21,2": "iMac 24\" (M1, 2-Port, 2021)",
     "iBridge2,1": "Apple T2 Security Chip (iMac Pro)",
     "iBridge2,3": "Apple T2 Security Chip (MacBook Pro 15\" 2018)",
     "iBridge2,4": "Apple T2 Security Chip (MacBook Pro 13\" 2018)",
@@ -958,10 +1274,12 @@ CHIP_ID_MAP: dict[str, tuple[str, str, str, str]] = {
     "0x8122": ("apple_silicon", "Apple M3", "universal_mac", "Mac15,3"),
     "0x6030": ("apple_silicon", "Apple M3 Pro", "universal_mac", "Mac15,6"),
     "0x6031": ("apple_silicon", "Apple M3 Max", "universal_mac", "Mac15,8"),
+    "0x6032": ("apple_silicon", "Apple M3 Ultra", "universal_mac", "Mac15,14"),
     "0x6034": ("apple_silicon", "Apple M3 Max", "universal_mac", "Mac15,10"),
     "0x8132": ("apple_silicon", "Apple M4", "universal_mac", "Mac16,1"),
     "0x6040": ("apple_silicon", "Apple M4 Pro", "universal_mac", "Mac16,6"),
     "0x6041": ("apple_silicon", "Apple M4 Max", "universal_mac", "Mac16,5"),
+    "0x6042": ("apple_silicon", "Apple M4 Ultra", "universal_mac", "Mac16,9"),
 }
 
 T2_INTEL_PREFIXES = (
@@ -990,13 +1308,51 @@ APPLE_SILICON_PREFIXES = (
 )
 
 
-def normalize_chip_id(raw: Optional[str]) -> str:
-    if not raw:
+def normalize_chip_id(raw: Any, base_hint: Optional[int] = None) -> str:
+    """Normalize CPID from int (cfgutil), decimal string (ideviceinfo), or hex string (irecovery/USB)."""
+    if raw is None or isinstance(raw, bool):
         return ""
-    cleaned = raw.strip().lower().replace("0x", "")
-    if not re.match(r"^[0-9a-f]{1,8}$", cleaned):
-        return raw.strip()
-    return f"0x{int(cleaned, 16):04X}"
+    if isinstance(raw, int):
+        return f"0x{raw:04X}"
+    s = str(raw).strip()
+    if not s:
+        return ""
+    if s.lower().startswith("0x"):
+        hex_part = s[2:]
+        if re.match(r"^[0-9A-Fa-f]{1,8}$", hex_part):
+            return f"0x{int(hex_part, 16):04X}"
+        return s
+    if base_hint == 10 and s.isdigit():
+        return f"0x{int(s, 10):04X}"
+    if base_hint == 16 and re.match(r"^[0-9A-Fa-f]{1,8}$", s):
+        return f"0x{int(s, 16):04X}"
+    # If 5-digit decimal like 32786 (0x8012) or 33027 (0x8103), parse as decimal
+    if s.isdigit() and len(s) >= 5:
+        return f"0x{int(s, 10):04X}"
+    if re.match(r"^[0-9A-Fa-f]{1,8}$", s):
+        return f"0x{int(s, 16):04X}"
+    return s
+
+
+def normalize_board_id(raw: Any, base_hint: Optional[int] = None) -> str:
+    """Normalize BDID from int/decimal/hex into canonical 0xXX format."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, int):
+        return f"0x{raw:02X}"
+    s = str(raw).strip()
+    if not s:
+        return ""
+    if s.lower().startswith("0x"):
+        hex_part = s[2:]
+        if re.match(r"^[0-9A-Fa-f]{1,4}$", hex_part):
+            return f"0x{int(hex_part, 16):02X}"
+        return s
+    if base_hint == 10 and s.isdigit():
+        return f"0x{int(s, 10):02X}"
+    if re.match(r"^[0-9A-Fa-f]{1,4}$", s):
+        return f"0x{int(s, 16):02X}"
+    return s
 
 
 def classify_apple_device_hardware(
@@ -1083,153 +1439,219 @@ async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
     now = utc_now_iso()
 
     cfgutil_bin = resolve_tool_binary("cfgutil")
-    if cfgutil_bin:
-        rc, out, _ = await run_cmd([cfgutil_bin, "--format", "JSON", "list"], timeout=5.0)
-        if rc == 0 and out.strip():
-            try:
-                parsed = json.loads(out)
-                output_map = parsed.get("Output", {}) if isinstance(parsed, dict) else {}
-                for _, info in output_map.items():
-                    if not isinstance(info, dict):
-                        continue
-                    ecid = normalize_ecid(str(info.get("ECID", "")))
-                    if not ecid:
-                        continue
-                    ptype = str(info.get("deviceType") or info.get("productType") or "Unknown")
-                    mode_raw = str(info.get("mode") or "Normal").lower()
-                    mode = "DFU" if "dfu" in mode_raw else "Recovery" if "recovery" in mode_raw else "Normal"
-                    discovered[ecid] = {
-                        "ecid": ecid,
-                        "ecidDecimal": ecid_to_decimal(ecid),
-                        "udid": str(info.get("UDID") or ""),
-                        "productType": ptype,
-                        "modelName": APPLE_MODEL_MAP.get(ptype, info.get("name") or ptype),
-                        "chipId": str(info.get("chipID") or ""),
-                        "boardId": str(info.get("boardID") or ""),
-                        "mode": mode,
-                        "serialNumber": str(info.get("serialNumber") or ""),
-                        "serialSource": "live" if info.get("serialNumber") else "unknown",
-                        "usbLocation": str(info.get("locationID") or "USB-C"),
-                        "lastSyncedAt": now,
-                    }
-            except Exception:
-                pass
-
     irecovery_bin = resolve_tool_binary("irecovery")
-    if irecovery_bin:
-        rc, out, _ = await run_cmd([irecovery_bin, "-q"], timeout=4.0)
-        if rc == 0 and out.strip():
-            kv: dict[str, str] = {}
-            for line in out.splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    kv[k.strip().upper()] = v.strip()
-            ecid = normalize_ecid(kv.get("ECID"))
-            if ecid:
-                mode_raw = kv.get("MODE", "DFU").upper()
-                mode = "DFU" if "DFU" in mode_raw else "Recovery" if "REC" in mode_raw else "Normal"
-                ptype = kv.get("PRODUCT", kv.get("MODEL", "Unknown"))
-                srnm = kv.get("SRNM", "")
+    idevice_id_bin = resolve_tool_binary("idevice_id")
+    ideviceinfo_bin = resolve_tool_binary("ideviceinfo")
+
+    # Run all USB discovery probes concurrently so the 1.5s telemetry loop never stalls
+    async def _probe_cfgutil() -> tuple[int, str, str]:
+        if not cfgutil_bin:
+            return 127, "", ""
+        return await run_cmd([cfgutil_bin, "--format", "JSON", "list"], timeout=4.0)
+
+    async def _probe_irecovery() -> tuple[int, str, str]:
+        if not irecovery_bin:
+            return 127, "", ""
+        return await run_cmd([irecovery_bin, "-q"], timeout=3.5)
+
+    async def _probe_idevice() -> list[tuple[str, str]]:
+        if not (idevice_id_bin and ideviceinfo_bin):
+            return []
+        rc, out, _ = await run_cmd([idevice_id_bin, "-l"], timeout=3.5)
+        if rc != 0 or not out.strip():
+            return []
+        udids = [ln.strip() for ln in out.splitlines() if re.match(r"^[A-Za-z0-9_-]{8,64}$", ln.strip())]
+        if not udids:
+            return []
+        infos = await asyncio.gather(*(run_cmd([ideviceinfo_bin, "-u", u], timeout=3.5) for u in udids[:6]))
+        return [(u, info_out) for u, (rc2, info_out, _) in zip(udids[:6], infos) if rc2 == 0 and info_out.strip()]
+
+    async def _probe_spusb() -> tuple[int, str, str]:
+        if not IS_MACOS:
+            return 127, "", ""
+        return await run_cmd(["/usr/sbin/system_profiler", "SPUSBDataType", "-json"], timeout=5.0)
+
+    cfg_res, irec_res, idev_res, sp_res = await asyncio.gather(
+        _probe_cfgutil(),
+        _probe_irecovery(),
+        _probe_idevice(),
+        _probe_spusb(),
+    )
+
+    # 1. cfgutil --format JSON list
+    rc, out, _ = cfg_res
+    if rc == 0 and out.strip():
+        try:
+            parsed = json.loads(out)
+            output_map = parsed.get("Output", {}) if isinstance(parsed, dict) else {}
+            for _, info in output_map.items():
+                if not isinstance(info, dict):
+                    continue
+                ecid = normalize_ecid(info.get("ECID"))
+                if not ecid:
+                    continue
+                ptype = str(info.get("deviceType") or info.get("type") or info.get("productType") or "Unknown")
+                mode_raw = str(info.get("mode") or "Normal").lower()
+                mode = (
+                    "DFU"
+                    if "dfu" in mode_raw
+                    else "Recovery"
+                    if ("recovery" in mode_raw or "restore" in mode_raw)
+                    else "Normal"
+                )
+                loc_raw = info.get("locationID")
+                loc_str = f"0x{loc_raw:08X}" if isinstance(loc_raw, int) else str(loc_raw or "USB-C")
+                discovered[ecid] = {
+                    "ecid": ecid,
+                    "ecidDecimal": ecid_to_decimal(ecid),
+                    "udid": str(info.get("UDID") or ""),
+                    "productType": ptype,
+                    "modelName": APPLE_MODEL_MAP.get(ptype, info.get("name") or ptype),
+                    "chipId": normalize_chip_id(info.get("chipID")),
+                    "boardId": normalize_board_id(info.get("boardID")),
+                    "mode": mode,
+                    "serialNumber": str(info.get("serialNumber") or ""),
+                    "serialSource": "live" if info.get("serialNumber") else "unknown",
+                    "usbLocation": loc_str,
+                    "bootromRegisters": {},
+                    "lastSyncedAt": now,
+                }
+        except Exception:
+            pass
+
+    # 2. libirecovery (irecovery -q) — exposes full BootROM/iBoot DFU & Recovery registers
+    rc, out, _ = irec_res
+    if rc == 0 and out.strip():
+        kv: dict[str, str] = {}
+        for line in out.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                kv[k.strip().upper()] = v.strip()
+        ecid = normalize_ecid(kv.get("ECID"), base_hint=16)
+        if ecid:
+            mode_raw = kv.get("MODE", "DFU").upper()
+            mode = "DFU" if "DFU" in mode_raw else "Recovery" if ("REC" in mode_raw or "RESTORE" in mode_raw) else "Normal"
+            ptype = kv.get("PRODUCT", kv.get("MODEL", "Unknown"))
+            srnm = kv.get("SRNM", "")
+            existing = discovered.get(ecid, {})
+            regs = dict(existing.get("bootromRegisters") or {})
+            for rkey in ("SRTG", "CPFM", "SCEP", "SDOM", "IBFL", "CPRV", "NONC", "PROD", "SRNM", "PWND"):
+                if kv.get(rkey):
+                    regs[rkey] = kv[rkey]
+            discovered[ecid] = {
+                "ecid": ecid,
+                "ecidDecimal": ecid_to_decimal(ecid),
+                "udid": existing.get("udid") or "",
+                "productType": ptype if ptype != "Unknown" else existing.get("productType", "Unknown"),
+                "modelName": APPLE_MODEL_MAP.get(ptype, existing.get("modelName") or kv.get("NAME") or ptype),
+                "chipId": normalize_chip_id(kv.get("CPID"), base_hint=16) or existing.get("chipId") or "",
+                "boardId": normalize_board_id(kv.get("BDID"), base_hint=16) or existing.get("boardId") or "",
+                "mode": mode,
+                "serialNumber": srnm or existing.get("serialNumber") or "",
+                "serialSource": "live" if srnm else existing.get("serialSource", "unknown"),
+                "usbLocation": existing.get("usbLocation") or "USB-C DFU",
+                "bootromRegisters": regs,
+                "lastSyncedAt": now,
+            }
+
+    # 3. libimobiledevice (ideviceinfo) — Normal mode (UniqueChipID, ChipID, BoardId are DECIMAL)
+    for udid, info_out in idev_res:
+        kv = {}
+        for line in info_out.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                kv[k.strip()] = v.strip()
+        ecid = normalize_ecid(kv.get("UniqueChipID"), base_hint=10)
+        if not ecid:
+            continue
+        ptype = kv.get("ProductType", "Unknown")
+        srnm = kv.get("SerialNumber", "")
+        existing = discovered.get(ecid, {})
+        discovered[ecid] = {
+            "ecid": ecid,
+            "ecidDecimal": ecid_to_decimal(ecid),
+            "udid": udid,
+            "productType": ptype,
+            "modelName": APPLE_MODEL_MAP.get(ptype, kv.get("DeviceName") or ptype),
+            "chipId": normalize_chip_id(kv.get("ChipID"), base_hint=10) or existing.get("chipId") or "",
+            "boardId": normalize_board_id(kv.get("BoardId"), base_hint=10) or existing.get("boardId") or "",
+            "mode": "Normal",
+            "serialNumber": srnm or existing.get("serialNumber") or "",
+            "serialSource": "live" if srnm else existing.get("serialSource", "unknown"),
+            "usbLocation": existing.get("usbLocation") or "USB-C Normal",
+            "bootromRegisters": existing.get("bootromRegisters") or {},
+            "lastSyncedAt": now,
+        }
+
+    # 4. macOS system_profiler SPUSBDataType (BootROM DFU 0x1227, Recovery 0x1281, RestoreOS 0x1881)
+    rc, out, _ = sp_res
+    if rc == 0 and out.strip():
+        try:
+            sp = json.loads(out)
+            usb_nodes: list[dict[str, Any]] = []
+            walk_usb_items(sp.get("SPUSBDataType", []), usb_nodes)
+            for node in usb_nodes:
+                name = str(node.get("_name", ""))
+                pid = str(node.get("product_id", "")).lower()
+                serial_str = str(node.get("serial_num", ""))
+                is_dfu = "dfu" in name.lower() or "0x1227" in pid or "0x1222" in pid
+                is_rec = "recovery" in name.lower() or "0x1281" in pid or "0x1881" in pid
+                if not (is_dfu or is_rec):
+                    continue
+                ecid_match = re.search(r"ECID:([0-9A-Fa-f]+)", serial_str)
+                cpid_match = re.search(r"CPID:([0-9A-Fa-f]+)", serial_str)
+                bdid_match = re.search(r"BDID:([0-9A-Fa-f]+)", serial_str)
+                srnm_match = re.search(r"SRNM:\[([A-Za-z0-9-]+)\]", serial_str)
+                srtg_match = re.search(r"SRTG:\[([^\]]+)\]", serial_str)
+                cpfm_match = re.search(r"CPFM:([0-9A-Fa-f]+)", serial_str)
+                scep_match = re.search(r"SCEP:([0-9A-Fa-f]+)", serial_str)
+                sdom_match = re.search(r"SDOM:([0-9A-Fa-f]+)", serial_str)
+                ibfl_match = re.search(r"IBFL:([0-9A-Fa-f]+)", serial_str)
+                cprv_match = re.search(r"CPRV:([0-9A-Fa-f]+)", serial_str)
+
+                ecid = normalize_ecid(ecid_match.group(1), base_hint=16) if ecid_match else None
+                if not ecid:
+                    continue
                 existing = discovered.get(ecid, {})
+                regs = dict(existing.get("bootromRegisters") or {})
+                if srtg_match:
+                    regs["SRTG"] = srtg_match.group(1)
+                if cpfm_match:
+                    regs["CPFM"] = f"0x{cpfm_match.group(1).upper()}"
+                if scep_match:
+                    regs["SCEP"] = f"0x{scep_match.group(1).upper()}"
+                if sdom_match:
+                    regs["SDOM"] = f"0x{sdom_match.group(1).upper()}"
+                if ibfl_match:
+                    regs["IBFL"] = f"0x{ibfl_match.group(1).upper()}"
+                if cprv_match:
+                    regs["CPRV"] = f"0x{cprv_match.group(1).upper()}"
+
+                srnm = srnm_match.group(1) if srnm_match else existing.get("serialNumber", "")
                 discovered[ecid] = {
                     "ecid": ecid,
                     "ecidDecimal": ecid_to_decimal(ecid),
                     "udid": existing.get("udid") or "",
-                    "productType": ptype if ptype != "Unknown" else existing.get("productType", "Unknown"),
-                    "modelName": APPLE_MODEL_MAP.get(ptype, existing.get("modelName") or kv.get("NAME") or ptype),
-                    "chipId": kv.get("CPID") or existing.get("chipId") or "",
-                    "boardId": kv.get("BDID") or existing.get("boardId") or "",
-                    "mode": mode,
-                    "serialNumber": srnm or existing.get("serialNumber") or "",
+                    "productType": existing.get("productType") or "Apple Silicon / T2 Target",
+                    "modelName": existing.get("modelName") or name or "Apple Target (DFU)",
+                    "chipId": normalize_chip_id(cpid_match.group(1), base_hint=16) if cpid_match else existing.get("chipId", ""),
+                    "boardId": normalize_board_id(bdid_match.group(1), base_hint=16) if bdid_match else existing.get("boardId", ""),
+                    "mode": "DFU" if is_dfu else "Recovery",
+                    "serialNumber": srnm,
                     "serialSource": "live" if srnm else existing.get("serialSource", "unknown"),
-                    "usbLocation": existing.get("usbLocation") or "USB-C DFU",
+                    "usbLocation": str(node.get("location_id") or existing.get("usbLocation") or "USB-C"),
+                    "bootromRegisters": regs,
                     "lastSyncedAt": now,
                 }
-
-    idevice_id_bin = resolve_tool_binary("idevice_id")
-    ideviceinfo_bin = resolve_tool_binary("ideviceinfo")
-    if idevice_id_bin and ideviceinfo_bin:
-        rc, out, _ = await run_cmd([idevice_id_bin, "-l"], timeout=4.0)
-        if rc == 0 and out.strip():
-            for udid in [line.strip() for line in out.splitlines() if line.strip()]:
-                if not re.match(r"^[A-Za-z0-9_-]{8,64}$", udid):
-                    continue
-                rc2, info_out, _ = await run_cmd([ideviceinfo_bin, "-u", udid], timeout=4.0)
-                if rc2 != 0:
-                    continue
-                kv = {}
-                for line in info_out.splitlines():
-                    if ":" in line:
-                        k, v = line.split(":", 1)
-                        kv[k.strip()] = v.strip()
-                ecid = normalize_ecid(kv.get("UniqueChipID"))
-                if not ecid:
-                    continue
-                ptype = kv.get("ProductType", "Unknown")
-                srnm = kv.get("SerialNumber", "")
-                existing = discovered.get(ecid, {})
-                discovered[ecid] = {
-                    "ecid": ecid,
-                    "ecidDecimal": ecid_to_decimal(ecid),
-                    "udid": udid,
-                    "productType": ptype,
-                    "modelName": APPLE_MODEL_MAP.get(ptype, kv.get("DeviceName") or ptype),
-                    "chipId": kv.get("ChipID") or existing.get("chipId") or "",
-                    "boardId": kv.get("BoardId") or existing.get("boardId") or "",
-                    "mode": "Normal",
-                    "serialNumber": srnm or existing.get("serialNumber") or "",
-                    "serialSource": "live" if srnm else existing.get("serialSource", "unknown"),
-                    "usbLocation": existing.get("usbLocation") or "USB-C Normal",
-                    "lastSyncedAt": now,
-                }
-
-    if IS_MACOS:
-        rc, out, _ = await run_cmd(["/usr/sbin/system_profiler", "SPUSBDataType", "-json"], timeout=6.0)
-        if rc == 0 and out.strip():
-            try:
-                sp = json.loads(out)
-                usb_nodes: list[dict[str, Any]] = []
-                walk_usb_items(sp.get("SPUSBDataType", []), usb_nodes)
-                for node in usb_nodes:
-                    name = str(node.get("_name", ""))
-                    pid = str(node.get("product_id", "")).lower()
-                    serial_str = str(node.get("serial_num", ""))
-                    is_dfu = "dfu" in name.lower() or "0x1227" in pid
-                    is_rec = "recovery" in name.lower() or "0x1281" in pid
-                    if not (is_dfu or is_rec):
-                        continue
-                    ecid_match = re.search(r"ECID:([0-9A-Fa-f]+)", serial_str)
-                    cpid_match = re.search(r"CPID:([0-9A-Fa-f]+)", serial_str)
-                    bdid_match = re.search(r"BDID:([0-9A-Fa-f]+)", serial_str)
-                    srnm_match = re.search(r"SRNM:\[([A-Za-z0-9-]+)\]", serial_str)
-                    ecid = normalize_ecid(ecid_match.group(1)) if ecid_match else None
-                    if not ecid:
-                        continue
-                    existing = discovered.get(ecid, {})
-                    srnm = srnm_match.group(1) if srnm_match else existing.get("serialNumber", "")
-                    discovered[ecid] = {
-                        "ecid": ecid,
-                        "ecidDecimal": ecid_to_decimal(ecid),
-                        "udid": existing.get("udid") or "",
-                        "productType": existing.get("productType") or "Apple Silicon / T2 Target",
-                        "modelName": existing.get("modelName") or name or "Apple Target (DFU)",
-                        "chipId": f"0x{cpid_match.group(1).upper()}" if cpid_match else existing.get("chipId", ""),
-                        "boardId": f"0x{bdid_match.group(1).upper()}" if bdid_match else existing.get("boardId", ""),
-                        "mode": "DFU" if is_dfu else "Recovery",
-                        "serialNumber": srnm,
-                        "serialSource": "live" if srnm else existing.get("serialSource", "unknown"),
-                        "usbLocation": str(node.get("location_id") or existing.get("usbLocation") or "USB-C"),
-                        "lastSyncedAt": now,
-                    }
-            except Exception:
-                pass
+        except Exception:
+            pass
 
     enriched: list[dict[str, Any]] = []
     for ecid, dev in discovered.items():
         live_serial = dev["serialNumber"] if dev["serialSource"] == "live" and dev["serialNumber"] else None
         record = await db.upsert_seen_device(
             ecid=ecid,
-            product_type=dev["productType"] if dev["productType"] != "Unknown" else None,
+            product_type=dev["productType"] if dev["productType"] not in ("Unknown", "Apple Silicon / T2 Target") else None,
             model_name=dev["modelName"],
             chip_id=dev["chipId"] or None,
             board_id=dev["boardId"] or None,
@@ -1362,13 +1784,29 @@ def inspect_ipsw_archive(path: Path, source_label: str = "Local Cache") -> dict[
     return meta
 
 
-def load_ipsw_cache_list() -> list[dict[str, Any]]:
+_ipsw_cache_memo: dict[str, Any] = {"sig": None, "entries": []}
+
+
+def load_ipsw_cache_list(force: bool = False) -> list[dict[str, Any]]:
+    try:
+        ipsw_paths = list(IPSW_CACHE_DIR.glob("*.ipsw"))
+        dir_sig = tuple(sorted((p.name, p.stat().st_size, int(p.stat().st_mtime)) for p in ipsw_paths if p.exists()))
+    except OSError:
+        ipsw_paths = []
+        dir_sig = ()
+
+    if not force and _ipsw_cache_memo["sig"] == dir_sig:
+        return list(_ipsw_cache_memo["entries"])
+
     index = load_json_file(IPSW_META_FILE)
     entries: list[dict[str, Any]] = []
     updated_index: dict[str, Any] = {}
 
-    for path in sorted(IPSW_CACHE_DIR.glob("*.ipsw"), key=lambda p: p.stat().st_mtime, reverse=True):
-        stat = path.stat()
+    for path in sorted(ipsw_paths, key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
         cached = index.get(path.name)
         if isinstance(cached, dict) and cached.get("sizeBytes") == stat.st_size:
             entry = dict(cached)
@@ -1389,7 +1827,9 @@ def load_ipsw_cache_list() -> list[dict[str, Any]]:
     if updated_index != index:
         atomic_write_json(IPSW_META_FILE, updated_index)
 
-    return entries
+    _ipsw_cache_memo["sig"] = dir_sig
+    _ipsw_cache_memo["entries"] = entries
+    return list(entries)
 
 
 def get_configured_scan_sources() -> list[dict[str, str]]:
@@ -1598,10 +2038,13 @@ def pull_system_ipsw_files(
         if not raw_name.lower().endswith(".ipsw"):
             continue
         try:
-            dest_path = validate_safe_path(IPSW_CACHE_DIR, raw_name, ".ipsw")
-            if dest_path.exists() and dest_path.stat().st_size == src_path.stat().st_size:
+            dest_path = validate_safe_path(IPSW_CACHE_DIR, raw_name, ".ipsw", allow_symlink_file=True)
+            if (dest_path.exists() or dest_path.is_symlink()) and dest_path.exists() and dest_path.stat().st_size == src_path.stat().st_size:
                 skipped.append(raw_name)
                 continue
+
+            if dest_path.is_symlink():
+                dest_path.unlink(missing_ok=True)
 
             if mode == "link":
                 try:
@@ -1623,7 +2066,7 @@ def pull_system_ipsw_files(
     if pulled:
         atomic_write_json(IPSW_META_FILE, index)
 
-    cached_now = load_ipsw_cache_list()
+    cached_now = load_ipsw_cache_list(force=True)
     ibridge_cached = [f for f in cached_now if f.get("firmwareKind") == "ibridge"]
     universal_cached = [f for f in cached_now if f.get("firmwareKind") == "universal_mac"]
 
@@ -1712,6 +2155,15 @@ DEMO_DEVICES_TEMPLATE = [
         "serialNumber": "FVFHX2M4Q6LR",
         "serialSource": "cached",
         "usbLocation": "0x02100000 (Left Rear DFU Port)",
+        "bootromRegisters": {
+            "srtg": "iBoot-5281.0.0.100.45",
+            "cpfm": "0x03 (Production)",
+            "scep": "0x01",
+            "sdom": "0x01 (Darwin)",
+            "ibfl": "0x3C",
+            "cprv": "0x11",
+            "prod": "Production",
+        },
     },
     {
         "ecid": "0x001C88407F2A0918",
@@ -1725,6 +2177,15 @@ DEMO_DEVICES_TEMPLATE = [
         "serialNumber": "C02ZK3B8MD6T",
         "serialSource": "cached",
         "usbLocation": "0x01100000 (Left Front T2 DFU Port)",
+        "bootromRegisters": {
+            "srtg": "iBoot-3401.0.0.1.16",
+            "cpfm": "0x03 (Production)",
+            "scep": "0x01",
+            "sdom": "0x01 (Darwin)",
+            "ibfl": "0x3C",
+            "cprv": "0x10",
+            "prod": "Production",
+        },
     },
 ]
 
@@ -1764,12 +2225,14 @@ state: dict[str, Any] = {
     "devices": [],
     "demo_devices": json.loads(json.dumps(DEMO_DEVICES_TEMPLATE)),
     "active_job": None,
+    "active_proc": None,
     "serial_active": False,
     "serial_port": None,
     "serial_mode": None,
     "serial_log_file": None,
     "serial_task": None,
     "serial_proc": None,
+    "serial_conn": None,
     "poller_task": None,
 }
 
@@ -1783,14 +2246,18 @@ CONSOLE_FAILURE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\b(?:dfu|restore|revive)\s+failed\b", re.IGNORECASE),
     re.compile(r"could not enter dfu|not in dfu|dfu.*(?:error|timeout|failed|aborted)", re.IGNORECASE),
     re.compile(r"device disconnected unexpectedly|lost connection to device", re.IGNORECASE),
-    re.compile(r"\b(?:fatal error|error:|err=|panic\(cpu|kernel panic|sep panic|nand.*error)\b", re.IGNORECASE),
+    re.compile(r"\b(?:fatal error|panic\(cpu|kernel panic|sep panic|nand.*error)\b", re.IGNORECASE),
     re.compile(r"timeout waiting for|timed out waiting|operation aborted|verification failed", re.IGNORECASE),
     re.compile(r"exited with (?:error )?code\s+[1-9]\d*", re.IGNORECASE),
-    re.compile(r"error\s*(?:code)?\s*[:=]\s*-?[1-9]\d*", re.IGNORECASE),
+    re.compile(r"\berr(?:or)?\s*(?:code)?\s*[:=]\s*(?:-?[1-9]\d*|0x[1-9a-f][0-9a-f]*)\b", re.IGNORECASE),
+    re.compile(r"(?:^|\s)error:\s*(?!0(?:\s|$))(?!none\b)(?!ok\b)\S+", re.IGNORECASE),
 ]
 
 CONSOLE_BENIGN_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"\b(?:no errors?|0 errors?|error_count\s*=\s*0|err\s*=\s*0|without error)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:no errors?|0 errors?|error_count\s*=\s*0|err\s*=\s*0x?0\b|error\s*[:=]\s*0x?0\b|status\s*[:=]\s*0\b|without error)\b",
+        re.IGNORECASE,
+    ),
 ]
 
 
@@ -1841,6 +2308,7 @@ async def emit_job_log(
     attempt_log_file: Optional[str] = None,
     failure_reason: Optional[str] = None,
     tool_used: Optional[str] = None,
+    diagnosis: Optional[dict[str, Any]] = None,
 ) -> None:
     payload: dict[str, Any] = {
         "type": "job_log",
@@ -1861,6 +2329,8 @@ async def emit_job_log(
         payload["failureReason"] = failure_reason
     if tool_used is not None:
         payload["toolUsed"] = tool_used
+    if diagnosis is not None:
+        payload["diagnosis"] = diagnosis
 
     if state["active_job"] and state["active_job"].get("jobId") == job_id:
         state["active_job"]["stage"] = stage
@@ -1874,6 +2344,8 @@ async def emit_job_log(
             state["active_job"]["failureReason"] = failure_reason
         if tool_used is not None:
             state["active_job"]["toolUsed"] = tool_used
+        if diagnosis is not None:
+            state["active_job"]["diagnosis"] = diagnosis
         state["active_job"]["logs"].append(f"[{payload['timestamp']}] {message}")
     await hub.broadcast("logs", payload)
 
@@ -2421,35 +2893,312 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
     }
 
 
+@app.post("/api/device/restart")
+async def restart_target_device(req: EnterDfuRequest) -> dict[str, Any]:
+    job_id = f"reboot-{str(uuid.uuid4())[:8]}"
+    canonical_ecid = normalize_ecid(req.ecid) if req.ecid else None
+    target_device = next(
+        (d for d in state.get("devices", []) if canonical_ecid and d.get("ecid") == canonical_ecid),
+        state.get("devices", [None])[0] if state.get("devices") else None,
+    )
+    if not canonical_ecid and target_device:
+        canonical_ecid = target_device.get("ecid")
+
+    state["active_job"] = {
+        "jobId": job_id,
+        "ecid": canonical_ecid or "USB-C-TARGET",
+        "mode": "dfu",
+        "stage": "Restarting Target",
+        "progressPercent": 20,
+        "toolUsed": "macvdmtool / irecovery",
+        "status": "running",
+        "verdict": None,
+        "attemptLogFile": None,
+        "failureReason": None,
+        "diagnosis": None,
+        "logs": [],
+    }
+
+    if state["demo_mode"]:
+        await emit_job_log(
+            job_id,
+            "Sending Reset Signal",
+            50,
+            f"Sending USB-PD reboot command to {canonical_ecid or 'target'}...",
+            "running",
+            canonical_ecid,
+            "dfu",
+            tool_used="macvdmtool",
+        )
+        await asyncio.sleep(0.45)
+        for dev in state["demo_devices"]:
+            if not canonical_ecid or dev["ecid"] == canonical_ecid:
+                dev["mode"] = "Normal"
+                canonical_ecid = dev["ecid"]
+                break
+        await emit_job_log(
+            job_id,
+            "Restart Sent",
+            100,
+            "Target Mac restarted and returned to Normal boot state.",
+            "completed",
+            canonical_ecid,
+            "dfu",
+            verdict="passed",
+            tool_used="macvdmtool",
+        )
+        if canonical_ecid:
+            await device_db.append_history(canonical_ecid, "dfu", "info", "Restarted target device via workbench.")
+        return {"ok": True, "jobId": job_id, "message": "Target Mac restarted cleanly."}
+
+    executed_tool = ""
+    last_error = ""
+    succeeded = False
+    mode_now = (target_device or {}).get("mode", "")
+    udid_now = (target_device or {}).get("udid", "")
+
+    # 1. If in Recovery/RestoreOS, irecovery reboot cleanly exits Recovery
+    irec_bin = resolve_tool_binary("irecovery")
+    if not succeeded and irec_bin and mode_now in ("Recovery", "RestoreOS"):
+        executed_tool = "irecovery"
+        base = [irec_bin]
+        if canonical_ecid:
+            base.extend(["-e", canonical_ecid])
+        await run_cmd([*base, "-c", "setenv auto-boot true"], timeout=6.0)
+        await run_cmd([*base, "-c", "saveenv"], timeout=6.0)
+        rc, out, err = await run_cmd([*base, "-c", "reboot"], timeout=8.0)
+        if rc == 0:
+            succeeded = True
+        else:
+            last_error = (err or out).strip()
+
+    # 2. Try macvdmtool reboot over USB-PD VDM (works even from DFU on Apple Silicon hosts)
+    if not succeeded:
+        rc, out, err = await run_macvdmtool("reboot", use_elevation=req.useElevation)
+        if rc == 0:
+            executed_tool = "macvdmtool"
+            succeeded = True
+        elif err.strip():
+            last_error = err.strip()
+
+    # 3. Try cfgutil restart
+    cfg_bin = resolve_tool_binary("cfgutil")
+    if not succeeded and cfg_bin and canonical_ecid:
+        rc, out, err = await run_cmd([cfg_bin, "-e", canonical_ecid, "restart"], timeout=12.0)
+        if rc == 0:
+            executed_tool = "cfgutil"
+            succeeded = True
+        elif (err or out).strip():
+            last_error = (err or out).strip()
+
+    # 4. Try idevicediagnostics restart (Normal mode usbmuxd)
+    diag_bin = resolve_tool_binary("idevicediagnostics")
+    if not succeeded and diag_bin and udid_now:
+        rc, out, err = await run_cmd([diag_bin, "-u", udid_now, "restart"], timeout=10.0)
+        if rc == 0:
+            executed_tool = "idevicediagnostics"
+            succeeded = True
+        elif (err or out).strip():
+            last_error = (err or out).strip()
+
+    if succeeded:
+        msg = f"Restart command sent successfully via {executed_tool}."
+        await emit_job_log(
+            job_id,
+            "Restart Sent",
+            100,
+            msg,
+            "completed",
+            canonical_ecid,
+            "dfu",
+            verdict="passed",
+            tool_used=executed_tool,
+        )
+        if canonical_ecid:
+            await device_db.append_history(canonical_ecid, "dfu", "info", msg)
+        return {"ok": True, "jobId": job_id, "toolUsed": executed_tool, "message": msg}
+
+    fail_msg = last_error or "Could not restart target via irecovery, macvdmtool, or cfgutil."
+    await emit_job_log(
+        job_id,
+        "Restart Failed",
+        100,
+        fail_msg,
+        "failed",
+        canonical_ecid,
+        "dfu",
+        verdict="failed",
+        failure_reason=fail_msg,
+        tool_used=executed_tool or "restart",
+    )
+    raise HTTPException(status_code=500, detail=fail_msg)
+
+
+@app.post("/api/device/recovery")
+async def enter_recovery_mode(req: EnterDfuRequest) -> dict[str, Any]:
+    job_id = f"rec-{str(uuid.uuid4())[:8]}"
+    canonical_ecid = normalize_ecid(req.ecid) if req.ecid else None
+    target_device = next(
+        (d for d in state.get("devices", []) if canonical_ecid and d.get("ecid") == canonical_ecid),
+        state.get("devices", [None])[0] if state.get("devices") else None,
+    )
+    if not canonical_ecid and target_device:
+        canonical_ecid = target_device.get("ecid")
+
+    state["active_job"] = {
+        "jobId": job_id,
+        "ecid": canonical_ecid or "USB-C-TARGET",
+        "mode": "dfu",
+        "stage": "Entering Recovery Mode",
+        "progressPercent": 20,
+        "toolUsed": "ideviceenterrecovery / cfgutil",
+        "status": "running",
+        "verdict": None,
+        "attemptLogFile": None,
+        "failureReason": None,
+        "diagnosis": None,
+        "logs": [],
+    }
+
+    if state["demo_mode"]:
+        await emit_job_log(
+            job_id,
+            "Switching to Recovery (0x1281)",
+            55,
+            f"Instructing {canonical_ecid or 'target'} to enter Recovery Mode (USB PID 0x1281)...",
+            "running",
+            canonical_ecid,
+            "dfu",
+            tool_used="ideviceenterrecovery",
+        )
+        await asyncio.sleep(0.45)
+        for dev in state["demo_devices"]:
+            if not canonical_ecid or dev["ecid"] == canonical_ecid:
+                dev["mode"] = "Recovery"
+                canonical_ecid = dev["ecid"]
+                break
+        await emit_job_log(
+            job_id,
+            "Recovery Mode Active (0x1281)",
+            100,
+            "Target enumerated in Apple Recovery Mode (USB PID 0x1281).",
+            "completed",
+            canonical_ecid,
+            "dfu",
+            verdict="passed",
+            tool_used="ideviceenterrecovery",
+        )
+        if canonical_ecid:
+            await device_db.append_history(canonical_ecid, "dfu", "info", "Entered Recovery Mode (0x1281).")
+        return {"ok": True, "jobId": job_id, "message": "Target entered Recovery Mode (0x1281)."}
+
+    mode_now = (target_device or {}).get("mode", "")
+    udid_now = (target_device or {}).get("udid", "")
+
+    if mode_now == "Recovery":
+        msg = "Target is already enumerated in Recovery Mode (USB PID 0x1281)."
+        await emit_job_log(job_id, "Recovery Active", 100, msg, "completed", canonical_ecid, "dfu", verdict="passed")
+        return {"ok": True, "jobId": job_id, "message": msg}
+
+    if mode_now == "DFU":
+        fail_msg = (
+            "Target is currently in SecureROM DFU Mode (0x1227). Apple BootROM cannot jump directly to macOS Recovery "
+            "without booting a signed iBEC/IPSW — click Revive to boot RestoreOS, or Restart and hold Power for macOS Recovery."
+        )
+        await emit_job_log(
+            job_id,
+            "DFU State Active",
+            100,
+            fail_msg,
+            "failed",
+            canonical_ecid,
+            "dfu",
+            verdict="failed",
+            failure_reason=fail_msg,
+        )
+        raise HTTPException(status_code=400, detail=fail_msg)
+
+    enter_rec_bin = resolve_tool_binary("ideviceenterrecovery")
+    if enter_rec_bin and udid_now:
+        rc, out, err = await run_cmd([enter_rec_bin, udid_now], timeout=12.0)
+        if rc == 0:
+            msg = f"Sent Enter Recovery command via ideviceenterrecovery for UDID {udid_now}."
+            await emit_job_log(
+                job_id,
+                "Recovery Mode Requested",
+                100,
+                msg,
+                "completed",
+                canonical_ecid,
+                "dfu",
+                verdict="passed",
+                tool_used="ideviceenterrecovery",
+            )
+            if canonical_ecid:
+                await device_db.append_history(canonical_ecid, "dfu", "info", msg)
+            return {"ok": True, "jobId": job_id, "toolUsed": "ideviceenterrecovery", "message": msg}
+        last_err = (err or out).strip()
+    else:
+        last_err = (
+            "No Normal-mode usbmuxd UDID available for ideviceenterrecovery. "
+            "For Apple Silicon Macs, hold the Power button until 'Loading startup options' appears, or use Enter DFU Mode."
+        )
+
+    await emit_job_log(
+        job_id,
+        "Recovery Failed",
+        100,
+        last_err,
+        "failed",
+        canonical_ecid,
+        "dfu",
+        verdict="failed",
+        failure_reason=last_err,
+        tool_used="ideviceenterrecovery",
+    )
+    raise HTTPException(status_code=500, detail=last_err)
+
+
 
 # ------------------------------------------------------------------------------
 # Local IPSW Cache, System Hard-Drive Auto-Discovery & Apple API Resolver
 # ------------------------------------------------------------------------------
 async def fetch_apple_latest_firmware(identifier: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-    url = f"https://api.ipsw.me/v4/device/{identifier}?type=ipsw"
+    candidates = [identifier]
+    if identifier.startswith("iBridge"):
+        for fb in ("iBridge2,14", "iBridge2,16", "iBridge2,19", "iBridge2,1"):
+            if fb not in candidates:
+                candidates.append(fb)
+
+    last_err: Optional[str] = None
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    return None, f"ipsw.me returned HTTP {resp.status} for {identifier}"
-                data = await resp.json()
-                firmwares = [fw for fw in data.get("firmwares", []) if fw.get("signed")]
-                if not firmwares:
-                    return None, f"No signed IPSW returned by Apple catalog for {identifier}"
-                latest = firmwares[0]
-                return (
-                    {
-                        "identifier": identifier,
-                        "version": str(latest.get("version", "")),
-                        "buildId": str(latest.get("buildid", "")),
-                        "url": str(latest.get("url", "")),
-                        "sha1": str(latest.get("sha1sum", "")),
-                        "sizeBytes": int(latest.get("filesize", 0)),
-                        "releaseDate": str(latest.get("releasedate", "")),
-                        "signed": True,
-                    },
-                    None,
-                )
+            for cand in candidates:
+                url = f"https://api.ipsw.me/v4/device/{cand}?type=ipsw"
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        last_err = f"ipsw.me returned HTTP {resp.status} for {cand}"
+                        continue
+                    data = await resp.json()
+                    firmwares = [fw for fw in data.get("firmwares", []) if fw.get("signed")]
+                    if not firmwares:
+                        last_err = f"No signed IPSW returned by Apple catalog for {cand}"
+                        continue
+                    latest = firmwares[0]
+                    return (
+                        {
+                            "identifier": cand,
+                            "version": str(latest.get("version", "")),
+                            "buildId": str(latest.get("buildid", "")),
+                            "url": str(latest.get("url", "")),
+                            "sha1": str(latest.get("sha1sum", "")),
+                            "sizeBytes": int(latest.get("filesize", 0)),
+                            "releaseDate": str(latest.get("releasedate", "")),
+                            "signed": True,
+                        },
+                        None,
+                    )
+        return None, last_err or f"No signed IPSW returned by Apple catalog for {identifier}"
     except Exception as exc:
         return None, f"Offline or unreachable: {exc}"
 
@@ -2531,9 +3280,17 @@ def start_ipsw_download_task(
 
             os.replace(tmp_path, dest_path)
 
+            new_kind = classify_ipsw_firmware_kind(dest_path.name, identifier, [])
             if purge_old_builds:
                 for old_file in IPSW_CACHE_DIR.glob("*.ipsw"):
-                    if old_file.name != dest_path.name and identifier.split(",")[0] in old_file.name:
+                    if old_file.name == dest_path.name:
+                        continue
+                    old_kind = classify_ipsw_firmware_kind(old_file.name, "", [])
+                    same_family = (
+                        (new_kind in ("ibridge", "universal_mac") and old_kind == new_kind)
+                        or (new_kind not in ("ibridge", "universal_mac") and identifier.split(",")[0] in old_file.name)
+                    )
+                    if same_family:
                         try:
                             old_file.unlink()
                         except Exception:
@@ -2548,6 +3305,7 @@ def start_ipsw_download_task(
             entry["verified"] = verified
             index[dest_path.name] = entry
             atomic_write_json(IPSW_META_FILE, index)
+            load_ipsw_cache_list(force=True)
 
             await emit_job_log(
                 job_id,
@@ -2762,18 +3520,20 @@ async def upload_ipsw(file: UploadFile = File(...)) -> dict[str, Any]:
     index = load_json_file(IPSW_META_FILE)
     index[dest_path.name] = entry
     atomic_write_json(IPSW_META_FILE, index)
+    load_ipsw_cache_list(force=True)
     return {"ok": True, "entry": entry}
 
 
 @app.delete("/api/ipsw/{filename}")
 async def delete_ipsw(filename: str) -> dict[str, Any]:
-    target = validate_safe_path(IPSW_CACHE_DIR, filename, ".ipsw")
-    if not target.exists():
+    target = validate_safe_path(IPSW_CACHE_DIR, filename, ".ipsw", allow_symlink_file=True)
+    if not (target.exists() or target.is_symlink()):
         raise HTTPException(status_code=404, detail="Cached IPSW not found.")
     target.unlink()
     index = load_json_file(IPSW_META_FILE)
     index.pop(filename, None)
     atomic_write_json(IPSW_META_FILE, index)
+    load_ipsw_cache_list(force=True)
     return {"ok": True, "deleted": filename}
 
 
@@ -2821,6 +3581,13 @@ async def _tap_device_console_during_restore(
 
 @app.post("/api/ipsw/restore")
 async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
+    active_job = state.get("active_job")
+    if active_job and active_job.get("status") == "running" and active_job.get("mode") in ("dfu", "revive", "restore"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"A firmware operation ({active_job.get('mode')}) is already running on {active_job.get('ecid')}. Abort it first or wait for completion.",
+        )
+
     canonical_ecid = normalize_ecid(req.ecid)
     if not canonical_ecid:
         raise HTTPException(status_code=400, detail="Valid ECID is required.")
@@ -2835,10 +3602,9 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         cached_now = load_ipsw_cache_list()
         best = select_best_ipsw_for_device(cached_now, target_device) if target_device else (cached_now[0] if cached_now else None)
         if not best and not state["demo_mode"]:
-            # Try one automatic whole-MacBook pull before giving up
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
-            cached_now = load_ipsw_cache_list()
+            cached_now = load_ipsw_cache_list(force=True)
             best = select_best_ipsw_for_device(cached_now, target_device) if target_device else (cached_now[0] if cached_now else None)
         if best:
             selected_filename = best["filename"]
@@ -2855,9 +3621,22 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 detail=f"No cached {needed} IPSW found. Run Firmware Analyzer or Auto-Resolve to download from Apple.",
             )
 
+    # Guard against flashing UniversalMac onto an Intel T2 target (or iBridge onto M1-M4)
+    if target_device and target_device.get("requiredFirmwareKind") in ("ibridge", "universal_mac"):
+        req_kind = target_device["requiredFirmwareKind"]
+        sel_kind = classify_ipsw_firmware_kind(selected_filename, "", [])
+        if sel_kind in ("ibridge", "universal_mac") and sel_kind != req_kind:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Firmware architecture mismatch blocked: connected target requires '{req_kind}' "
+                    f"({target_device.get('chipFamily')}), but '{selected_filename}' is '{sel_kind}'."
+                ),
+            )
+
     ipsw_path: Optional[Path] = None
     if not state["demo_mode"]:
-        ipsw_path = validate_safe_path(IPSW_CACHE_DIR, selected_filename, ".ipsw")
+        ipsw_path = validate_safe_path(IPSW_CACHE_DIR, selected_filename, ".ipsw", allow_symlink_file=True)
         if not ipsw_path.exists():
             raise HTTPException(status_code=404, detail=f"Cached IPSW not found: {selected_filename}")
 
@@ -2869,7 +3648,6 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail="Neither cfgutil nor idevicerestore is installed. Run ./setup_and_run.sh.")
 
     job_id = f"{req.mode}-{str(uuid.uuid4())[:8]}"
-    # Always generate a brand-new unique log file for every restore/revive attempt per ECID
     attempt_meta = await device_db.start_attempt_log(
         ecid=canonical_ecid,
         action=req.mode,
@@ -2891,6 +3669,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         "verdict": None,
         "attemptLogFile": attempt_filename,
         "failureReason": None,
+        "diagnosis": None,
         "logs": [],
     }
 
@@ -2930,19 +3709,22 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         try:
             if state["demo_mode"]:
                 stages = [
-                    ("Loading IPSW", 15, "demo-engine", f"Loaded local offline archive ./ipsw_cache/{selected_filename}"),
-                    ("Sending iBSS/iBEC", 38, "device-uart", f"[iBoot-DFU] ECID {canonical_ecid}: Received signed iBSS & iBEC images cleanly"),
-                    ("Updating SoC/BridgeOS", 70, "device-uart", f"[SEP/LLB] Flashing LLB, SEP firmware, and macOS/BridgeOS system volume ({action_label})..."),
-                    ("Verifying", 90, "device-uart", "[APFS] Verified APFS seal, SEP nonce, and BootROM secure boot chain (0 errors)."),
+                    ("Loading IPSW", 8, "demo-engine", f"Loaded local offline archive ./ipsw_cache/{selected_filename}"),
+                    ("Sending iBSS", 25, "device-uart", f"[iBoot-DFU] ECID {canonical_ecid}: Uploaded signed iBSS stage 1 (100%) — DRAM calibrated"),
+                    ("Sending iBEC", 46, "device-uart", f"[iBoot-DFU] APTicket verified; booted signed iBEC into Recovery/RestoreOS handoff (100%)"),
+                    ("Flashing SEP", 68, "device-uart", f"[SEP/LLB] Updating SEPOS enclave firmware, LLB, and SPI NOR partitions (100%)"),
+                    ("Restoring Filesystem", 88, "device-uart", f"[APFS] Writing macOS/BridgeOS filesystem image & system volume ({action_label}) (92%)"),
+                    ("Verifying APFS Seal", 96, "device-uart", "[APFS] Verified APFS cryptographic seal, SEP nonce, and BootROM secure boot chain (0 errors)."),
                     ("Complete", 100, "demo-engine", f"{action_label} completed cleanly for {canonical_ecid}. Device rebooting."),
                 ]
                 for st_name, pct, src, msg in stages:
                     await _record_line(src, msg, st_name, pct)
-                    await asyncio.sleep(0.75)
+                    await asyncio.sleep(0.65)
                 for dev in state["demo_devices"]:
                     if dev["ecid"] == canonical_ecid:
                         dev["mode"] = "Normal"
                 passed, verdict, failure_reason = evaluate_attempt_verdict(req.mode, 0, captured_lines)
+                diagnosis = None if passed else diagnose_dfu_failure("\n".join(captured_lines))
                 await emit_job_log(
                     job_id,
                     "Complete" if passed else "Failed",
@@ -2955,6 +3737,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     attempt_log_file=attempt_filename,
                     failure_reason=failure_reason,
                     tool_used=tool_used,
+                    diagnosis=diagnosis,
                 )
                 await device_db.finalize_attempt_log(
                     ecid=canonical_ecid,
@@ -2965,6 +3748,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     tool_used=tool_used,
                     failure_reason=failure_reason,
                     ipsw_filename=selected_filename,
+                    diagnosis=diagnosis,
                 )
                 return
 
@@ -2976,13 +3760,13 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 10,
             )
 
-            # Attach device console reader concurrently during restore/revive
             console_tap_task = asyncio.create_task(
                 _tap_device_console_during_restore(stop_console_tap, _record_line)
             )
 
             if cfgutil_bin:
-                cmd = [cfgutil_bin, "--verbose", "-e", canonical_ecid, req.mode, "-I", str(ipsw_path)]
+                # Apple Configurator cfgutil uses -v (NOT --verbose)
+                cmd = [cfgutil_bin, "-v", "-e", canonical_ecid, req.mode, "-I", str(ipsw_path)]
             else:
                 assert idevicerestore_bin is not None
                 cmd = [idevicerestore_bin, "-d", "-e", ecid_to_decimal(canonical_ecid)]
@@ -2995,9 +3779,10 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
+            state["active_proc"] = proc
             assert proc.stdout is not None
-            current_stage = "Sending iBSS/iBEC"
-            current_pct = 20
+            current_stage = "Sending iBSS"
+            current_pct = 15
 
             while True:
                 raw_line = await proc.stdout.readline()
@@ -3007,12 +3792,16 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 if not text:
                     continue
                 low = text.lower()
-                if "ibss" in low or "ibec" in low or "boot" in low or "dfu" in low:
-                    current_stage, current_pct = "Sending iBSS/iBEC", max(current_pct, 35)
-                elif "filesystem" in low or "bridge" in low or "nand" in low or "flash" in low or "restoring" in low:
-                    current_stage, current_pct = "Updating SoC/BridgeOS", max(current_pct, 65)
+                if "ibss" in low:
+                    current_stage, current_pct = "Sending iBSS", max(current_pct, 24)
+                elif "ibec" in low or "apticket" in low or "tss" in low or "restoreos" in low:
+                    current_stage, current_pct = "Sending iBEC", max(current_pct, 42)
+                elif "sep" in low or "sepos" in low or "llb" in low or "nor" in low or "baseband" in low:
+                    current_stage, current_pct = "Flashing SEP", max(current_pct, 62)
+                elif "filesystem" in low or "apfs" in low or "system volume" in low or "nand" in low or "bridge" in low or "flash" in low or "restoring" in low:
+                    current_stage, current_pct = "Restoring Filesystem", max(current_pct, 78)
                 elif "verify" in low or "seal" in low:
-                    current_stage, current_pct = "Verifying", max(current_pct, 88)
+                    current_stage, current_pct = "Verifying APFS Seal", max(current_pct, 92)
                 pct_match = re.search(r"(\d{1,3})\s*%", text)
                 if pct_match:
                     parsed_pct = int(pct_match.group(1))
@@ -3028,8 +3817,8 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 except Exception:
                     console_tap_task.cancel()
 
-            # Evaluate BOTH process exit code AND captured device/console logs (e.g., DFU/AMRestore errors)
             passed, verdict, failure_reason = evaluate_attempt_verdict(req.mode, rc, captured_lines)
+            diagnosis = None if passed else diagnose_dfu_failure("\n".join(captured_lines))
             if passed:
                 final_summary = f"{action_label} passed via {tool_used}"
                 await emit_job_log(
@@ -3049,6 +3838,8 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             else:
                 final_summary = f"{action_label} failed via {tool_used} (rc={rc})"
                 detail_msg = failure_reason or f"{tool_used} exited with error code {rc}."
+                if diagnosis:
+                    await _record_line("diagnostics", f"[{diagnosis['code']}] {diagnosis['title']} — {diagnosis['rootCause']}")
                 await emit_job_log(
                     job_id,
                     "Failed",
@@ -3061,6 +3852,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     attempt_log_file=attempt_filename,
                     failure_reason=detail_msg,
                     tool_used=tool_used,
+                    diagnosis=diagnosis,
                 )
                 await emit_serial_frame("system", f"[{req.mode}] VERDICT: FAILED — {detail_msg}")
 
@@ -3073,12 +3865,14 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 tool_used=tool_used,
                 failure_reason=failure_reason,
                 ipsw_filename=selected_filename,
+                diagnosis=diagnosis,
             )
         except Exception as exc:
             stop_console_tap.set()
             if console_tap_task is not None and not console_tap_task.done():
                 console_tap_task.cancel()
             err_msg = f"Restore engine error: {exc}"
+            diagnosis = diagnose_dfu_failure(err_msg + "\n" + "\n".join(captured_lines))
             device_db.append_attempt_line(attempt_path, "engine", err_msg)
             await emit_job_log(
                 job_id,
@@ -3092,6 +3886,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 attempt_log_file=attempt_filename,
                 failure_reason=err_msg,
                 tool_used=tool_used,
+                diagnosis=diagnosis,
             )
             await emit_serial_frame("system", f"[{req.mode}] VERDICT: FAILED — {err_msg}")
             await device_db.finalize_attempt_log(
@@ -3103,7 +3898,11 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 tool_used=tool_used,
                 failure_reason=err_msg,
                 ipsw_filename=selected_filename,
+                diagnosis=diagnosis,
             )
+        finally:
+            if state.get("active_proc") is not None:
+                state["active_proc"] = None
 
     asyncio.create_task(_run_restore_job())
     return {
@@ -3113,6 +3912,46 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         "ipswFilename": selected_filename,
         "attemptLogFile": attempt_filename,
     }
+
+
+@app.post("/api/jobs/abort")
+async def abort_active_job() -> dict[str, Any]:
+    proc = state.get("active_proc")
+    active = state.get("active_job")
+    terminated = False
+    if proc is not None and getattr(proc, "returncode", None) is None:
+        try:
+            proc.terminate()
+            terminated = True
+        except Exception:
+            pass
+    state["active_proc"] = None
+    if active and active.get("status") == "running":
+        await emit_job_log(
+            active["jobId"],
+            "Aborted",
+            100,
+            "Operation aborted by technician.",
+            "failed",
+            active.get("ecid"),
+            active.get("mode"),
+            verdict="failed",
+            attempt_log_file=active.get("attemptLogFile"),
+            failure_reason="Aborted by technician.",
+            tool_used=active.get("toolUsed"),
+        )
+    return {"ok": True, "terminated": terminated}
+
+
+@app.get("/api/diagnostics/dfu-errors")
+async def list_dfu_errors() -> dict[str, Any]:
+    return {"errors": list(DFU_ERROR_KB.values())}
+
+
+@app.post("/api/diagnostics/decode")
+async def decode_dfu_error(req: DiagnoseErrorRequest) -> dict[str, Any]:
+    match = diagnose_dfu_failure(req.query)
+    return {"matched": match is not None, "diagnosis": match}
 
 
 
@@ -3147,8 +3986,15 @@ async def stop_serial_stream_internal() -> None:
             proc.terminate()
         except Exception:
             pass
+    ser_conn = state.get("serial_conn")
+    if ser_conn is not None:
+        try:
+            ser_conn.close()
+        except Exception:
+            pass
     state["serial_task"] = None
     state["serial_proc"] = None
+    state["serial_conn"] = None
     state["serial_port"] = None
 
 
@@ -3278,6 +4124,7 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
             ser_conn = None
             try:
                 ser_conn = serial.Serial(selected_port, baudrate=req.baudrate, timeout=0.25)
+                state["serial_conn"] = ser_conn
                 while state["serial_active"]:
                     raw_bytes = await loop.run_in_executor(None, ser_conn.readline)
                     if raw_bytes:
@@ -3289,6 +4136,7 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
             except Exception as exc:
                 await emit_serial_frame("system", f"error: Serial port read error on {selected_port}: {exc}", log_fh)
             finally:
+                state["serial_conn"] = None
                 if ser_conn is not None:
                     try:
                         ser_conn.close()
@@ -3304,6 +4152,26 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
         "logFile": log_filename,
         "port": state["serial_port"],
     }
+
+
+@app.post("/api/serial/send")
+async def send_serial_command(req: SerialSendRequest) -> dict[str, Any]:
+    if not state.get("serial_active"):
+        raise HTTPException(status_code=400, detail="Serial stream is not active. Attach UART console first.")
+    suffix = "\r\n" if req.appendNewline else ""
+    payload = f"{req.command}{suffix}"
+    if state["demo_mode"]:
+        await emit_serial_frame("system", f"TX> {req.command}")
+        await emit_serial_frame("uart", f"[iBoot-sh] ack '{req.command}' (simulated UART loopback)")
+        return {"ok": True, "bytesWritten": len(payload.encode("utf-8"))}
+
+    ser_conn = state.get("serial_conn")
+    if ser_conn is None or not getattr(ser_conn, "is_open", False):
+        raise HTTPException(status_code=400, detail="No writable UART device open (idevicesyslog is read-only).")
+    loop = asyncio.get_running_loop()
+    written = await loop.run_in_executor(None, ser_conn.write, payload.encode("utf-8", errors="replace"))
+    await emit_serial_frame("system", f"TX> {req.command}")
+    return {"ok": True, "bytesWritten": int(written or 0)}
 
 
 @app.post("/api/serial/stop")

@@ -1,718 +1,651 @@
-import { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   CloudDownload,
   Cpu,
-  FolderArchive,
   FolderPlus,
   FolderSearch,
   HardDrive,
+  Link2,
   RefreshCw,
   Search,
-  ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
-import { formatBytes, formatDateShort } from '../data/dfuPorts';
 import type {
   ConnectedDevice,
   FirmwareKind,
+  IpswCacheEntry,
   IpswStatusResponse,
   RestoreJobState,
   SystemIpswScanResponse,
-  WorkbenchSettings,
+  WorkbenchPage,
 } from '../types';
+import { formatBytes, formatDateShort } from '../data/dfuPorts';
 
 interface IpswManagerPageProps {
-  bridgeConnected: boolean;
   activeDevice: ConnectedDevice | null;
   ipswStatus: IpswStatusResponse | null;
   systemScan: SystemIpswScanResponse | null;
-  settings: WorkbenchSettings;
-  selectedIpswFilename: string | null;
-  isCheckingOnline: boolean;
-  isScanningMac: boolean;
-  isAnalyzingMac: boolean;
+  selectedIpsw: string;
+  onSelectIpsw: (filename: string) => void;
+  onCheckUpdates: (identifier?: string) => Promise<void>;
+  onDownloadLatest: () => Promise<void>;
+  onUploadIpsw: (file: File) => Promise<void>;
+  onDeleteIpsw: (filename: string) => Promise<void>;
+  onScanSystem: () => Promise<void>;
+  onPullSystemIpsw: (sourcePaths?: string[], mode?: 'link' | 'copy') => Promise<void>;
+  onAddCustomFolder: (folderPath: string) => Promise<void>;
+  onAutoResolve: () => Promise<void>;
+  isCheckingUpdates: boolean;
+  isScanningSystem: boolean;
   isPullingSystem: boolean;
   isAutoResolving: boolean;
-  isUploading: boolean;
   activeJob: RestoreJobState | null;
-  onSelectIpsw: (filename: string) => void;
-  onCheckAppleServers: (identifier?: string) => void;
-  onAutoResolveIpsw: (identifier?: string) => void;
-  onAnalyzeWholeMac: () => void;
-  onDownloadLatest: (purgeOld: boolean) => void;
-  onUploadIpsw: (file: File) => void;
-  onDeleteIpsw: (filename: string) => void;
-  onScanMacDrive: () => void;
-  onPullSystemIpsws: (sourcePaths?: string[], mode?: 'link' | 'copy') => void;
-  onUpdateScanSettings: (patch: Partial<WorkbenchSettings>) => Promise<void>;
+  onNavigate: (page: WorkbenchPage) => void;
 }
 
-function renderFirmwareKindLabel(kind?: FirmwareKind) {
-  if (kind === 'ibridge') {
-    return { label: 'iBridgeOS (T2)', cls: 'text-[#F59E0B] font-semibold' };
-  }
-  if (kind === 'universal_mac') {
-    return { label: 'UniversalMac (M1–M4)', cls: 'text-[#60A5FA] font-semibold' };
-  }
-  if (kind === 'ios') {
-    return { label: 'iOS / iPadOS', cls: 'text-[#94A3B8]' };
-  }
-  return { label: 'Apple IPSW', cls: 'text-[#94A3B8]' };
+type KindFilter = 'all' | 'ibridge' | 'universal_mac' | 'ios';
+
+function getKind(entry: IpswCacheEntry): FirmwareKind {
+  if (entry.firmwareKind) return entry.firmwareKind;
+  const low = entry.filename.toLowerCase();
+  if (low.includes('ibridge')) return 'ibridge';
+  if (low.includes('universalmac')) return 'universal_mac';
+  return 'other';
 }
 
-export function IpswManagerPage({
-  bridgeConnected,
+export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
   activeDevice,
   ipswStatus,
   systemScan,
-  settings,
-  selectedIpswFilename,
-  isCheckingOnline,
-  isScanningMac,
-  isAnalyzingMac,
-  isPullingSystem,
-  isAutoResolving,
-  isUploading,
-  activeJob,
+  selectedIpsw,
   onSelectIpsw,
-  onCheckAppleServers,
-  onAutoResolveIpsw,
-  onAnalyzeWholeMac,
+  onCheckUpdates,
   onDownloadLatest,
   onUploadIpsw,
   onDeleteIpsw,
-  onScanMacDrive,
-  onPullSystemIpsws,
-  onUpdateScanSettings,
-}: IpswManagerPageProps) {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  onScanSystem,
+  onPullSystemIpsw,
+  onAddCustomFolder,
+  onAutoResolve,
+  isCheckingUpdates,
+  isScanningSystem,
+  isPullingSystem,
+  isAutoResolving,
+  activeJob,
+  onNavigate,
+}) => {
+  const [kindFilter, setKindFilter] = useState<KindFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [customFolderDraft, setCustomFolderDraft] = useState('');
+  const [addingFolder, setAddingFolder] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [lookupIdentifier, setLookupIdentifier] = useState('');
-  const [customFolderInput, setCustomFolderInput] = useState('');
-  const [dragActive, setDragActive] = useState(false);
-  const [purgeOldBuilds, setPurgeOldBuilds] = useState(true);
-
-  const effectiveIdentifier =
-    lookupIdentifier.trim() ||
-    activeDevice?.fallbackApiIdentifier ||
-    activeDevice?.productType ||
-    'MacBookAir10,1';
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const cachedFiles = ipswStatus?.files ?? [];
   const discoveredFiles = systemScan?.discovered ?? [];
-  const folders = systemScan?.folders ?? [];
-  const remoteLatest = ipswStatus?.remoteLatest ?? null;
-  const updateStatus = ipswStatus?.updateStatus ?? 'no_local_cache';
 
   const filteredCached = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return cachedFiles;
-    return cachedFiles.filter(
-      (f) =>
+    return cachedFiles.filter((f) => {
+      const k = getKind(f);
+      if (kindFilter !== 'all' && k !== kindFilter) return false;
+      if (!q) return true;
+      return (
         f.filename.toLowerCase().includes(q) ||
-        f.identifier.toLowerCase().includes(q) ||
         f.version.toLowerCase().includes(q) ||
         f.buildId.toLowerCase().includes(q) ||
-        (f.source || '').toLowerCase().includes(q)
-    );
-  }, [cachedFiles, searchQuery]);
+        f.identifier.toLowerCase().includes(q)
+      );
+    });
+  }, [cachedFiles, kindFilter, searchQuery]);
 
-  const filteredDiscovered = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return discoveredFiles;
-    return discoveredFiles.filter(
-      (f) =>
-        f.filename.toLowerCase().includes(q) ||
-        f.identifier.toLowerCase().includes(q) ||
-        f.version.toLowerCase().includes(q) ||
-        f.buildId.toLowerCase().includes(q) ||
-        (f.source || '').toLowerCase().includes(q)
-    );
-  }, [discoveredFiles, searchQuery]);
+  const uncachedDiscovered = useMemo(
+    () => discoveredFiles.filter((d) => !d.alreadyInCache),
+    [discoveredFiles]
+  );
 
-  const unpulledCount = discoveredFiles.filter((f) => !f.alreadyInCache).length;
+  const latestIbridge =
+    ipswStatus?.latestIbridge ??
+    cachedFiles.find((f) => getKind(f) === 'ibridge') ??
+    null;
 
-  const handleAddCustomFolder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = customFolderInput.trim();
-    if (!trimmed) return;
-    const next = Array.from(new Set([...settings.customFolders, trimmed]));
-    await onUpdateScanSettings({ customFolders: next });
-    setCustomFolderInput('');
-    onScanMacDrive();
+  const latestUniversal =
+    ipswStatus?.latestUniversalMac ??
+    cachedFiles.find((f) => getKind(f) === 'universal_mac') ??
+    null;
+
+  const isDownloading =
+    activeJob?.mode === 'download' && activeJob.status === 'running';
+
+  const handleFileUpload = async (file: File) => {
+    setUploading(true);
+    try {
+      await onUploadIpsw(file);
+    } finally {
+      setUploading(false);
+    }
   };
 
-  const handleRemoveCustomFolder = async (folderPath: string) => {
-    const next = settings.customFolders.filter((p) => p !== folderPath);
-    await onUpdateScanSettings({ customFolders: next });
-    onScanMacDrive();
-  };
-
-  const handleDrop = (e: React.DragEvent) => {
+  const handleAddFolder = async (e: React.FormEvent) => {
     e.preventDefault();
-    setDragActive(false);
-    const dropped = e.dataTransfer.files?.[0];
-    if (dropped && dropped.name.toLowerCase().endsWith('.ipsw')) {
-      onUploadIpsw(dropped);
+    if (!customFolderDraft.trim()) return;
+    setAddingFolder(true);
+    try {
+      await onAddCustomFolder(customFolderDraft.trim());
+      setCustomFolderDraft('');
+    } finally {
+      setAddingFolder(false);
     }
   };
 
   return (
     <div className="space-y-6">
-      {/* Page Header & Global Firmware Search */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
         <div>
-          <h1 className="text-xl font-semibold text-[#F1F5F9] tracking-tight">
-            Local IPSW Firmware Manager
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
+            Local IPSW Firmware Analyzer &amp; Cache
           </h1>
-          <p className="text-xs text-[#94A3B8] mt-1">
-            Automatically discovers existing Finder &amp; Apple Configurator firmware on your Mac hard drive, pulls them into local cache, and downloads from Apple API if missing.
+          <p className="mt-1 text-sm text-slate-400">
+            Whole-MacBook Spotlight &amp; Apple Configurator/Finder firmware discovery, offline cache management, and Apple API resolver.
           </p>
         </div>
 
-        <div className="relative w-full sm:w-80">
-          <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search IPSW by model, version, build, folder..."
-            className="w-full pl-8 pr-3 py-2 text-xs font-mono text-[#F1F5F9] bg-[#131922] border border-[#1E293B] rounded-md focus:outline-none focus:border-[#3B82F6]"
-          />
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={isScanningSystem || isPullingSystem}
+            onClick={() => void onScanSystem()}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#0D121A] px-3 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <FolderSearch className={`h-3.5 w-3.5 text-blue-400 ${isScanningSystem ? 'animate-pulse' : ''}`} />
+            <span>{isScanningSystem ? 'Scanning MacBook...' : 'Scan Whole MacBook'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isAutoResolving}
+            onClick={() => void onAutoResolve()}
+            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>{isAutoResolving ? 'Resolving...' : 'Auto-Resolve Target IPSW'}</span>
+          </button>
         </div>
       </div>
 
-      {/* Download Progress Strip (when downloading from Apple CDN) */}
-      {activeJob && activeJob.mode === 'download' && (
-        <section className="bg-[#131922] border border-[#3B82F6]/40 rounded-lg p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
-            <span className="text-[#93C5FD] font-semibold">
-              ● {activeJob.stage} ({activeJob.ecid})
+      {/* Dual Architecture Readiness Strip: T2 iBridgeOS vs Apple Silicon UniversalMac */}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-xs">
+              <Cpu className="h-4 w-4 text-amber-400 shrink-0" />
+              <span className="font-semibold text-slate-100">Apple T2 / iBridgeOS (0x8012)</span>
+              <span className="text-slate-700">·</span>
+              <span className={latestIbridge ? 'font-mono text-emerald-400' : 'font-mono text-amber-400'}>
+                {latestIbridge ? 'CACHED' : 'MISSING'}
+              </span>
+            </div>
+            <div className="mt-1.5 font-mono text-xs text-slate-300 truncate">
+              {latestIbridge
+                ? `${latestIbridge.filename} (v${latestIbridge.version} · ${latestIbridge.buildId})`
+                : 'No iBridge IPSW cached yet — scan MacBook or fetch iBridge2,14'}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isCheckingUpdates}
+            onClick={() => void onCheckUpdates('iBridge2,14')}
+            className="rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            Check Apple API
+          </button>
+        </div>
+
+        <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-xs">
+              <Cpu className="h-4 w-4 text-blue-400 shrink-0" />
+              <span className="font-semibold text-slate-100">Apple Silicon UniversalMac (M1–M4)</span>
+              <span className="text-slate-700">·</span>
+              <span className={latestUniversal ? 'font-mono text-emerald-400' : 'font-mono text-amber-400'}>
+                {latestUniversal ? 'CACHED' : 'MISSING'}
+              </span>
+            </div>
+            <div className="mt-1.5 font-mono text-xs text-slate-300 truncate">
+              {latestUniversal
+                ? `${latestUniversal.filename} (v${latestUniversal.version} · ${latestUniversal.buildId})`
+                : 'No UniversalMac IPSW cached yet — scan MacBook or fetch latest macOS'}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isCheckingUpdates}
+            onClick={() => void onCheckUpdates(activeDevice?.requiredFirmwareKind === 'universal_mac' ? activeDevice.productType : 'MacBookAir10,1')}
+            className="rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            Check Apple API
+          </button>
+        </div>
+      </div>
+
+      {/* Apple API Update Banner (when remote latest was checked) */}
+      {ipswStatus?.remoteLatest && (
+        <section className="rounded-lg border border-blue-500/40 bg-[#0D1524] p-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <CloudDownload className="h-4 w-4 text-blue-400 shrink-0" />
+              <span className="font-semibold text-slate-100">
+                Latest Signed Apple Firmware ({ipswStatus.remoteLatest.identifier})
+              </span>
+              <span className="text-slate-600">·</span>
+              <span className="font-mono text-blue-300">
+                v{ipswStatus.remoteLatest.version} ({ipswStatus.remoteLatest.buildId})
+              </span>
+              <span className="text-slate-600">·</span>
+              <span className="font-mono text-slate-400">
+                {formatBytes(ipswStatus.remoteLatest.sizeBytes)}
+              </span>
+            </div>
+            <div className="font-mono text-[11px] text-slate-400">
+              Status:{' '}
+              <span className={ipswStatus.updateStatus === 'up_to_date' ? 'text-emerald-400' : 'text-amber-300'}>
+                {ipswStatus.updateStatus.replace(/_/g, ' ').toUpperCase()}
+              </span>{' '}
+              · SHA-1: {ipswStatus.remoteLatest.sha1 || 'Verified on download'}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={isDownloading}
+            onClick={() => void onDownloadLatest()}
+            className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <CloudDownload className="h-4 w-4" />
+            <span>
+              {isDownloading
+                ? `Downloading (${activeJob?.progressPercent ?? 0}%)...`
+                : 'Download & Cache Offline'}
             </span>
-            <span className="text-[#F1F5F9] tabular-nums">{activeJob.progressPercent}%</span>
-          </div>
-          <div className="w-full h-1.5 bg-[#0A0E14] rounded-full overflow-hidden">
-            <div
-              className="h-full bg-[#3B82F6] transition-all duration-300"
-              style={{ width: `${Math.max(3, activeJob.progressPercent)}%` }}
-            />
-          </div>
-          {activeJob.logs.length > 0 && (
-            <p className="text-xs font-mono text-[#94A3B8] truncate">
-              {activeJob.logs[activeJob.logs.length - 1]}
-            </p>
-          )}
+          </button>
         </section>
       )}
 
-      {/* SECTION 1: Automatic Apple API Resolver & Online Catalog Check */}
-      <section className="bg-[#131922] border border-[#1E293B] rounded-lg p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-sm font-semibold text-[#F1F5F9]">
-              Automatic Firmware Resolution (Local Drive → Apple API)
-            </h2>
-            <p className="text-xs text-[#94A3B8]">
-              Checks <span className="font-mono text-[#CBD5E1]">./ipsw_cache/</span> first, then pulls from macOS Finder / Apple Configurator folders, and automatically downloads from Apple if not present locally.
-            </p>
+      {/* Active Download Progress Bar */}
+      {isDownloading && activeJob && (
+        <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-200">{activeJob.stage}</span>
+            <span className="font-mono text-blue-400">{activeJob.progressPercent}%</span>
+          </div>
+          <div className="h-1.5 w-full rounded bg-slate-900 overflow-hidden">
+            <div
+              className="h-full bg-blue-500 transition-all duration-300"
+              style={{ width: `${activeJob.progressPercent}%` }}
+            />
+          </div>
+          {activeJob.logs.length > 0 && (
+            <div className="font-mono text-[11px] text-slate-400 truncate">
+              {activeJob.logs[activeJob.logs.length - 1]}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Cached IPSW Repository Table */}
+      <section className="rounded-lg border border-slate-800 bg-[#0D121A]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: `All Cached (${cachedFiles.length})` },
+                { id: 'ibridge', label: `iBridgeOS T2 (${cachedFiles.filter((f) => getKind(f) === 'ibridge').length})` },
+                { id: 'universal_mac', label: `UniversalMac (${cachedFiles.filter((f) => getKind(f) === 'universal_mac').length})` },
+                { id: 'ios', label: `iOS (${cachedFiles.filter((f) => getKind(f) === 'ios').length})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setKindFilter(tab.id)}
+                className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  kindFilter === tab.id
+                    ? 'bg-slate-800 text-slate-100'
+                    : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[220px] flex-1 max-w-xs">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
             <input
               type="text"
-              value={lookupIdentifier}
-              onChange={(e) => setLookupIdentifier(e.target.value)}
-              placeholder={
-                activeDevice?.fallbackApiIdentifier ||
-                activeDevice?.productType ||
-                'iBridge2,1 / MacBookAir10,1'
-              }
-              aria-label="Target Apple ProductType identifier"
-              className="w-44 px-3 py-2 text-xs font-mono text-[#F1F5F9] bg-[#0A0E14] border border-[#1E293B] rounded-md focus:outline-none focus:border-[#3B82F6]"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter filename, build, version..."
+              className="w-full rounded-md border border-slate-800 bg-[#070A0F] py-1.5 pl-8 pr-7 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
             />
-            <button
-              type="button"
-              onClick={() => onCheckAppleServers(effectiveIdentifier)}
-              disabled={!bridgeConnected || isCheckingOnline}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#F1F5F9] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isCheckingOnline ? 'animate-spin' : ''}`} />
-              {isCheckingOnline ? 'Checking...' : 'Check Apple API'}
-            </button>
-            <button
-              type="button"
-              onClick={() => onAutoResolveIpsw(effectiveIdentifier)}
-              disabled={!bridgeConnected || isAutoResolving}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
-            >
-              <CloudDownload className="w-3.5 h-3.5" />
-              {isAutoResolving ? 'Resolving...' : 'Auto-Resolve & Fetch'}
-            </button>
-          </div>
-        </div>
-
-        {/* Remote Update Banner */}
-        {remoteLatest && updateStatus === 'update_available' && (
-          <div className="p-4 bg-[#0A0E14] border border-[#F59E0B]/40 rounded-md flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-0.5">
-              <p className="text-xs font-semibold text-[#F1F5F9]">
-                ▲ Newer Signed Apple Firmware Available: v{remoteLatest.version} (Build {remoteLatest.buildId})
-              </p>
-              <p className="text-xs font-mono text-[#94A3B8] tabular-nums">
-                {remoteLatest.identifier} · {formatBytes(remoteLatest.sizeBytes)} · SHA1 {remoteLatest.sha1.slice(0, 12)}...
-              </p>
-            </div>
-            <div className="flex items-center gap-3">
-              <label className="flex items-center gap-1.5 text-xs text-[#CBD5E1] cursor-pointer whitespace-nowrap">
-                <input
-                  type="checkbox"
-                  checked={purgeOldBuilds}
-                  onChange={(e) => setPurgeOldBuilds(e.target.checked)}
-                  className="accent-[#3B82F6]"
-                />
-                Purge old build
-              </label>
+            {searchQuery && (
               <button
                 type="button"
-                onClick={() => onDownloadLatest(purgeOldBuilds)}
-                disabled={!bridgeConnected}
-                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] rounded-md whitespace-nowrap shrink-0"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
               >
-                <CloudDownload className="w-3.5 h-3.5" />
-                Download to Cache
-              </button>
-            </div>
-          </div>
-        )}
-
-        {ipswStatus?.onlineError && (
-          <p className="text-xs font-mono text-[#F59E0B]">
-            Apple API notice: {ipswStatus.onlineError}
-          </p>
-        )}
-      </section>
-
-      {/* SECTION 2: Whole-MacBook Firmware Analyzer (iBridgeOS & UniversalMac Auto-Cache) */}
-      <section className="bg-[#131922] border border-[#1E293B] rounded-lg overflow-hidden">
-        <div className="px-6 py-4 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-sm font-semibold text-[#F1F5F9] flex items-center gap-2">
-              <FolderSearch className="w-4 h-4 text-[#10B981]" />
-              Whole-MacBook Firmware Analyzer (iBridgeOS &amp; UniversalMac)
-            </h2>
-            <p className="text-xs text-[#94A3B8]">
-              Searches your entire MacBook (Spotlight, Apple Configurator, Finder Software Updates, Downloads, Desktop, and custom folders) for all <span className="font-mono text-[#F59E0B]">iBridgeOS</span> and <span className="font-mono text-[#60A5FA]">UniversalMac</span> restore versions and stores them in <span className="font-mono text-[#CBD5E1]">./ipsw_cache/</span> for instant DFU auto-selection.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onAnalyzeWholeMac}
-              disabled={!bridgeConnected || isAnalyzingMac}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#10B981] hover:bg-[#059669] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
-            >
-              <FolderSearch className={`w-3.5 h-3.5 ${isAnalyzingMac ? 'animate-pulse' : ''}`} />
-              {isAnalyzingMac
-                ? 'Analyzing Whole MacBook...'
-                : 'Analyze Whole MacBook & Cache All'}
-            </button>
-
-            <button
-              type="button"
-              onClick={onScanMacDrive}
-              disabled={!bridgeConnected || isScanningMac || isAnalyzingMac}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#F1F5F9] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isScanningMac ? 'animate-spin' : ''}`} />
-              {isScanningMac ? 'Scanning...' : 'Scan Only'}
-            </button>
-
-            {unpulledCount > 0 && (
-              <button
-                type="button"
-                onClick={() => onPullSystemIpsws(undefined, 'link')}
-                disabled={!bridgeConnected || isPullingSystem}
-                className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#F1F5F9] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0"
-              >
-                <HardDrive className="w-3.5 h-3.5 text-[#10B981]" />
-                {isPullingSystem ? 'Pulling...' : `Cache ${unpulledCount} New`}
+                <X className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
         </div>
 
-        {/* Auto-Selection Readiness Strip: iBridgeOS (T2) vs UniversalMac (M1-M4) */}
-        <div className="px-6 py-3.5 bg-[#0A0E14] border-b border-[#1E293B] grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="flex items-start justify-between gap-3 pr-2 md:border-r border-[#1E293B]">
-            <div className="space-y-0.5 min-w-0">
-              <div className="flex items-center gap-2 text-xs font-mono">
-                <Cpu className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
-                <span className="font-semibold text-[#F59E0B]">Apple T2 (iBridgeOS)</span>
-                <span className="text-[#475569]">·</span>
-                <span className="text-[#CBD5E1] tabular-nums">
-                  {ipswStatus?.ibridgeCount ?? 0} cached
-                </span>
-              </div>
-              <p className="text-[11px] font-mono text-[#94A3B8] truncate">
-                {ipswStatus?.latestIbridge
-                  ? `Auto-selects: ${ipswStatus.latestIbridge.filename} (v${ipswStatus.latestIbridge.version})`
-                  : 'No iBridgeOS .ipsw cached — click Analyze Whole MacBook or Auto-Resolve'}
-              </p>
+        {filteredCached.length === 0 ? (
+          <div className="p-8 text-center space-y-2">
+            <HardDrive className="mx-auto h-7 w-7 text-slate-600" />
+            <div className="text-sm font-medium text-slate-300">
+              No matching IPSW archives in ./ipsw_cache
             </div>
-            <span
-              className={`text-[11px] font-mono whitespace-nowrap shrink-0 ${
-                ipswStatus?.latestIbridge ? 'text-[#10B981]' : 'text-[#64748B]'
-              }`}
-            >
-              {ipswStatus?.latestIbridge ? '● Ready' : '○ Missing'}
-            </span>
-          </div>
-
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-0.5 min-w-0">
-              <div className="flex items-center gap-2 text-xs font-mono">
-                <Cpu className="w-3.5 h-3.5 text-[#3B82F6] shrink-0" />
-                <span className="font-semibold text-[#60A5FA]">Apple Silicon M1–M4 (UniversalMac)</span>
-                <span className="text-[#475569]">·</span>
-                <span className="text-[#CBD5E1] tabular-nums">
-                  {ipswStatus?.universalMacCount ?? 0} cached
-                </span>
-              </div>
-              <p className="text-[11px] font-mono text-[#94A3B8] truncate">
-                {ipswStatus?.latestUniversalMac
-                  ? `Auto-selects: ${ipswStatus.latestUniversalMac.filename} (v${ipswStatus.latestUniversalMac.version})`
-                  : 'No UniversalMac .ipsw cached — click Analyze Whole MacBook or Auto-Resolve'}
-              </p>
-            </div>
-            <span
-              className={`text-[11px] font-mono whitespace-nowrap shrink-0 ${
-                ipswStatus?.latestUniversalMac ? 'text-[#10B981]' : 'text-[#64748B]'
-              }`}
-            >
-              {ipswStatus?.latestUniversalMac ? '● Ready' : '○ Missing'}
-            </span>
-          </div>
-        </div>
-
-        {/* Automation Toggles + Custom Mac Folder Input */}
-        <div className="px-6 py-3.5 bg-[#0F141C] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-5 text-xs text-[#CBD5E1]">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={settings.autoPullSystemIpsw}
-                onChange={(e) => onUpdateScanSettings({ autoPullSystemIpsw: e.target.checked })}
-                disabled={!bridgeConnected}
-                className="accent-[#3B82F6]"
-              />
-              Auto-pull Finder &amp; Configurator IPSWs on launch
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={settings.autoDownloadMissingIpsw}
-                onChange={(e) =>
-                  onUpdateScanSettings({ autoDownloadMissingIpsw: e.target.checked })
-                }
-                disabled={!bridgeConnected}
-                className="accent-[#3B82F6]"
-              />
-              Auto-download from Apple API if missing locally
-            </label>
-          </div>
-
-          <form onSubmit={handleAddCustomFolder} className="flex items-center gap-2 w-full md:w-auto">
-            <input
-              type="text"
-              value={customFolderInput}
-              onChange={(e) => setCustomFolderInput(e.target.value)}
-              placeholder="Add custom Mac folder (e.g. ~/Desktop/IPSW or /Volumes/SSD)"
-              className="flex-1 md:w-72 px-3 py-1.5 text-xs font-mono text-[#F1F5F9] bg-[#0A0E14] border border-[#1E293B] rounded focus:outline-none focus:border-[#3B82F6]"
-            />
-            <button
-              type="submit"
-              disabled={!bridgeConnected || !customFolderInput.trim()}
-              className="flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#E2E8F0] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded whitespace-nowrap shrink-0"
-            >
-              <FolderPlus className="w-3.5 h-3.5" />
-              Add Folder
-            </button>
-          </form>
-        </div>
-
-        {/* Monitored macOS Folders Grid */}
-        <div className="p-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          {folders.length === 0 ? (
-            <p className="col-span-full text-xs text-[#64748B]">
-              Connect the local macOS bridge to scan Apple Configurator and Finder firmware directories.
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              Scan your MacBook to auto-pull Apple Configurator / Finder IPSW files, check Apple API above, or drop a local .ipsw archive below.
             </p>
-          ) : (
-            folders.map((folder) => {
-              const isCustom = folder.id.startsWith('custom_');
-              return (
-                <div
-                  key={folder.id}
-                  className="p-3.5 bg-[#0A0E14] border border-[#1E293B] rounded-md space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#E2E8F0] truncate">
-                      {folder.label}
-                    </span>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span
-                        className={`text-[11px] font-mono tabular-nums ${
-                          folder.error
-                            ? 'text-[#F59E0B]'
-                            : folder.foundCount > 0
-                            ? 'text-[#10B981]'
-                            : 'text-[#64748B]'
-                        }`}
-                      >
-                        {folder.error
-                          ? 'Permission Needed'
-                          : !folder.exists
-                          ? 'Not Created Yet'
-                          : `${folder.foundCount} IPSW`}
-                      </span>
-                      {isCustom && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveCustomFolder(folder.path)}
-                          className="text-[#64748B] hover:text-[#EF4444]"
-                          title="Remove custom folder"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <p className="text-[11px] font-mono text-[#64748B] truncate" title={folder.path}>
-                    {folder.path}
-                  </p>
-                  {folder.error && (
-                    <p className="text-[11px] text-[#F59E0B] leading-snug">{folder.error}</p>
-                  )}
-                </div>
-              );
-            })
-          )}
-        </div>
-
-        {/* Discovered System IPSWs Ready to Pull */}
-        {filteredDiscovered.length > 0 && (
-          <div className="border-t border-[#1E293B] divide-y divide-[#1E293B]/70">
-            <div className="px-6 py-2.5 bg-[#0F141C] flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#CBD5E1]">
-              <span>Found Across MacBook ({filteredDiscovered.length})</span>
-              {systemScan?.summary && (
-                <span className="font-mono text-[11px] font-normal text-[#94A3B8] tabular-nums">
-                  {systemScan.summary.ibridgeCount} iBridgeOS · {systemScan.summary.universalMacCount}{' '}
-                  UniversalMac
-                  {systemScan.summary.spotlightExtraCount > 0
-                    ? ` · ${systemScan.summary.spotlightExtraCount} via Spotlight/Drive`
-                    : ''}
-                </span>
-              )}
-            </div>
-            {filteredDiscovered.map((item) => {
-              const kindInfo = renderFirmwareKindLabel(item.firmwareKind);
-              return (
-                <div
-                  key={item.sourcePath}
-                  className="px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-2 font-mono">
-                      <span className={kindInfo.cls}>{kindInfo.label}</span>
-                      <span className="text-[#475569]">·</span>
-                      <span className="font-semibold text-[#F1F5F9] truncate">{item.filename}</span>
-                    </div>
-                    <p className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
-                      v{item.version} ({item.buildId}) · {formatBytes(item.sizeBytes)} · {item.source}
-                    </p>
-                  </div>
-                  {item.alreadyInCache ? (
-                    <span className="text-xs font-mono text-[#10B981] whitespace-nowrap">
-                      ● Cached
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => onPullSystemIpsws([item.sourcePath], 'link')}
-                      disabled={isPullingSystem}
-                      className="px-3 py-1.5 text-xs font-medium text-[#F1F5F9] bg-[#1E293B] hover:bg-[#2A374C] rounded whitespace-nowrap shrink-0"
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-800 bg-[#090D14] text-[11px] uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-5 py-2.5 font-medium">Firmware Archive</th>
+                  <th className="px-4 py-2.5 font-medium">Class</th>
+                  <th className="px-4 py-2.5 font-medium">Version / Build</th>
+                  <th className="px-4 py-2.5 font-medium">Size</th>
+                  <th className="px-4 py-2.5 font-medium">Source</th>
+                  <th className="px-5 py-2.5 text-right font-medium">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {filteredCached.map((file) => {
+                  const kind = getKind(file);
+                  const isSelected = selectedIpsw === file.filename;
+                  return (
+                    <tr
+                      key={file.filename}
+                      className={`transition-colors ${
+                        isSelected ? 'bg-blue-500/8' : 'hover:bg-slate-900/40'
+                      }`}
                     >
-                      Pull Into Cache
-                    </button>
-                  )}
-                </div>
-              );
-            })}
+                      <td className="px-5 py-3">
+                        <div className="font-mono text-xs font-medium text-slate-100">
+                          {file.filename}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-slate-500">
+                          {file.verified ? 'SHA-1 Verified' : 'Local Archive'} · {formatDateShort(file.downloadedAt)}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 font-mono whitespace-nowrap">
+                        <span
+                          className={
+                            kind === 'ibridge'
+                              ? 'text-amber-400'
+                              : kind === 'universal_mac'
+                                ? 'text-blue-400'
+                                : 'text-slate-400'
+                          }
+                        >
+                          {kind === 'ibridge'
+                            ? 'iBridgeOS (T2)'
+                            : kind === 'universal_mac'
+                              ? 'UniversalMac'
+                              : kind.toUpperCase()}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 font-mono text-slate-200 whitespace-nowrap">
+                        v{file.version} <span className="text-slate-500">({file.buildId})</span>
+                      </td>
+                      <td className="px-4 py-3 font-mono text-slate-300 whitespace-nowrap">
+                        {formatBytes(file.sizeBytes)}
+                      </td>
+                      <td className="px-4 py-3 text-slate-400 max-w-[200px] truncate">
+                        {file.source ?? 'Local Cache'}
+                      </td>
+                      <td className="px-5 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectIpsw(file.filename);
+                              onNavigate('dfu-restore');
+                            }}
+                            className={`rounded px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
+                              isSelected
+                                ? 'bg-emerald-600/20 border border-emerald-500/40 text-emerald-300'
+                                : 'bg-blue-600 text-white hover:bg-blue-500'
+                            }`}
+                          >
+                            {isSelected ? 'Selected' : 'Use for DFU'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onDeleteIpsw(file.filename)}
+                            className="rounded border border-slate-800 p-1.5 text-slate-500 hover:border-red-500/40 hover:text-red-400"
+                            title="Remove from local cache"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
       </section>
 
-      {/* SECTION 3: Workbench Local Cache (./ipsw_cache/) + Drag-Drop Import */}
-      <section className="bg-[#131922] border border-[#1E293B] rounded-lg overflow-hidden">
-        <div className="px-6 py-4 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-[#F1F5F9]">
-              Workbench Offline Firmware Cache (<span className="font-mono">./ipsw_cache/</span>)
-            </h2>
-            <p className="text-xs font-mono text-[#94A3B8] mt-0.5 tabular-nums">
-              {filteredCached.length} cached archives · Ready for 100% offline Revive &amp; Restore
-            </p>
-          </div>
-          <span className="text-xs font-mono text-[#10B981]">
-            {filteredCached.length > 0 ? '● Offline Storage Ready' : '○ Empty Cache'}
-          </span>
-        </div>
-
-        <div className="divide-y divide-[#1E293B]/80">
-          {filteredCached.length === 0 ? (
-            <div className="px-6 py-10 text-center space-y-2">
-              <FolderArchive className="w-6 h-6 text-[#64748B] mx-auto" />
-              <p className="text-xs font-medium text-[#CBD5E1]">
-                {cachedFiles.length === 0
-                  ? 'No .ipsw files inside ./ipsw_cache/ yet'
-                  : 'No cached IPSW files match your search filter'}
-              </p>
-              <p className="text-xs text-[#94A3B8]">
-                Pull existing files from Finder / Apple Configurator above, click Auto-Resolve to fetch from Apple, or drop an .ipsw file below.
+      {/* Bottom Split: Whole-MacBook Discovered System IPSWs & Manual Import / API Query */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Whole-MacBook System Firmware Discovery */}
+        <section className="lg:col-span-7 rounded-lg border border-slate-800 bg-[#0D121A] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                MacBook Hard-Drive Firmware Discovery
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Automatically checks Apple Configurator, Finder Software Updates, Downloads, and Spotlight (<span className="font-mono text-slate-300">mdfind</span>).
               </p>
             </div>
-          ) : (
-            filteredCached.map((item) => {
-              const isSelected = selectedIpswFilename === item.filename;
-              const kindInfo = renderFirmwareKindLabel(item.firmwareKind);
-              return (
-                <div
-                  key={item.filename}
-                  onClick={() => onSelectIpsw(item.filename)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onSelectIpsw(item.filename);
-                    }
-                  }}
-                  className={`px-6 py-4 flex items-center justify-between gap-4 cursor-pointer transition-colors ${
-                    isSelected ? 'bg-[#3B82F6]/10' : 'hover:bg-[#0F141C]'
-                  }`}
-                >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <CheckCircle2
-                        className={`w-4 h-4 shrink-0 ${
-                          isSelected ? 'text-[#3B82F6]' : 'text-[#475569]'
-                        }`}
-                      />
-                      <span className={`text-xs font-mono ${kindInfo.cls}`}>
-                        {kindInfo.label}
-                      </span>
-                      <span className="text-[#475569]">·</span>
-                      <span className="text-xs font-mono font-semibold text-[#F1F5F9] truncate">
-                        {item.filename}
-                      </span>
-                    </div>
-                    <div className="pl-6 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono text-[#94A3B8] tabular-nums">
-                      <span className="text-[#CBD5E1]">
-                        v{item.version} ({item.buildId})
-                      </span>
-                      <span className="text-[#475569]">·</span>
-                      <span>{formatBytes(item.sizeBytes)}</span>
-                      <span className="text-[#475569]">·</span>
-                      <span>{item.identifier}</span>
-                      {item.source && (
-                        <>
-                          <span className="text-[#475569]">·</span>
-                          <span>{item.source}</span>
-                        </>
-                      )}
-                      <span className="text-[#475569]">·</span>
-                      <span className={item.verified ? 'text-[#10B981]' : 'text-[#94A3B8]'}>
-                        {item.verified ? (
-                          <span className="inline-flex items-center gap-1">
-                            <ShieldCheck className="w-3 h-3" />
-                            Verified
-                          </span>
-                        ) : (
-                          'Unverified'
-                        )}
-                      </span>
-                      <span className="text-[#475569]">·</span>
-                      <span>{formatDateShort(item.downloadedAt)}</span>
-                    </div>
-                  </div>
+            {uncachedDiscovered.length > 0 && (
+              <button
+                type="button"
+                disabled={isPullingSystem}
+                onClick={() => void onPullSystemIpsw(undefined, 'link')}
+                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                <span>
+                  {isPullingSystem ? 'Linking...' : `Auto-Link All (${uncachedDiscovered.length})`}
+                </span>
+              </button>
+            )}
+          </div>
 
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDeleteIpsw(item.filename);
-                    }}
-                    className="p-2 text-[#64748B] hover:text-[#EF4444] hover:bg-[#EF4444]/10 rounded transition-colors shrink-0"
-                    title="Delete from local cache"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+          {/* Monitored Folders */}
+          <div className="space-y-1.5">
+            {(systemScan?.folders ?? []).map((folder) => (
+              <div
+                key={folder.id}
+                className="flex items-center justify-between gap-3 rounded-md border border-slate-800/80 bg-[#090D14] px-3 py-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-medium text-slate-200">{folder.label}</div>
+                  <div className="font-mono text-[11px] text-slate-500 truncate">{folder.path}</div>
                 </div>
-              );
-            })
-          )}
-        </div>
+                <div className="font-mono text-xs whitespace-nowrap shrink-0">
+                  {folder.error ? (
+                    <span className="text-red-400">No Access</span>
+                  ) : !folder.exists ? (
+                    <span className="text-slate-600">Not Present</span>
+                  ) : (
+                    <span className={folder.foundCount > 0 ? 'text-emerald-400' : 'text-slate-400'}>
+                      {folder.foundCount} IPSW
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
 
-        {/* Drag-Drop Import Footer */}
-        <div className="px-6 py-4 border-t border-[#1E293B]">
+          {/* Discovered Files List */}
+          {discoveredFiles.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                Discovered on Disk ({discoveredFiles.length})
+              </div>
+              <div className="max-h-44 overflow-auto divide-y divide-slate-800/70 rounded-md border border-slate-800 bg-[#090D14]">
+                {discoveredFiles.map((item) => (
+                  <div key={item.sourcePath} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-mono text-slate-200 truncate">{item.filename}</div>
+                      <div className="font-mono text-[11px] text-slate-500 truncate">
+                        {item.source} · {formatBytes(item.sizeBytes)}
+                      </div>
+                    </div>
+                    {item.alreadyInCache ? (
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-400 whitespace-nowrap shrink-0">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Cached</span>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isPullingSystem}
+                        onClick={() => void onPullSystemIpsw([item.sourcePath], 'link')}
+                        className="rounded border border-slate-700 bg-[#111822] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                      >
+                        Pull to Cache
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Add Custom Folder */}
+          <form onSubmit={(e) => void handleAddFolder(e)} className="flex items-center gap-2 pt-1">
+            <input
+              type="text"
+              value={customFolderDraft}
+              onChange={(e) => setCustomFolderDraft(e.target.value)}
+              placeholder="Add custom Mac folder path (e.g. /Volumes/RepairDrive/IPSWs)"
+              className="flex-1 rounded-md border border-slate-800 bg-[#070A0F] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={addingFolder || !customFolderDraft.trim()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 disabled:opacity-40 whitespace-nowrap shrink-0"
+            >
+              <FolderPlus className="h-3.5 w-3.5 text-blue-400" />
+              <span>Add Folder</span>
+            </button>
+          </form>
+        </section>
+
+        {/* Right Column: Manual Apple API Lookup & Drag-and-Drop Import */}
+        <section className="lg:col-span-5 space-y-4">
+          <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-slate-100">
+              Query Apple Signed Catalog (api.ipsw.me)
+            </h3>
+            <p className="text-xs text-slate-400">
+              Look up any Apple identifier directly (e.g. <span className="font-mono text-slate-300">MacBookAir10,1</span>, <span className="font-mono text-slate-300">Mac15,6</span>, <span className="font-mono text-slate-300">iBridge2,14</span>).
+            </p>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (lookupIdentifier.trim()) {
+                  void onCheckUpdates(lookupIdentifier.trim());
+                }
+              }}
+              className="flex items-center gap-2"
+            >
+              <input
+                type="text"
+                value={lookupIdentifier}
+                onChange={(e) => setLookupIdentifier(e.target.value)}
+                placeholder={activeDevice?.productType ?? 'MacBookAir10,1 or iBridge2,14'}
+                className="flex-1 rounded-md border border-slate-800 bg-[#070A0F] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={isCheckingUpdates || !lookupIdentifier.trim()}
+                className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-40 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isCheckingUpdates ? 'animate-spin' : ''}`} />
+                <span>Lookup</span>
+              </button>
+            </form>
+          </div>
+
+          {/* Drag-and-Drop IPSW Importer */}
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              setDragActive(true);
+              setIsDragging(true);
             }}
-            onDragLeave={() => setDragActive(false)}
-            onDrop={handleDrop}
-            className={`px-4 py-4 border border-dashed rounded-md flex flex-wrap items-center justify-between gap-3 transition-colors ${
-              dragActive
-                ? 'border-[#3B82F6] bg-[#3B82F6]/10'
-                : 'border-[#334155] bg-[#0A0E14]/60'
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+              const f = e.dataTransfer.files?.[0];
+              if (f && f.name.toLowerCase().endsWith('.ipsw')) {
+                void handleFileUpload(f);
+              }
+            }}
+            className={`rounded-lg border border-dashed p-6 text-center transition-colors ${
+              isDragging
+                ? 'border-blue-500 bg-blue-500/10'
+                : 'border-slate-700 bg-[#0D121A] hover:border-slate-600'
             }`}
           >
-            <div>
-              <p className="text-xs font-medium text-[#E2E8F0]">
-                Drag &amp; drop an <span className="font-mono">.ipsw</span> file to import directly into local cache
-              </p>
-              <p className="text-[11px] font-mono text-[#64748B] mt-0.5">
-                {ipswStatus?.cacheDir || './ipsw_cache/'}
-              </p>
-            </div>
             <input
               ref={fileInputRef}
               type="file"
               accept=".ipsw"
+              className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
-                if (f) {
-                  onUploadIpsw(f);
-                  e.target.value = '';
-                }
+                if (f) void handleFileUpload(f);
+                e.target.value = '';
               }}
-              className="hidden"
             />
+            <Upload className="mx-auto h-6 w-6 text-slate-400" />
+            <div className="mt-2 text-xs font-semibold text-slate-200">
+              {uploading ? 'Importing IPSW into ./ipsw_cache...' : 'Drop Offline .ipsw Archive Here'}
+            </div>
+            <p className="mt-1 text-[11px] text-slate-500">
+              Computes SHA-1 hash and reads BuildManifest.plist automatically.
+            </p>
             <button
               type="button"
+              disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
-              disabled={!bridgeConnected || isUploading}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#E2E8F0] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md whitespace-nowrap shrink-0"
+              className="mt-3 rounded-md border border-slate-700 bg-[#111822] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 disabled:opacity-50"
             >
-              <Upload className="w-3.5 h-3.5" />
-              {isUploading ? 'Importing IPSW...' : 'Select .IPSW File'}
+              Browse Local .ipsw File
             </button>
           </div>
-        </div>
-      </section>
+        </section>
+      </div>
     </div>
   );
-}
+};

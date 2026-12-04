@@ -1,4 +1,4 @@
-export type DeviceMode = 'Normal' | 'Recovery' | 'DFU';
+export type DeviceMode = 'Normal' | 'Recovery' | 'DFU' | 'RestoreOS';
 
 export type HardwareArchitecture = 'ibridge_t2' | 'apple_silicon' | 'ios' | 'unknown';
 
@@ -13,6 +13,31 @@ export type HistoryStatus = 'success' | 'warning' | 'error' | 'info';
 export type SessionOutcome = 'passed' | 'failed' | 'active' | 'idle';
 
 export type EcidLogMode = 'append' | 'new_file';
+
+export type SerialBaudRate = 115200 | 230400 | 460800 | 921600;
+
+export interface BootromRegisters {
+  srtg?: string;
+  cpfm?: string;
+  scep?: string;
+  sdom?: string;
+  ibfl?: string;
+  cprv?: string;
+  nonc?: string;
+  prod?: string;
+  pwnd?: string;
+}
+
+export interface DfuErrorDiagnosis {
+  code: string;
+  domain: string;
+  title: string;
+  stage: string;
+  severity: 'hardware' | 'firmware' | 'cable' | 'network';
+  rootCause: string;
+  actions: string[];
+  matchedLine?: string;
+}
 
 export interface SessionLogFileMeta {
   filename: string;
@@ -30,6 +55,7 @@ export interface RepairHistoryEntry {
   outcome?: 'passed' | 'failed' | 'info';
   summary: string;
   failureReason?: string | null;
+  diagnosis?: DfuErrorDiagnosis | null;
   toolUsed?: string | null;
   buildId?: string | null;
   ipswFilename?: string | null;
@@ -54,6 +80,7 @@ export interface ConnectedDevice {
   recommendedIpswVersion?: string | null;
   recommendedIpswBuild?: string | null;
   recommendedIpswKind?: FirmwareKind;
+  bootromRegisters?: BootromRegisters;
   mode: DeviceMode;
   serialNumber: string;
   serialSource: SerialSource;
@@ -186,6 +213,7 @@ export interface RestoreJobState {
   verdict?: 'passed' | 'failed' | null;
   attemptLogFile?: string | null;
   failureReason?: string | null;
+  diagnosis?: DfuErrorDiagnosis | null;
   logs: string[];
   updatedAt: string;
 }

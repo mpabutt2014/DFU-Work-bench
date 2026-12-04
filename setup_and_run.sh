@@ -220,6 +220,11 @@ if [[ ! -d "${VENV_DIR}" ]]; then
   "${PYTHON_BIN}" -m venv "${VENV_DIR}"
 fi
 
+if [[ ! -f "${ROOT_DIR}/backend/requirements.txt" ]]; then
+  log_err "Missing ${ROOT_DIR}/backend/requirements.txt."
+  exit 1
+fi
+
 log_info "Installing backend Python dependencies..."
 "${VENV_DIR}/bin/pip" install --upgrade pip --quiet
 "${VENV_DIR}/bin/pip" install -r "${ROOT_DIR}/backend/requirements.txt" --quiet
@@ -243,14 +248,20 @@ log_ok "Frontend packages installed."
 # ------------------------------------------------------------------------------
 # 8. Launch FastAPI Hardware Bridge (:8765) & Vite UI (:5173)
 # ------------------------------------------------------------------------------
-# Stop any stale bridge left running on port 8765 from an earlier session
+# Stop any stale bridge or Vite dev server left running on ports 8765 / 5173
 if command -v lsof >/dev/null 2>&1; then
-  OLD_PIDS="$(lsof -ti tcp:${BACKEND_PORT} 2>/dev/null || true)"
-  if [[ -n "${OLD_PIDS}" ]]; then
-    log_warn "Stopping stale process on port ${BACKEND_PORT} (PID: ${OLD_PIDS})..."
-    kill ${OLD_PIDS} 2>/dev/null || true
-    sleep 0.5
-  fi
+  for PORT_TO_CLEAN in "${BACKEND_PORT}" "${FRONTEND_PORT}"; do
+    OLD_PIDS="$(lsof -ti "tcp:${PORT_TO_CLEAN}" 2>/dev/null || true)"
+    if [[ -n "${OLD_PIDS}" ]]; then
+      log_warn "Stopping stale process on port ${PORT_TO_CLEAN}..."
+      while IFS= read -r pid; do
+        if [[ -n "${pid}" ]]; then
+          kill "${pid}" 2>/dev/null || true
+        fi
+      done <<< "${OLD_PIDS}"
+      sleep 0.4
+    fi
+  done
 fi
 
 log_info "Starting local FastAPI Hardware Bridge on http://${BACKEND_HOST}:${BACKEND_PORT}..."

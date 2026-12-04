@@ -1,501 +1,1082 @@
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
-  CloudDownload,
+  Clipboard,
   Cpu,
   Download,
-  FolderSearch,
   HardDrive,
+  OctagonX,
+  Pencil,
+  Power,
   RefreshCw,
-  Usb,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Wrench,
+  X,
   XCircle,
   Zap,
 } from 'lucide-react';
-import { formatBytes } from '../data/dfuPorts';
 import type {
+  BridgeHealth,
   ConnectedDevice,
-  FirmwareKind,
+  DfuErrorDiagnosis,
   IpswCacheEntry,
+  IpswStatusResponse,
   RestoreJobState,
   WorkbenchPage,
 } from '../types';
+import { formatBytes, formatDateShort } from '../data/dfuPorts';
+import { DfuErrorDiagnosticsPanel } from './DfuErrorDiagnosticsPanel';
+import { RestoreStageProgressBar } from './RestoreStageProgressBar';
 
 interface DfuRestorePageProps {
-  bridgeConnected: boolean;
-  devices: ConnectedDevice[];
+  health: BridgeHealth | null;
   activeDevice: ConnectedDevice | null;
-  ipswFiles: IpswCacheEntry[];
-  selectedIpsw: IpswCacheEntry | null;
-  isAutoSelected: boolean;
-  activeJob: RestoreJobState | null;
-  isDfuBusy: boolean;
-  isAutoResolving: boolean;
-  isAnalyzingMac: boolean;
+  devices: ConnectedDevice[];
   onSelectDevice: (ecid: string) => void;
+  ipswStatus: IpswStatusResponse | null;
+  selectedIpsw: string;
   onSelectIpsw: (filename: string) => void;
-  onEnterDfu: () => void;
-  onRevive: () => void;
-  onOpenEraseModal: () => void;
-  onAutoResolveIpsw: () => void;
-  onAnalyzeWholeMac: () => void;
-  onDownloadEcidLog: (ecid: string, filename?: string) => void;
-  onNavigatePage: (page: WorkbenchPage) => void;
+  useElevation: boolean;
+  onToggleElevation: (val: boolean) => void;
+  onTriggerDfu: () => Promise<void>;
+  onRestartDevice: () => Promise<void>;
+  onEnterRecovery: () => Promise<void>;
+  onStartRevive: () => Promise<void>;
+  onRequestEraseRestore: () => void;
+  onAbortJob: () => Promise<void>;
+  onAutoResolveIpsw: () => Promise<void>;
+  onSaveSerial: (ecid: string, serial: string) => Promise<void>;
+  onRefreshDevices: () => Promise<void>;
+  onDecodeDfuError: (query: string) => Promise<DfuErrorDiagnosis | null>;
+  isAutoResolving: boolean;
+  activeJob: RestoreJobState | null;
+  apiBaseUrl: string;
+  previewMode?: boolean;
+  onNavigate: (page: WorkbenchPage) => void;
 }
 
-const RESTORE_STAGES = [
-  'Loading IPSW',
-  'Sending iBSS/iBEC',
-  'Updating SoC/BridgeOS',
-  'Verifying',
-  'Complete',
+interface BootStageDef {
+  id: string;
+  label: string;
+  shortDesc: string;
+  detail: string;
+  typicalErrors: string;
+  thresholdPct: number;
+}
+
+const BOOT_CHAIN_STAGES: BootStageDef[] = [
+  {
+    id: 'securerom',
+    label: 'SecureROM',
+    shortDesc: 'USB 0x1227',
+    detail: 'Immutable silicon BootROM initializes USB-C DFU interface and awaits host-uploaded iBSS.',
+    typicalErrors: '4042, 2009, VDM-HPM',
+    thresholdPct: 5,
+  },
+  {
+    id: 'ibss',
+    label: 'iBSS',
+    shortDesc: 'Stage 1 DRAM',
+    detail: 'Signed iBoot Single Stage initializes SoC LPDDR memory and prepares the secure transfer buffer.',
+    typicalErrors: '4014, 21, 14',
+    thresholdPct: 20,
+  },
+  {
+    id: 'ibec',
+    label: 'iBEC',
+    shortDesc: 'Recovery / TSS',
+    detail: 'iBoot Environment Controller verifies Apple TSS APTicket personalization and boots RestoreOS.',
+    typicalErrors: '3194, 4013, 100',
+    thresholdPct: 40,
+  },
+  {
+    id: 'llb',
+    label: 'LLB & NOR',
+    shortDesc: 'Low-Level Boot',
+    detail: 'Flashes Low-Level Bootloader, DeviceTree, and SPI NOR firmware partitions for the SoC/T2.',
+    typicalErrors: '4005, 4013',
+    thresholdPct: 60,
+  },
+  {
+    id: 'sep',
+    label: 'SEP & RestoreOS',
+    shortDesc: 'NAND / BridgeOS',
+    detail: 'Updates Secure Enclave Processor (SEPOS), BridgeOS / macOS system image, and ANS2 NVMe controller.',
+    typicalErrors: '9, 53, 4013',
+    thresholdPct: 78,
+  },
+  {
+    id: 'seal',
+    label: 'APFS Seal',
+    shortDesc: 'Verified Boot',
+    detail: 'Seals APFS Preboot / System Snapshot cryptographic hash and reboots target into Normal Mode.',
+    typicalErrors: '75',
+    thresholdPct: 95,
+  },
 ];
 
-function firmwareKindTag(kind?: FirmwareKind): string {
-  if (kind === 'ibridge') return '[iBridgeOS]';
-  if (kind === 'universal_mac') return '[UniversalMac]';
-  if (kind === 'ios') return '[iOS]';
-  return '[IPSW]';
+function inferIpswKind(entry: IpswCacheEntry): 'ibridge' | 'universal_mac' | 'ios' | 'other' {
+  if (entry.firmwareKind) return entry.firmwareKind;
+  const low = entry.filename.toLowerCase();
+  if (low.includes('ibridge')) return 'ibridge';
+  if (low.includes('universalmac')) return 'universal_mac';
+  return 'other';
 }
 
-export function DfuRestorePage({
-  bridgeConnected,
-  devices,
+function getUsbPidLabel(mode: ConnectedDevice['mode'] | undefined): string {
+  if (mode === 'DFU') return '05AC:1227 (Apple Mobile Device DFU)';
+  if (mode === 'Recovery') return '05AC:1281 (Apple Recovery / iBoot)';
+  if (mode === 'RestoreOS') return '05AC:1881 (Apple RestoreOS)';
+  if (mode === 'Normal') return '05AC:NORM (Normal Boot / usbmuxd)';
+  return '—';
+}
+
+export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
+  health,
   activeDevice,
-  ipswFiles,
-  selectedIpsw,
-  isAutoSelected,
-  activeJob,
-  isDfuBusy,
-  isAutoResolving,
-  isAnalyzingMac,
+  devices,
   onSelectDevice,
+  ipswStatus,
+  selectedIpsw,
   onSelectIpsw,
-  onEnterDfu,
-  onRevive,
-  onOpenEraseModal,
+  useElevation,
+  onToggleElevation,
+  onTriggerDfu,
+  onRestartDevice,
+  onEnterRecovery,
+  onStartRevive,
+  onRequestEraseRestore,
+  onAbortJob,
   onAutoResolveIpsw,
-  onAnalyzeWholeMac,
-  onDownloadEcidLog,
-  onNavigatePage,
-}: DfuRestorePageProps) {
-  const isRestoreRunning =
-    activeJob?.status === 'running' &&
-    (activeJob.mode === 'revive' || activeJob.mode === 'restore');
+  onSaveSerial,
+  onRefreshDevices,
+  onDecodeDfuError,
+  isAutoResolving,
+  activeJob,
+  apiBaseUrl,
+  previewMode = false,
+  onNavigate,
+}) => {
+  const [focusedStageId, setFocusedStageId] = useState<string>('securerom');
+  const [pendingControl, setPendingControl] = useState<'dfu' | 'recovery' | 'restart' | null>(null);
+  const [startingRevive, setStartingRevive] = useState(false);
+  const [aborting, setAborting] = useState(false);
+  const [refreshingTelemetry, setRefreshingTelemetry] = useState(false);
+
+  const [editingSerial, setEditingSerial] = useState(false);
+  const [serialDraft, setSerialDraft] = useState('');
+  const [savingSerial, setSavingSerial] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSerialDraft(activeDevice?.serialNumber ?? '');
+    setEditingSerial(false);
+  }, [activeDevice?.ecid, activeDevice?.serialNumber]);
 
   const isT2 =
     activeDevice?.requiredFirmwareKind === 'ibridge' ||
     activeDevice?.architecture === 'ibridge_t2';
-  const isAppleSilicon =
-    activeDevice?.requiredFirmwareKind === 'universal_mac' ||
-    activeDevice?.architecture === 'apple_silicon';
-  const hasReadyFirmware = Boolean(selectedIpsw || activeDevice?.recommendedIpsw);
+
+  const requiredKind = isT2 ? 'ibridge' : 'universal_mac';
+  const allFiles = ipswStatus?.files ?? [];
+
+  const compatibleFiles = useMemo(() => {
+    if (!activeDevice) return allFiles;
+    return allFiles.filter((f) => {
+      const k = inferIpswKind(f);
+      if (requiredKind === 'ibridge') return k === 'ibridge';
+      if (requiredKind === 'universal_mac') return k === 'universal_mac';
+      return true;
+    });
+  }, [allFiles, activeDevice, requiredKind]);
+
+  const selectedEntry = useMemo(
+    () => allFiles.find((f) => f.filename === selectedIpsw) ?? null,
+    [allFiles, selectedIpsw]
+  );
+
+  const isArchitectureMismatch = useMemo(() => {
+    if (!activeDevice || !selectedEntry) return false;
+    const selKind = inferIpswKind(selectedEntry);
+    if (selKind !== 'ibridge' && selKind !== 'universal_mac') return false;
+    return selKind !== requiredKind;
+  }, [activeDevice, selectedEntry, requiredKind]);
+
+  const isJobRunning =
+    activeJob !== null &&
+    activeJob.status === 'running' &&
+    (activeJob.mode === 'dfu' || activeJob.mode === 'revive' || activeJob.mode === 'restore');
+
+  const canFlash =
+    Boolean(activeDevice) &&
+    Boolean(selectedIpsw) &&
+    !isArchitectureMismatch &&
+    !isJobRunning;
+
+  const focusedStage =
+    BOOT_CHAIN_STAGES.find((s) => s.id === focusedStageId) ?? BOOT_CHAIN_STAGES[0];
+
+  const handleControl = async (action: 'dfu' | 'recovery' | 'restart') => {
+    setPendingControl(action);
+    try {
+      if (action === 'dfu') await onTriggerDfu();
+      else if (action === 'recovery') await onEnterRecovery();
+      else await onRestartDevice();
+    } finally {
+      setPendingControl(null);
+    }
+  };
+
+  const handleReviveClick = async () => {
+    setStartingRevive(true);
+    try {
+      await onStartRevive();
+    } finally {
+      setStartingRevive(false);
+    }
+  };
+
+  const handleAbortClick = async () => {
+    setAborting(true);
+    try {
+      await onAbortJob();
+    } finally {
+      setAborting(false);
+    }
+  };
+
+  const handleRefreshTelemetry = async () => {
+    setRefreshingTelemetry(true);
+    try {
+      await onRefreshDevices();
+    } finally {
+      setRefreshingTelemetry(false);
+    }
+  };
+
+  const handleSaveSerialInline = async () => {
+    if (!activeDevice || !serialDraft.trim()) return;
+    setSavingSerial(true);
+    try {
+      await onSaveSerial(activeDevice.ecid, serialDraft.trim().toUpperCase());
+      setEditingSerial(false);
+    } finally {
+      setSavingSerial(false);
+    }
+  };
+
+  const copyText = async (key: string, value: string) => {
+    if (!value || value === '—') return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1500);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const regs = activeDevice?.bootromRegisters;
+
+  const telemetryRows = useMemo(() => {
+    if (!activeDevice) return [];
+    const fwLabel = isT2 ? 'iBridgeOS (Apple T2)' : 'UniversalMac (Apple Silicon)';
+    const rows: Array<{
+      key: string;
+      label: string;
+      value: string;
+      secondary?: string;
+      source: string;
+      copyable?: boolean;
+      editableSerial?: boolean;
+      accent?: 'amber' | 'blue' | 'emerald' | 'default';
+    }> = [
+      {
+        key: 'model',
+        label: 'Mac Model',
+        value: activeDevice.modelName,
+        secondary: `Identifier: ${activeDevice.productType}`,
+        source: 'ProductType / Apple Model Map',
+        copyable: true,
+      },
+      {
+        key: 'chipset',
+        label: 'Chipset / Silicon Version',
+        value: activeDevice.chipFamily ?? activeDevice.chipId,
+        secondary: `Chip ID (CPID): ${activeDevice.chipId}${regs?.cprv ? ` · Chip Rev (CPRV): ${regs.cprv}` : ''}`,
+        source: 'SecureROM CPID / CPRV',
+        copyable: true,
+        accent: isT2 ? 'amber' : 'blue',
+      },
+      {
+        key: 'serial',
+        label: 'Hardware Serial Number',
+        value: activeDevice.serialNumber || 'Not read in DFU yet — click Edit to cache',
+        secondary: `Origin: ${activeDevice.serialSource.toUpperCase()} (persisted by ECID)`,
+        source: 'ideviceinfo / ECID Local DB',
+        copyable: Boolean(activeDevice.serialNumber),
+        editableSerial: true,
+        accent: activeDevice.serialNumber ? 'emerald' : 'amber',
+      },
+      {
+        key: 'ecid',
+        label: 'ECID (Exclusive Chip ID)',
+        value: activeDevice.ecid,
+        secondary: `Decimal: ${activeDevice.ecidDecimal}`,
+        source: 'SecureROM ECID',
+        copyable: true,
+        accent: 'amber',
+      },
+      {
+        key: 'udid',
+        label: 'Hardware UDID',
+        value: activeDevice.udid || '—',
+        source: 'USB Serial / cfgutil',
+        copyable: Boolean(activeDevice.udid),
+      },
+      {
+        key: 'board',
+        label: 'Board ID (BDID)',
+        value: activeDevice.boardId || '—',
+        secondary: activeDevice.usbLocation ? `USB Path: ${activeDevice.usbLocation}` : undefined,
+        source: 'SecureROM BDID / IORegistry',
+        copyable: Boolean(activeDevice.boardId),
+      },
+      {
+        key: 'mode',
+        label: 'Current Boot Mode & USB PID',
+        value: `${activeDevice.mode} Mode`,
+        secondary: getUsbPidLabel(activeDevice.mode),
+        source: 'USB Bus Enumeration',
+        accent:
+          activeDevice.mode === 'DFU'
+            ? 'amber'
+            : activeDevice.mode === 'Recovery' || activeDevice.mode === 'RestoreOS'
+              ? 'blue'
+              : 'emerald',
+      },
+      {
+        key: 'firmware',
+        label: 'Required Firmware & Auto-Match',
+        value: fwLabel,
+        secondary: activeDevice.recommendedIpsw
+          ? `${activeDevice.recommendedIpsw} (v${activeDevice.recommendedIpswVersion ?? '?'} · ${activeDevice.recommendedIpswBuild ?? '?'})`
+          : 'No compatible IPSW in local cache yet',
+        source: 'Auto-Architecture Router',
+        accent: activeDevice.recommendedIpsw ? 'emerald' : 'amber',
+      },
+      {
+        key: 'srtg',
+        label: 'SecureROM / BootROM Tag (SRTG)',
+        value: regs?.srtg ?? '—',
+        secondary: regs?.ibfl ? `iBoot Flags (IBFL): ${regs.ibfl}` : undefined,
+        source: 'irecovery -q (SRTG / IBFL)',
+        copyable: Boolean(regs?.srtg),
+      },
+      {
+        key: 'fuses',
+        label: 'Silicon Fuses & Security Domain',
+        value: regs?.cpfm ? `CPFM ${regs.cpfm}` : regs?.prod ?? '—',
+        secondary:
+          regs?.scep || regs?.sdom
+            ? `Security Epoch (SCEP): ${regs?.scep ?? '—'} · Domain (SDOM): ${regs?.sdom ?? '—'}`
+            : undefined,
+        source: 'BootROM CPFM / SCEP / SDOM',
+      },
+      {
+        key: 'session',
+        label: 'ECID Repair Session Tally',
+        value: `${activeDevice.sessionCount} Total · ${activeDevice.passedCount} Passed · ${activeDevice.failedCount} Failed`,
+        secondary: `Last Synced: ${formatDateShort(activeDevice.lastSyncedAt)} · Log: ${activeDevice.activeSessionLogFile}`,
+        source: 'Local Device DB',
+      },
+    ];
+
+    if (regs?.nonc || regs?.pwnd) {
+      rows.push({
+        key: 'nonce',
+        label: 'APNonce / Exploit State',
+        value: regs.nonc || regs.pwnd || '—',
+        secondary: regs.pwnd && regs.nonc ? `PWND: ${regs.pwnd}` : undefined,
+        source: 'irecovery -q (NONC / PWND)',
+        copyable: true,
+      });
+    }
+
+    return rows;
+  }, [activeDevice, isT2, regs]);
+
+  const handleCopyFullSpec = async () => {
+    if (!activeDevice) return;
+    const text = telemetryRows
+      .map((r) => `${r.label}: ${r.value}${r.secondary ? ` (${r.secondary})` : ''}`)
+      .join('\n');
+    await copyText('full-spec', text);
+  };
 
   return (
     <div className="space-y-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
         <div>
-          <h1 className="text-xl font-semibold text-[#F1F5F9] tracking-tight">
-            DFU &amp; Firmware Restore
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
+            DFU, Recovery &amp; Firmware Restore
           </h1>
-          <p className="text-xs text-[#94A3B8] mt-1">
-            Dedicated workspace for USB-C VDM DFU triggering, non-destructive Revive, and factory Erase &amp; Restore.
+          <p className="mt-1 text-sm text-slate-400">
+            Switch target boot states (DFU, Recovery, Restart), inspect live MacBook DFU hardware telemetry, and execute Revive or Erase &amp; Restore.
           </p>
         </div>
 
-        {devices.length > 1 && (
-          <select
-            aria-label="Select target device"
-            value={activeDevice?.ecid ?? ''}
-            onChange={(e) => onSelectDevice(e.target.value)}
-            className="px-3 py-2 text-xs font-mono text-[#F1F5F9] bg-[#131922] border border-[#1E293B] rounded-md focus:outline-none focus:border-[#3B82F6]"
-          >
-            {devices.map((d) => (
-              <option key={d.ecid} value={d.ecid}>
-                {d.modelName} · {d.mode.toUpperCase()} · {d.serialNumber || d.ecid.slice(-8)}
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
-
-      {/* Target & Firmware Pairing Bar */}
-      <section className="bg-[#131922] border border-[#1E293B] rounded-lg p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
-        {/* Target Summary */}
-        <div className="lg:col-span-5 space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-            <span className="text-[#94A3B8]">TARGET</span>
-            <span className="text-[#475569]">·</span>
-            <span
-              className={
-                activeDevice?.mode === 'DFU'
-                  ? 'text-[#F59E0B] font-semibold'
-                  : activeDevice?.mode === 'Recovery'
-                  ? 'text-[#3B82F6] font-semibold'
-                  : activeDevice
-                  ? 'text-[#10B981] font-semibold'
-                  : 'text-[#64748B]'
-              }
-            >
-              {activeDevice ? `● ${activeDevice.mode.toUpperCase()} MODE` : '○ NO DEVICE'}
-            </span>
-          </div>
-          {activeDevice ? (
-            <>
-              <p className="text-base font-semibold text-[#F1F5F9]">{activeDevice.modelName}</p>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono">
-                <span className="inline-flex items-center gap-1 font-semibold text-[#F1F5F9]">
-                  <Cpu
-                    className={`w-3.5 h-3.5 ${
-                      isT2 ? 'text-[#F59E0B]' : isAppleSilicon ? 'text-[#3B82F6]' : 'text-[#94A3B8]'
-                    }`}
-                  />
-                  <span
-                    className={
-                      isT2
-                        ? 'text-[#F59E0B]'
-                        : isAppleSilicon
-                        ? 'text-[#60A5FA]'
-                        : 'text-[#CBD5E1]'
-                    }
-                  >
-                    {activeDevice.chipFamily || 'Apple Device'}
-                  </span>
-                </span>
-                <span className="text-[#475569]">→</span>
-                <span
-                  className={
-                    isT2
-                      ? 'text-[#FBBF24]'
-                      : isAppleSilicon
-                      ? 'text-[#93C5FD]'
-                      : 'text-[#94A3B8]'
-                  }
+        <div className="flex flex-wrap items-center gap-2">
+          {devices.length > 1 && (
+            <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0D121A] p-1">
+              {devices.map((dev) => (
+                <button
+                  key={dev.ecid}
+                  type="button"
+                  onClick={() => onSelectDevice(dev.ecid)}
+                  className={`rounded px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    dev.ecid === activeDevice?.ecid
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                  }`}
                 >
-                  {isT2
-                    ? 'iBridgeOS Restore IPSW'
-                    : isAppleSilicon
-                    ? 'UniversalMac Restore IPSW'
-                    : 'Device-Matched IPSW'}
-                </span>
-              </div>
-              <p className="text-xs font-mono text-[#94A3B8] tabular-nums">
-                {activeDevice.productType} · CPID {activeDevice.chipId} · Serial{' '}
-                {activeDevice.serialNumber || 'Uncached'} · ECID {activeDevice.ecid}
-              </p>
-              <p className="text-[11px] font-mono text-[#64748B] tabular-nums">
-                ECID Session: {activeDevice.sessionCount} tries ({activeDevice.passedCount} passed ·{' '}
-                {activeDevice.failedCount} failed) → {activeDevice.activeSessionLogFile}
-              </p>
-            </>
-          ) : (
-            <div className="flex items-center gap-2 text-xs text-[#94A3B8] pt-1">
-              <Usb className="w-4 h-4 text-[#64748B]" />
-              Connect an Apple T2 or Apple Silicon Mac over USB-C to auto-detect chip &amp; IPSW.
+                  {dev.requiredFirmwareKind === 'ibridge' ? 'T2' : 'M-Series'} · {dev.productType}
+                </button>
+              ))}
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={() => onNavigate('ipsw-manager')}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#0D121A] px-3 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+          >
+            <HardDrive className="h-3.5 w-3.5 text-blue-400" />
+            <span>Manage IPSW Cache</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Top Split: 1. Target Boot-State Controls (DFU / Recovery / Restart) & 2. Firmware Flash Engine */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Step 1: Boot-State Controls */}
+        <section className="lg:col-span-5 rounded-lg border border-slate-800 bg-[#0D121A] p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Power className="h-4 w-4 text-amber-400" />
+                <h2 className="text-sm font-semibold text-slate-100">
+                  1. Target Boot-State Control
+                </h2>
+              </div>
+              <span
+                className={`font-mono text-xs font-semibold ${
+                  activeDevice?.mode === 'DFU'
+                    ? 'text-amber-400'
+                    : activeDevice?.mode === 'Recovery' || activeDevice?.mode === 'RestoreOS'
+                      ? 'text-blue-400'
+                      : activeDevice
+                        ? 'text-emerald-400'
+                        : 'text-slate-500'
+                }`}
+              >
+                {activeDevice ? `${activeDevice.mode.toUpperCase()} MODE` : 'NO TARGET'}
+              </span>
+            </div>
+
+            <p className="text-xs leading-relaxed text-slate-400">
+              Command the connected MacBook into <span className="text-amber-300 font-medium">DFU (0x1227)</span> via USB-PD VDM, enter{' '}
+              <span className="text-blue-300 font-medium">Recovery (0x1281)</span>, or perform a clean hardware{' '}
+              <span className="text-slate-200 font-medium">Restart</span> directly from the bench.
+            </p>
+
+            {/* 3 Primary Boot-State Action Buttons */}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <button
+                type="button"
+                onClick={() => void handleControl('dfu')}
+                disabled={pendingControl !== null || isJobRunning}
+                className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-amber-500/60 bg-amber-500/15 px-3 py-3 text-center transition-colors hover:bg-amber-500/25 disabled:opacity-40"
+              >
+                <Zap className="h-4 w-4 text-amber-400" />
+                <span className="text-xs font-semibold text-amber-200 whitespace-nowrap">
+                  {pendingControl === 'dfu' ? 'Triggering...' : 'Enter DFU'}
+                </span>
+                <span className="font-mono text-[10px] text-amber-400/80">VDM · 0x1227</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleControl('recovery')}
+                disabled={pendingControl !== null || isJobRunning}
+                className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-blue-500/50 bg-blue-500/12 px-3 py-3 text-center transition-colors hover:bg-blue-500/22 disabled:opacity-40"
+              >
+                <Wrench className="h-4 w-4 text-blue-400" />
+                <span className="text-xs font-semibold text-blue-200 whitespace-nowrap">
+                  {pendingControl === 'recovery' ? 'Switching...' : 'Recovery'}
+                </span>
+                <span className="font-mono text-[10px] text-blue-400/80">iBoot · 0x1281</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleControl('restart')}
+                disabled={pendingControl !== null || isJobRunning}
+                className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-3 text-center transition-colors hover:border-slate-600 hover:bg-slate-800/80 disabled:opacity-40"
+              >
+                <RotateCcw className="h-4 w-4 text-emerald-400" />
+                <span className="text-xs font-semibold text-slate-100 whitespace-nowrap">
+                  {pendingControl === 'restart' ? 'Restarting...' : 'Restart'}
+                </span>
+                <span className="font-mono text-[10px] text-slate-400">Reset · Reboot</span>
+              </button>
+            </div>
+
+            <label className="flex items-start gap-2.5 rounded-md border border-slate-800 bg-[#090D14] p-3 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={useElevation}
+                onChange={(e) => onToggleElevation(e.target.checked)}
+                className="mt-0.5 rounded border-slate-700 bg-[#070A0F] text-blue-600"
+              />
+              <div>
+                <div className="font-medium text-slate-200">
+                  macOS Admin Elevation (AppleHPM VDM)
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500">
+                  Authorizes <span className="font-mono">macvdmtool</span> USB-PD controller writes on Apple Silicon hosts.
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div className="flex items-center justify-between border-t border-slate-800/80 pt-3 font-mono text-[11px] text-slate-400">
+            <span>Host: {health ? `${health.arch}` : 'arm64 (Preview)'}</span>
+            <span>
+              {health?.tools.macvdmtool || previewMode ? 'macvdmtool ready' : 'Manual key fallback'}
+            </span>
+          </div>
+        </section>
+
+        {/* Step 2: Architecture-Shielded Revive & Restore */}
+        <section className="lg:col-span-7 rounded-lg border border-slate-800 bg-[#0D121A] p-5 flex flex-col justify-between space-y-4">
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <HardDrive className="h-4 w-4 text-blue-400" />
+                <h2 className="text-sm font-semibold text-slate-100">
+                  2. Firmware Selection &amp; Flash Execution
+                </h2>
+              </div>
+              <span className="font-mono text-xs text-slate-400">
+                Engine: {health?.tools.cfgutil ? 'cfgutil -v' : health?.tools.idevicerestore ? 'idevicerestore' : 'cfgutil -v'}
+              </span>
+            </div>
+
+            {/* Architecture Compatibility Shield */}
+            {activeDevice && (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-3 rounded-md border px-3.5 py-2.5 text-xs ${
+                  isArchitectureMismatch
+                    ? 'border-red-500/60 bg-red-500/10 text-red-200'
+                    : selectedEntry
+                      ? 'border-emerald-500/40 bg-emerald-500/5 text-emerald-200'
+                      : 'border-amber-500/40 bg-amber-500/5 text-amber-200'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {isArchitectureMismatch ? (
+                    <ShieldAlert className="h-4 w-4 text-red-400 shrink-0" />
+                  ) : selectedEntry ? (
+                    <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+                  )}
+                  <div>
+                    {isArchitectureMismatch ? (
+                      <span>
+                        <strong>Architecture Mismatch Blocked:</strong> Target is{' '}
+                        <span className="font-mono">{isT2 ? 'Intel T2 (0x8012)' : 'Apple Silicon'}</span> and requires{' '}
+                        <span className="font-mono">{isT2 ? 'iBridgeOS' : 'UniversalMac'}</span> IPSW.
+                      </span>
+                    ) : selectedEntry ? (
+                      <span>
+                        <strong>Verified Match:</strong>{' '}
+                        <span className="font-mono">{activeDevice.chipFamily ?? activeDevice.chipId}</span> paired with{' '}
+                        <span className="font-mono">{isT2 ? 'iBridgeOS' : 'UniversalMac'}</span> firmware.
+                      </span>
+                    ) : (
+                      <span>
+                        No local <span className="font-mono">{isT2 ? 'iBridgeOS' : 'UniversalMac'}</span> IPSW cached for{' '}
+                        <span className="font-mono">{activeDevice.productType}</span>.
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {!selectedEntry && (
+                  <button
+                    type="button"
+                    disabled={isAutoResolving}
+                    onClick={() => void onAutoResolveIpsw()}
+                    className="inline-flex items-center gap-1.5 rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    <span>{isAutoResolving ? 'Scanning / Fetching...' : 'Auto-Scan & Download'}</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* IPSW Selector */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label htmlFor="ipsw-selector" className="font-medium text-slate-300">
+                  Local Offline IPSW Archive ({compatibleFiles.length} compatible / {allFiles.length} cached)
+                </label>
+                <button
+                  type="button"
+                  disabled={isAutoResolving}
+                  onClick={() => void onAutoResolveIpsw()}
+                  className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${isAutoResolving ? 'animate-spin' : ''}`} />
+                  <span>Auto-Select Best</span>
+                </button>
+              </div>
+              <select
+                id="ipsw-selector"
+                value={selectedIpsw}
+                onChange={(e) => onSelectIpsw(e.target.value)}
+                className="w-full rounded-md border border-slate-800 bg-[#070A0F] px-3 py-2.5 font-mono text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="">— Select cached IPSW firmware —</option>
+                {allFiles.map((file) => {
+                  const kind = inferIpswKind(file);
+                  const compat =
+                    !activeDevice ||
+                    kind === requiredKind ||
+                    (kind !== 'ibridge' && kind !== 'universal_mac');
+                  return (
+                    <option key={file.filename} value={file.filename}>
+                      {compat ? '[MATCH] ' : '[INCOMPATIBLE] '}
+                      {file.filename} · v{file.version} ({file.buildId}) · {formatBytes(file.sizeBytes)}
+                    </option>
+                  );
+                })}
+              </select>
+              {selectedEntry && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-500">
+                  <span>Build: {selectedEntry.buildId}</span>
+                  <span>·</span>
+                  <span>Size: {formatBytes(selectedEntry.sizeBytes)}</span>
+                  <span>·</span>
+                  <span>Source: {selectedEntry.source ?? 'Local Cache'}</span>
+                  {selectedEntry.verified && (
+                    <>
+                      <span>·</span>
+                      <span className="text-emerald-400">SHA-1 Verified</span>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Revive / Erase & Restore / Abort Actions */}
+          <div className="flex flex-wrap items-center gap-3 pt-2">
+            <button
+              type="button"
+              disabled={!canFlash || startingRevive}
+              onClick={() => void handleReviveClick()}
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-40 whitespace-nowrap"
+            >
+              <RotateCcw className="h-4 w-4" />
+              <span>{startingRevive ? 'Starting Revive...' : 'Revive (Preserve Data)'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!canFlash}
+              onClick={onRequestEraseRestore}
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-md border border-red-500/60 bg-red-500/15 px-4 py-2.5 text-xs font-semibold text-red-300 hover:bg-red-500/25 disabled:opacity-40 whitespace-nowrap"
+            >
+              <Trash2 className="h-4 w-4" />
+              <span>Erase &amp; Restore (Factory)</span>
+            </button>
+
+            {isJobRunning && (
+              <button
+                type="button"
+                disabled={aborting}
+                onClick={() => void handleAbortClick()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-red-500 bg-red-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <OctagonX className="h-4 w-4" />
+                <span>{aborting ? 'Aborting...' : 'Abort'}</span>
+              </button>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Visual Stage-by-Stage Restore Progress Bar (iBSS -> iBEC -> SEP -> Filesystem) */}
+      <RestoreStageProgressBar
+        activeJob={activeJob}
+        apiBaseUrl={apiBaseUrl}
+        previewMode={previewMode}
+      />
+
+      {/* SECTION BELOW CONTROLS: Complete DFU MacBook Hardware & SecureROM Telemetry Specification Table */}
+      <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Cpu className="h-4 w-4 text-blue-400 shrink-0" />
+            <h2 className="text-sm font-semibold text-slate-100">
+              MacBook DFU Hardware &amp; SecureROM Telemetry Table
+            </h2>
+            {activeDevice && (
+              <span className="font-mono text-xs text-slate-400">
+                · {activeDevice.modelName} ({activeDevice.chipId})
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {activeDevice && (
+              <button
+                type="button"
+                onClick={() => void handleCopyFullSpec()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+              >
+                {copiedKey === 'full-spec' ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    <span className="text-emerald-400">Copied Spec</span>
+                  </>
+                ) : (
+                  <>
+                    <Clipboard className="h-3.5 w-3.5 text-slate-400" />
+                    <span>Copy Full Spec</span>
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={refreshingTelemetry}
+              onClick={() => void handleRefreshTelemetry()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#090D14] px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshingTelemetry ? 'animate-spin' : ''}`} />
+              <span>Read DFU Registers</span>
+            </button>
+          </div>
         </div>
 
-        {/* Firmware Selector + Whole-MacBook Analyzer + Auto-Resolve */}
-        <div className="lg:col-span-7 lg:pl-5 lg:border-l border-[#1E293B] space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium text-[#E2E8F0] flex items-center gap-1.5">
-                <HardDrive className="w-3.5 h-3.5 text-[#3B82F6]" />
-                Selected Local IPSW Firmware
+        {!activeDevice ? (
+          <div className="p-8 text-center space-y-2">
+            <Cpu className="mx-auto h-7 w-7 text-slate-600" />
+            <div className="text-sm font-medium text-slate-300">
+              No MacBook Connected in DFU / Recovery / Normal Mode
+            </div>
+            <p className="text-xs text-slate-500 max-w-lg mx-auto">
+              Connect the target MacBook’s designated DFU USB-C port to this host Mac, or click <strong>Enter DFU</strong> above. Model, chipset version, serial number, ECID, Board ID, and SecureROM registers will populate here automatically.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-800 bg-[#090D14] text-[11px] uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-5 py-2.5 font-medium w-[240px]">Hardware Parameter</th>
+                  <th className="px-4 py-2.5 font-medium">Extracted DFU Telemetry Value</th>
+                  <th className="px-4 py-2.5 font-medium hidden md:table-cell">Register / Source</th>
+                  <th className="px-5 py-2.5 text-right font-medium w-[120px]">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {telemetryRows.map((row) => {
+                  const valColor =
+                    row.accent === 'amber'
+                      ? 'text-amber-300'
+                      : row.accent === 'blue'
+                        ? 'text-blue-300'
+                        : row.accent === 'emerald'
+                          ? 'text-emerald-300'
+                          : 'text-slate-100';
+
+                  return (
+                    <tr key={row.key} className="hover:bg-slate-900/40 transition-colors">
+                      <td className="px-5 py-3 font-medium text-slate-300 align-top whitespace-nowrap">
+                        {row.label}
+                      </td>
+                      <td className="px-4 py-3 align-top">
+                        {row.editableSerial && editingSerial ? (
+                          <div className="flex flex-wrap items-center gap-2 max-w-md">
+                            <input
+                              type="text"
+                              value={serialDraft}
+                              onChange={(e) => setSerialDraft(e.target.value)}
+                              placeholder="Enter 10–12 char Apple Serial (e.g. C02...)"
+                              className="flex-1 min-w-[180px] rounded border border-slate-700 bg-[#070A0F] px-2.5 py-1 font-mono text-xs text-slate-100 uppercase focus:border-blue-500 focus:outline-none"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              disabled={savingSerial}
+                              onClick={() => void handleSaveSerialInline()}
+                              className="rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                            >
+                              {savingSerial ? 'Saving...' : 'Save'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingSerial(false);
+                                setSerialDraft(activeDevice.serialNumber);
+                              }}
+                              className="rounded border border-slate-700 p-1 text-slate-400 hover:text-slate-200"
+                              aria-label="Cancel serial edit"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <div className={`font-mono text-xs font-semibold ${valColor} break-all`}>
+                              {row.value}
+                            </div>
+                            {row.secondary && (
+                              <div className="mt-0.5 font-mono text-[11px] text-slate-500 break-all">
+                                {row.secondary}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] text-slate-500 align-top hidden md:table-cell whitespace-nowrap">
+                        {row.source}
+                      </td>
+                      <td className="px-5 py-3 text-right align-top whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          {row.editableSerial && !editingSerial && (
+                            <button
+                              type="button"
+                              onClick={() => setEditingSerial(true)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111822] px-2 py-1 text-[11px] text-slate-200 hover:border-slate-600"
+                              title="Edit & cache Serial Number for this ECID"
+                            >
+                              <Pencil className="h-3 w-3 text-blue-400" />
+                              <span>Edit</span>
+                            </button>
+                          )}
+                          {row.copyable && (
+                            <button
+                              type="button"
+                              onClick={() => void copyText(row.key, row.value)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#090D14] px-2 py-1 text-[11px] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                              title={`Copy ${row.label}`}
+                            >
+                              {copiedKey === row.key ? (
+                                <Check className="h-3 w-3 text-emerald-400" />
+                              ) : (
+                                <Clipboard className="h-3 w-3" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Live Restore / Revive / Boot-State Execution Console & Pass/Fail Verdict */}
+      {activeJob && (
+        <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {activeJob.status === 'completed' ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+              ) : activeJob.status === 'failed' ? (
+                <XCircle className="h-4 w-4 text-red-400 shrink-0" />
+              ) : (
+                <RefreshCw className="h-4 w-4 text-amber-400 animate-spin shrink-0" />
+              )}
+              <span className="font-semibold text-slate-100 uppercase">
+                {activeJob.mode} Job · {activeJob.stage}
               </span>
-              {activeDevice && isAutoSelected && selectedIpsw && (
+              <span className="text-slate-700">·</span>
+              <span className="font-mono text-slate-400">{activeJob.ecid}</span>
+              {activeJob.verdict && (
                 <>
-                  <span className="text-[#475569]">·</span>
-                  <span className="font-mono text-[#10B981] font-medium">
-                    ● Auto-Selected for {activeDevice.chipFamily || activeDevice.productType}
+                  <span className="text-slate-700">·</span>
+                  <span
+                    className={`font-mono font-semibold uppercase ${
+                      activeJob.verdict === 'passed' ? 'text-emerald-400' : 'text-red-400'
+                    }`}
+                  >
+                    VERDICT: {activeJob.verdict}
                   </span>
                 </>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigatePage('ipsw-manager')}
-              className="text-[#3B82F6] hover:text-[#60A5FA] font-medium whitespace-nowrap"
-            >
-              Firmware Analyzer &amp; Cache →
-            </button>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {ipswFiles.length > 0 ? (
-              <select
-                aria-label="Select local IPSW firmware"
-                value={selectedIpsw?.filename ?? ''}
-                onChange={(e) => onSelectIpsw(e.target.value)}
-                className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono text-[#F1F5F9] bg-[#0A0E14] border border-[#1E293B] rounded-md focus:outline-none focus:border-[#3B82F6]"
-              >
-                {ipswFiles.map((f) => (
-                  <option key={f.filename} value={f.filename}>
-                    {firmwareKindTag(f.firmwareKind)} {f.filename} — v{f.version} ({f.buildId}) ·{' '}
-                    {formatBytes(f.sizeBytes)}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <div className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono text-[#94A3B8] bg-[#0A0E14] border border-[#1E293B] rounded-md">
-                {isAnalyzingMac
-                  ? 'Searching whole MacBook for iBridgeOS & UniversalMac IPSWs...'
-                  : 'No cached .ipsw yet — click Analyze MacBook or Auto-Fetch IPSW'}
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={onAnalyzeWholeMac}
-              disabled={!bridgeConnected || isAnalyzingMac}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#E2E8F0] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
-              title="Search the entire MacBook for iBridgeOS and UniversalMac IPSWs and cache them"
-            >
-              <FolderSearch className={`w-3.5 h-3.5 text-[#10B981] ${isAnalyzingMac ? 'animate-pulse' : ''}`} />
-              {isAnalyzingMac ? 'Analyzing Mac...' : 'Analyze MacBook'}
-            </button>
-
-            <button
-              type="button"
-              onClick={onAutoResolveIpsw}
-              disabled={!bridgeConnected || !activeDevice || isAutoResolving}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
-            >
-              <CloudDownload className={`w-3.5 h-3.5 ${isAutoResolving ? 'animate-pulse' : ''}`} />
-              {isAutoResolving ? 'Fetching...' : 'Auto-Fetch IPSW'}
-            </button>
-          </div>
-
-          {activeDevice && !selectedIpsw && (
-            <p className="text-[11px] font-mono text-[#F59E0B]">
-              No matching {isT2 ? 'iBridgeOS' : isAppleSilicon ? 'UniversalMac' : 'target'} IPSW cached yet. Click Analyze MacBook to pull from disk or Auto-Fetch IPSW to download from Apple.
-            </p>
-          )}
-        </div>
-      </section>
-
-      {/* Dedicated 3-Operation Deck */}
-      <section className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        {/* Operation 1: Enter DFU */}
-        <div className="bg-[#131922] border border-[#1E293B] rounded-lg p-6 flex flex-col justify-between space-y-5">
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-mono text-[#3B82F6]">STEP 01 · USB-C VDM</span>
-              <Zap className="w-4 h-4 text-[#3B82F6]" />
+            <div className="flex items-center gap-3">
+              <span className="font-mono text-xs text-slate-300">
+                {activeJob.progressPercent}%
+              </span>
+              {activeJob.attemptLogFile && !previewMode && (
+                <a
+                  href={`${apiBaseUrl}/api/devices/${encodeURIComponent(activeJob.ecid)}/logs/${encodeURIComponent(activeJob.attemptLogFile)}`}
+                  download={activeJob.attemptLogFile}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111822] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>Download Attempt Log</span>
+                </a>
+              )}
             </div>
-            <h2 className="text-base font-semibold text-[#F1F5F9]">Enter DFU Mode</h2>
-            <p className="text-xs text-[#94A3B8] leading-relaxed">
-              Dispatches Apple Vendor Defined Messages via <span className="font-mono text-[#CBD5E1]">macvdmtool dfu</span> over a SuperSpeed USB-C cable and verifies USB re-enumeration into BootROM DFU (<span className="font-mono text-[#CBD5E1]">0x1227</span>).
-            </p>
           </div>
-          <button
-            type="button"
-            onClick={onEnterDfu}
-            disabled={!bridgeConnected || isDfuBusy || isRestoreRunning}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap"
-          >
-            <Zap className="w-3.5 h-3.5" />
-            {isDfuBusy ? 'Sending USB-PD VDM...' : 'Enter DFU Mode (USB-C VDM)'}
-          </button>
-        </div>
 
-        {/* Operation 2: Revive Firmware */}
-        <div className="bg-[#131922] border border-[#1E293B] rounded-lg p-6 flex flex-col justify-between space-y-5">
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-mono text-[#10B981]">STEP 02 · PRESERVE DATA</span>
-              <RefreshCw className="w-4 h-4 text-[#10B981]" />
-            </div>
-            <h2 className="text-base font-semibold text-[#F1F5F9]">Revive Firmware</h2>
-            <p className="text-xs text-[#94A3B8] leading-relaxed">
-              Reflashes iBoot, LLB, SEP, and BridgeOS/SoC firmware via <span className="font-mono text-[#CBD5E1]">cfgutil revive</span> (or <span className="font-mono text-[#CBD5E1]">idevicerestore</span>) from the local cached IPSW while preserving all user data.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onRevive}
-            disabled={!bridgeConnected || !activeDevice || !hasReadyFirmware || isRestoreRunning}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#F1F5F9] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRestoreRunning ? 'animate-spin' : ''}`} />
-            Revive Firmware
-          </button>
-        </div>
-
-        {/* Operation 3: Erase & Restore */}
-        <div className="bg-[#131922] border border-[#1E293B] rounded-lg p-6 flex flex-col justify-between space-y-5">
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-mono text-[#EF4444]">STEP 03 · FACTORY WIPE</span>
-              <AlertTriangle className="w-4 h-4 text-[#EF4444]" />
-            </div>
-            <h2 className="text-base font-semibold text-[#F1F5F9]">Erase &amp; Restore</h2>
-            <p className="text-xs text-[#94A3B8] leading-relaxed">
-              Completely wipes internal storage, recreates APFS containers, and flashes a clean OS and firmware image. Requires explicit typed <span className="font-mono text-[#FCA5A5]">RESTORE</span> confirmation.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenEraseModal}
-            disabled={!bridgeConnected || !activeDevice || !hasReadyFirmware || isRestoreRunning}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#FCA5A5] bg-[#EF4444]/15 hover:bg-[#EF4444]/25 border border-[#EF4444]/40 disabled:opacity-45 rounded-md transition-colors whitespace-nowrap"
-          >
-            <AlertTriangle className="w-3.5 h-3.5" />
-            Erase &amp; Restore Target
-          </button>
-        </div>
-      </section>
-
-      {/* Live 5-Stage Progress & Device/Restore Console Stream */}
-      <section className="bg-[#131922] border border-[#1E293B] rounded-lg overflow-hidden">
-        <div className="px-6 py-4 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            {activeJob?.status === 'failed' ? (
-              <XCircle className="w-4 h-4 text-[#EF4444]" />
-            ) : (
-              <CheckCircle2
-                className={`w-4 h-4 ${
-                  activeJob?.status === 'completed'
-                    ? 'text-[#10B981]'
-                    : activeJob?.status === 'running'
-                    ? 'text-[#3B82F6]'
-                    : 'text-[#64748B]'
-                }`}
-              />
-            )}
-            <h2 className="text-sm font-semibold text-[#F1F5F9]">
-              Live Execution Pipeline &amp; Device Console Output
-            </h2>
-          </div>
-          <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
-            <span className="text-[#94A3B8] tabular-nums">
-              {activeJob
-                ? `${activeJob.mode.toUpperCase()} · ${activeJob.stage} · ${activeJob.progressPercent}% (${activeJob.toolUsed})`
-                : 'Idle — Every attempt writes a new unique .log file per ECID'}
-            </span>
-            {activeJob?.attemptLogFile && activeJob.ecid.startsWith('0x') && (
-              <button
-                type="button"
-                onClick={() => onDownloadEcidLog(activeJob.ecid, activeJob.attemptLogFile || undefined)}
-                className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] text-[#E2E8F0] bg-[#1E293B] hover:bg-[#2A374C] rounded whitespace-nowrap"
-              >
-                <Download className="w-3 h-3" />
-                Download Attempt .LOG
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="p-6 space-y-5">
-          {/* Explicit Console-Evaluated Verdict Banner */}
-          {activeJob && (activeJob.status === 'completed' || activeJob.status === 'failed') && (
+          <div className="h-1 w-full bg-slate-900">
             <div
-              className={`px-4 py-3 rounded-md border flex flex-wrap items-center justify-between gap-3 text-xs font-mono ${
-                activeJob.status === 'completed' && activeJob.verdict !== 'failed'
-                  ? 'bg-[#10B981]/10 border-[#10B981]/40 text-[#34D399]'
-                  : 'bg-[#EF4444]/10 border-[#EF4444]/40 text-[#FCA5A5]'
+              className={`h-full transition-all duration-300 ${
+                activeJob.status === 'failed'
+                  ? 'bg-red-500'
+                  : activeJob.status === 'completed'
+                    ? 'bg-emerald-500'
+                    : 'bg-blue-500'
+              }`}
+              style={{ width: `${Math.min(100, Math.max(2, activeJob.progressPercent))}%` }}
+            />
+          </div>
+
+          {activeJob.failureReason && (
+            <div className="border-b border-red-500/30 bg-red-500/10 px-5 py-2.5 font-mono text-xs text-red-300">
+              Failure Detected: {activeJob.failureReason}
+            </div>
+          )}
+
+          <div className="max-h-56 overflow-auto bg-[#070A0F] p-4 font-mono text-[11px] leading-relaxed text-slate-300 space-y-1">
+            {activeJob.logs.map((line, i) => {
+              const isErr = /error|fail|panic|amrestore/i.test(line) && !/0 errors|err=0/i.test(line);
+              const isPass = /verdict:\s*passed|completed cleanly|restarted cleanly/i.test(line);
+              return (
+                <div
+                  key={`${activeJob.jobId}-${i}`}
+                  className={isErr ? 'text-red-400' : isPass ? 'text-emerald-400 font-semibold' : 'text-slate-300'}
+                >
+                  {line}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Interactive 6-Stage Apple Boot Chain Pipeline */}
+      <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-3">
+          <div className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-blue-400 shrink-0" />
+            <h2 className="text-sm font-semibold text-slate-100">
+              Apple Secure Boot Chain Pipeline
+            </h2>
+            <span className="text-xs text-slate-500">
+              · Click any stage to inspect verification scope &amp; fault signatures
+            </span>
+          </div>
+          {activeJob && (
+            <span
+              className={`font-mono text-xs font-semibold ${
+                activeJob.status === 'completed'
+                  ? 'text-emerald-400'
+                  : activeJob.status === 'failed'
+                    ? 'text-red-400'
+                    : 'text-amber-400'
               }`}
             >
-              <div className="space-y-0.5 min-w-0">
-                <p className="font-semibold">
-                  {activeJob.status === 'completed' && activeJob.verdict !== 'failed'
-                    ? `● ${activeJob.mode.toUpperCase()} PASSED — Device console & exit status verified clean`
-                    : `✖ ${activeJob.mode.toUpperCase()} FAILED — Marked failed from device/console log analysis`}
-                </p>
-                {activeJob.failureReason && (
-                  <p className="text-[11px] opacity-90 break-words">
-                    Cause: {activeJob.failureReason}
-                  </p>
-                )}
-                {activeJob.attemptLogFile && (
-                  <p className="text-[11px] opacity-80 truncate">
-                    Saved Log: ./device_db/sessions/{activeJob.attemptLogFile}
-                  </p>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigatePage('ecid-sessions')}
-                className="text-[11px] underline underline-offset-2 hover:opacity-100 opacity-90 whitespace-nowrap shrink-0"
-              >
-                Open ECID Session History →
-              </button>
-            </div>
+              {activeJob.stage} · {activeJob.progressPercent}%
+            </span>
           )}
+        </div>
 
-          {/* 5-Stage Progress Bar */}
-          <div className="space-y-3">
-            <div className="w-full h-2 bg-[#0A0E14] border border-[#1E293B] rounded-full overflow-hidden">
-              <div
-                className={`h-full transition-all duration-300 ${
-                  activeJob?.status === 'failed'
-                    ? 'bg-[#EF4444]'
-                    : activeJob?.status === 'completed'
-                    ? 'bg-[#10B981]'
-                    : 'bg-[#3B82F6]'
-                }`}
-                style={{ width: `${activeJob ? Math.max(3, activeJob.progressPercent) : 0}%` }}
-              />
-            </div>
+        <div className="p-5 space-y-4">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            {BOOT_CHAIN_STAGES.map((st, idx) => {
+              const pct = activeJob?.progressPercent ?? 0;
+              const isCompleted =
+                activeJob &&
+                ((activeJob.status === 'completed' && pct >= 100) ||
+                  (activeJob.status === 'running' && pct >= st.thresholdPct + 15));
+              const isFailedHere =
+                activeJob?.status === 'failed' &&
+                activeJob.diagnosis?.stage.toLowerCase().includes(st.id.slice(0, 3));
+              const isActive =
+                activeJob?.status === 'running' &&
+                pct >= st.thresholdPct &&
+                pct < st.thresholdPct + 20;
+              const isFocused = focusedStageId === st.id;
 
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
-              {RESTORE_STAGES.map((stageName, idx) => {
-                const activeIdx = activeJob
-                  ? RESTORE_STAGES.findIndex((s) =>
-                      activeJob.stage.toLowerCase().includes(s.toLowerCase().split(' ')[0])
-                    )
-                  : -1;
-                const done = activeJob?.status === 'completed' || (activeIdx >= 0 && idx < activeIdx);
-                const current = activeJob?.status === 'running' && idx === activeIdx;
-                return (
-                  <div
-                    key={stageName}
-                    className={`px-3 py-2 rounded border ${
-                      done
-                        ? 'border-[#10B981]/40 bg-[#10B981]/10 text-[#34D399]'
-                        : current
-                        ? 'border-[#3B82F6]/50 bg-[#3B82F6]/12 text-[#93C5FD]'
-                        : 'border-[#1E293B] bg-[#0A0E14] text-[#64748B]'
-                    }`}
-                  >
-                    {idx + 1}. {stageName}
+              return (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={() => setFocusedStageId(st.id)}
+                  className={`rounded-md border p-3 text-left transition-colors ${
+                    isFailedHere
+                      ? 'border-red-500 bg-red-500/10'
+                      : isActive
+                        ? 'border-amber-500 bg-amber-500/10'
+                        : isCompleted
+                          ? 'border-emerald-500/50 bg-emerald-500/5'
+                          : isFocused
+                            ? 'border-blue-500 bg-[#111827]'
+                            : 'border-slate-800 bg-[#090D14] hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-mono text-[10px] text-slate-500">
+                    <span>0{idx + 1}</span>
+                    {isCompleted && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />}
+                    {isFailedHere && <XCircle className="h-3.5 w-3.5 text-red-400" />}
                   </div>
-                );
-              })}
-            </div>
+                  <div className="mt-1.5 text-xs font-semibold text-slate-100">{st.label}</div>
+                  <div className="mt-0.5 font-mono text-[11px] text-slate-400">{st.shortDesc}</div>
+                </button>
+              );
+            })}
           </div>
 
-          {/* Live Output Log */}
-          <div className="bg-[#070A0F] border border-[#1E293B] rounded-md p-4 font-mono text-xs min-h-[220px] max-h-[340px] overflow-y-auto space-y-1">
-            {!activeJob || activeJob.logs.length === 0 ? (
-              <p className="text-[#64748B]">
-                Start Enter DFU, Revive Firmware, or Erase &amp; Restore above to stream real-time tool and device console output here. Each attempt automatically creates a unique timestamped .log file and is marked PASSED or FAILED based on device console analysis.
-              </p>
-            ) : (
-              activeJob.logs.map((line, idx) => {
-                const low = line.toLowerCase();
-                const isErr =
-                  low.includes('failed') ||
-                  low.includes('error') ||
-                  low.includes('panic') ||
-                  low.includes('unable to');
-                const isPass = low.includes('verdict: passed') || low.includes('completed cleanly');
-                return (
-                  <div
-                    key={idx}
-                    className={`break-words ${
-                      isErr ? 'text-[#FCA5A5]' : isPass ? 'text-[#34D399]' : 'text-[#CBD5E1]'
-                    }`}
-                  >
-                    {line}
-                  </div>
-                );
-              })
-            )}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-slate-800 bg-[#090D14] px-4 py-3 text-xs">
+            <div className="space-y-0.5">
+              <span className="font-semibold text-slate-100">{focusedStage.label}:</span>{' '}
+              <span className="text-slate-300">{focusedStage.detail}</span>
+            </div>
+            <div className="font-mono text-[11px] text-amber-400 whitespace-nowrap shrink-0">
+              Common Errors: {focusedStage.typicalErrors}
+            </div>
           </div>
         </div>
       </section>
+
+      {/* Integrated Apple DFU Error Diagnostics & Triage Decoder */}
+      <DfuErrorDiagnosticsPanel
+        activeDiagnosis={activeJob?.diagnosis ?? null}
+        onDecodeRemote={onDecodeDfuError}
+      />
     </div>
   );
-}
+};

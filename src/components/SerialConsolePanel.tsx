@@ -1,88 +1,115 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
-  Copy,
+  AlertOctagon,
   Download,
   Pause,
   Play,
+  RefreshCw,
   Search,
+  Send,
   Square,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
-import { SERIAL_FILTER_TAGS, formatTimestampShort } from '../data/dfuPorts';
-import type { ConnectedDevice, SerialCaptureMode, SerialLogFrame } from '../types';
+import type {
+  ConnectedDevice,
+  SavedSerialLogFile,
+  SerialBaudRate,
+  SerialCaptureMode,
+  SerialLogFrame,
+} from '../types';
+import {
+  SERIAL_FILTER_TAGS,
+  formatBytes,
+  formatTimestampShort,
+} from '../data/dfuPorts';
 
 interface SerialConsolePanelProps {
-  activeDevice: ConnectedDevice | null;
   frames: SerialLogFrame[];
   serialActive: boolean;
   serialPort: string | null;
   availablePorts: string[];
   activeLogFile: string | null;
-  bridgeConnected: boolean;
-  onStartSerial: (mode: SerialCaptureMode, port?: string) => void;
-  onStopSerial: () => void;
-  onClearBuffer: () => void;
-  onDownloadServerLog: (filename: string) => void;
+  savedLogs: SavedSerialLogFile[];
+  activeDevice: ConnectedDevice | null;
+  useElevation: boolean;
+  baudrate: SerialBaudRate;
+  onChangeBaudrate: (b: SerialBaudRate) => void;
+  onStartSerial: (mode: SerialCaptureMode, port?: string) => Promise<void>;
+  onStopSerial: () => Promise<void>;
+  onSendSerial: (command: string) => Promise<void>;
+  onRefreshPorts: () => Promise<void>;
+  onClearConsole: () => void;
+  apiBaseUrl: string;
+  previewMode?: boolean;
 }
 
-export function SerialConsolePanel({
-  activeDevice,
+const BAUD_OPTIONS: SerialBaudRate[] = [115200, 230400, 460800, 921600];
+const QUICK_UART_CMDS = ['help', 'printenv', 'devicetree', 'reset'];
+
+export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
   frames,
   serialActive,
   serialPort,
   availablePorts,
   activeLogFile,
-  bridgeConnected,
+  savedLogs,
+  activeDevice,
+  baudrate,
+  onChangeBaudrate,
   onStartSerial,
   onStopSerial,
-  onClearBuffer,
-  onDownloadServerLog,
-}: SerialConsolePanelProps) {
-  const [captureMode, setCaptureMode] = useState<SerialCaptureMode>('attach');
+  onSendSerial,
+  onRefreshPorts,
+  onClearConsole,
+  apiBaseUrl,
+  previewMode = false,
+}) => {
   const [selectedPort, setSelectedPort] = useState<string>('');
-  const [autoScroll, setAutoScroll] = useState(true);
-  const [paused, setPaused] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTags, setActiveTags] = useState<string[]>([]);
-  const [copiedPanic, setCopiedPanic] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [onlyErrors, setOnlyErrors] = useState(false);
+  const [txInput, setTxInput] = useState('');
+  const [sendingTx, setSendingTx] = useState(false);
+  const [startingMode, setStartingMode] = useState<SerialCaptureMode | null>(null);
 
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const pausedSnapshotRef = useRef<SerialLogFrame[] | null>(null);
+  const terminalEndRef = useRef<HTMLDivElement | null>(null);
 
-  const visibleSourceFrames = useMemo(() => {
-    if (paused) {
-      if (!pausedSnapshotRef.current) {
-        pausedSnapshotRef.current = frames;
-      }
-      return pausedSnapshotRef.current;
+  useEffect(() => {
+    if (!paused && terminalEndRef.current) {
+      terminalEndRef.current.scrollIntoView({ behavior: 'auto' });
     }
-    pausedSnapshotRef.current = null;
-    return frames;
-  }, [frames, paused]);
+  }, [frames.length, paused]);
+
+  const panicCount = useMemo(
+    () => frames.filter((f) => f.severity === 'panic').length,
+    [frames]
+  );
+  const errorCount = useMemo(
+    () => frames.filter((f) => f.severity === 'error').length,
+    [frames]
+  );
 
   const filteredFrames = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return visibleSourceFrames.filter((f) => {
+    return frames.filter((f) => {
+      if (onlyErrors && f.severity !== 'panic' && f.severity !== 'error') {
+        return false;
+      }
       if (activeTags.length > 0) {
-        const hasTag = activeTags.some(
+        const lineLow = f.line.toLowerCase();
+        const matchesTag = activeTags.some(
           (tag) =>
-            f.matchedTags.some((mt) => mt.toLowerCase() === tag.toLowerCase()) ||
-            f.line.toLowerCase().includes(tag.toLowerCase())
+            f.matchedTags.includes(tag) || lineLow.includes(tag.toLowerCase())
         );
-        if (!hasTag) return false;
+        if (!matchesTag) return false;
       }
       if (q && !f.line.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [visibleSourceFrames, activeTags, searchQuery]);
-
-  useEffect(() => {
-    if (autoScroll && !paused && viewportRef.current) {
-      viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
-    }
-  }, [filteredFrames, autoScroll, paused]);
+  }, [frames, onlyErrors, activeTags, searchQuery]);
 
   const toggleTag = (tag: string) => {
     setActiveTags((prev) =>
@@ -90,308 +117,381 @@ export function SerialConsolePanel({
     );
   };
 
-  const handleSaveLocalLog = () => {
-    if (activeLogFile && bridgeConnected) {
-      onDownloadServerLog(activeLogFile);
-      return;
+  const handleStart = async (mode: SerialCaptureMode) => {
+    setStartingMode(mode);
+    try {
+      await onStartSerial(mode, selectedPort || undefined);
+    } finally {
+      setStartingMode(null);
     }
-    const content = frames
+  };
+
+  const handleTxSubmit = async (cmd: string) => {
+    const clean = cmd.trim();
+    if (!clean) return;
+    setSendingTx(true);
+    try {
+      await onSendSerial(clean);
+      setTxInput('');
+    } finally {
+      setSendingTx(false);
+    }
+  };
+
+  const exportLocalTranscript = () => {
+    const text = frames
       .map((f) => `[${f.timestamp}] [${f.source}] ${f.line}`)
       .join('\n');
-    const blob = new Blob([content || 'No serial log lines captured.\n'], {
-      type: 'text/plain;charset=utf-8',
-    });
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `appledfu_serial_${Date.now()}.log`;
+    a.download = activeLogFile || `serial_${activeDevice?.serialNumber || 'capture'}.log`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const handleCopyPanicStack = async () => {
-    const panicLines = frames.filter(
-      (f) =>
-        f.severity === 'panic' ||
-        f.severity === 'error' ||
-        f.matchedTags.includes('panic') ||
-        f.line.toLowerCase().includes('panic') ||
-        f.line.toLowerCase().includes('backtrace')
-    );
-    const payload =
-      panicLines.length > 0
-        ? panicLines.map((f) => `[${formatTimestampShort(f.timestamp)}] ${f.line}`).join('\n')
-        : frames
-            .slice(-30)
-            .map((f) => `[${formatTimestampShort(f.timestamp)}] ${f.line}`)
-            .join('\n');
-    if (!payload) return;
-    try {
-      await navigator.clipboard.writeText(payload);
-      setCopiedPanic(true);
-      setTimeout(() => setCopiedPanic(false), 1800);
-    } catch {
-      // Clipboard fallback ignored
-    }
-  };
-
-  const panicCount = useMemo(
-    () => frames.filter((f) => f.severity === 'panic' || f.severity === 'error').length,
-    [frames]
-  );
-
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
         <div>
-          <h1 className="text-xl font-semibold text-[#F1F5F9] tracking-tight">
-            USB-C UART &amp; Boot Serial Console
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
+            USB-C Boot Serial &amp; UART Console
           </h1>
-          <p className="text-xs text-[#94A3B8] mt-1 font-mono">
-            {activeDevice
-              ? `Target: ${activeDevice.modelName} · ECID ${activeDevice.ecid} · 115200 8N1`
-              : '115200-baud 1.2V UART debug console & idevicesyslog stream'}
+          <p className="mt-1 text-sm text-slate-400">
+            Trigger 1.2V SBU1/SBU2 debug UART via macvdmtool, stream iBoot/BridgeOS/XNU logs, and send live UART commands.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center p-0.5 bg-[#131922] border border-[#1E293B] rounded-md">
-            {(
-              [
-                { id: 'attach', label: 'Live Serial Attach' },
-                { id: 'reboot_serial', label: 'Reboot & Capture Boot Log' },
-                { id: 'idevicesyslog', label: 'iOS Syslog' },
-              ] as const
-            ).map((opt) => (
+        <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+          <span className={serialActive ? 'text-emerald-400 font-semibold' : 'text-slate-500'}>
+            {serialActive ? `LIVE · ${serialPort ?? 'UART'}` : 'CONSOLE IDLE'}
+          </span>
+          <span className="text-slate-700">·</span>
+          <span className="text-slate-400">{baudrate} 8N1</span>
+          {(panicCount > 0 || errorCount > 0) && (
+            <>
+              <span className="text-slate-700">·</span>
               <button
-                key={opt.id}
                 type="button"
-                onClick={() => setCaptureMode(opt.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                  captureMode === opt.id
-                    ? 'bg-[#1E293B] text-[#F1F5F9]'
-                    : 'text-[#94A3B8] hover:text-[#E2E8F0]'
-                }`}
+                onClick={() => setOnlyErrors((v) => !v)}
+                className="inline-flex items-center gap-1 text-red-400 hover:text-red-300"
               >
-                {opt.label}
+                <AlertOctagon className="h-3.5 w-3.5" />
+                <span>
+                  {panicCount} Panic / {errorCount} Err
+                </span>
               </button>
-            ))}
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Capture Control Bar */}
+      <section className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={startingMode !== null}
+              onClick={() => void handleStart('attach')}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>{startingMode === 'attach' ? 'Attaching...' : 'Attach 1.2V UART'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={startingMode !== null}
+              onClick={() => void handleStart('reboot_serial')}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              <span>Reboot + Boot Serial</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={startingMode !== null}
+              onClick={() => void handleStart('idevicesyslog')}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <span>idevicesyslog</span>
+            </button>
+
+            {serialActive && (
+              <button
+                type="button"
+                onClick={() => void onStopSerial()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-red-500/60 bg-red-500/15 px-3 py-2 text-xs font-semibold text-red-300 hover:bg-red-500/25 whitespace-nowrap shrink-0"
+              >
+                <Square className="h-3.5 w-3.5" />
+                <span>Stop</span>
+              </button>
+            )}
           </div>
 
-          {availablePorts.length > 0 && captureMode !== 'idevicesyslog' && (
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Port Picker */}
             <select
-              aria-label="Serial port override"
               value={selectedPort}
               onChange={(e) => setSelectedPort(e.target.value)}
-              className="px-3 py-2 text-xs font-mono text-[#E2E8F0] bg-[#131922] border border-[#1E293B] rounded-md focus:outline-none focus:border-[#3B82F6]"
+              aria-label="Serial Port"
+              className="rounded-md border border-slate-800 bg-[#070A0F] px-2.5 py-2 font-mono text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
             >
-              <option value="">Auto-detect (/dev/cu.debug-console)</option>
+              <option value="">Auto-detect /dev/cu.*</option>
               {availablePorts.map((p) => (
                 <option key={p} value={p}>
                   {p}
                 </option>
               ))}
             </select>
-          )}
 
-          {serialActive ? (
+            {/* Baud Rate Picker */}
+            <select
+              value={baudrate}
+              onChange={(e) => onChangeBaudrate(Number(e.target.value) as SerialBaudRate)}
+              aria-label="UART Baud Rate"
+              className="rounded-md border border-slate-800 bg-[#070A0F] px-2.5 py-2 font-mono text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+            >
+              {BAUD_OPTIONS.map((b) => (
+                <option key={b} value={b}>
+                  {b} baud
+                </option>
+              ))}
+            </select>
+
             <button
               type="button"
-              onClick={onStopSerial}
-              className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#FCA5A5] bg-[#EF4444]/20 hover:bg-[#EF4444]/30 border border-[#EF4444]/40 rounded-md transition-colors whitespace-nowrap shrink-0"
+              onClick={() => void onRefreshPorts()}
+              className="rounded-md border border-slate-800 bg-[#090D14] p-2 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+              title="Rescan /dev/cu.* ports"
             >
-              <Square className="w-3.5 h-3.5 fill-current" />
-              Stop Capture
+              <RefreshCw className="h-3.5 w-3.5" />
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => onStartSerial(captureMode, selectedPort || undefined)}
-              disabled={!bridgeConnected}
-              className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
-            >
-              <Terminal className="w-3.5 h-3.5" />
-              One-Click Read USB-C Terminal Logs
-            </button>
-          )}
+          </div>
         </div>
-      </div>
 
-      {/* Dedicated Full-Height Terminal Container */}
-      <section className="bg-[#131922] border border-[#1E293B] rounded-lg flex flex-col overflow-hidden">
-        {/* Status & Filter Ribbon */}
-        <div className="px-5 py-3 bg-[#0F141C] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
+        {/* Filter & Search Row */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {SERIAL_FILTER_TAGS.map((tag) => {
+              const active = activeTags.includes(tag);
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => toggleTag(tag)}
+                  className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? tag === 'panic' || tag === 'error'
+                        ? 'border-red-500/60 bg-red-500/15 text-red-300'
+                        : 'border-blue-500/60 bg-blue-500/15 text-blue-300'
+                      : 'border-slate-800 bg-[#090D14] text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  {tag}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setOnlyErrors((v) => !v)}
+              className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                onlyErrors
+                  ? 'border-red-500/60 bg-red-500/15 text-red-300'
+                  : 'border-slate-800 bg-[#090D14] text-slate-400 hover:border-slate-700 hover:text-slate-200'
+              }`}
+            >
+              Errors Only
+            </button>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-mono tabular-nums mr-1">
-              {serialActive ? (
-                <span className="text-[#10B981]">
-                  ● STREAMING · {serialPort || '/dev/cu.debug-console'}
-                </span>
-              ) : (
-                <span className="text-[#94A3B8]">○ STANDBY</span>
-              )}
-            </span>
-
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <div className="relative min-w-[200px]">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search boot logs..."
-                className="w-48 pl-8 pr-2.5 py-1.5 text-xs font-mono text-[#F1F5F9] bg-[#0A0E14] border border-[#1E293B] rounded focus:outline-none focus:border-[#3B82F6]"
+                placeholder="Filter terminal output..."
+                className="w-full rounded-md border border-slate-800 bg-[#070A0F] py-1.5 pl-8 pr-7 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
               />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1">
-              {SERIAL_FILTER_TAGS.map((tag) => {
-                const active = activeTags.includes(tag);
-                const isCritical = tag === 'panic' || tag === 'error';
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    onClick={() => toggleTag(tag)}
-                    className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors whitespace-nowrap shrink-0 ${
-                      active
-                        ? isCritical
-                          ? 'bg-[#EF4444]/20 border-[#EF4444]/60 text-[#FCA5A5]'
-                          : 'bg-[#3B82F6]/20 border-[#3B82F6]/60 text-[#93C5FD]'
-                        : 'bg-[#0A0E14] border-[#1E293B] text-[#94A3B8] hover:text-[#E2E8F0] hover:border-[#334155]'
-                    }`}
-                  >
-                    {tag}
-                  </button>
-                );
-              })}
-              {activeTags.length > 0 && (
+              {searchQuery && (
                 <button
                   type="button"
-                  onClick={() => setActiveTags([])}
-                  className="px-2 py-1 text-[11px] text-[#94A3B8] hover:text-white"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
                 >
-                  Reset
+                  <X className="h-3.5 w-3.5" />
                 </button>
               )}
             </div>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setAutoScroll((v) => !v)}
-              className={`px-2.5 py-1.5 text-xs font-mono rounded border transition-colors whitespace-nowrap shrink-0 ${
-                autoScroll
-                  ? 'bg-[#10B981]/15 border-[#10B981]/40 text-[#34D399]'
-                  : 'bg-[#0A0E14] border-[#1E293B] text-[#94A3B8]'
+              onClick={() => setPaused((p) => !p)}
+              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs whitespace-nowrap shrink-0 ${
+                paused
+                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                  : 'border-slate-800 bg-[#090D14] text-slate-300 hover:border-slate-700'
               }`}
             >
-              Auto-Scroll: {autoScroll ? 'ON' : 'OFF'}
+              {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+              <span>{paused ? 'Resume' : 'Pause'}</span>
             </button>
 
             <button
               type="button"
-              onClick={() => setPaused((v) => !v)}
-              className="flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#CBD5E1] bg-[#0A0E14] border border-[#1E293B] hover:border-[#334155] rounded transition-colors whitespace-nowrap shrink-0"
-            >
-              {paused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
-              {paused ? 'Resume' : 'Pause'}
-            </button>
-
-            <button
-              type="button"
-              onClick={onClearBuffer}
-              className="flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#CBD5E1] bg-[#0A0E14] border border-[#1E293B] hover:border-[#334155] rounded transition-colors whitespace-nowrap shrink-0"
-            >
-              <Trash2 className="w-3 h-3" />
-              Clear
-            </button>
-
-            <button
-              type="button"
-              onClick={handleCopyPanicStack}
+              onClick={exportLocalTranscript}
               disabled={frames.length === 0}
-              className="flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#FCA5A5] bg-[#EF4444]/10 hover:bg-[#EF4444]/20 border border-[#EF4444]/30 disabled:opacity-40 rounded transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#090D14] px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 disabled:opacity-40 whitespace-nowrap shrink-0"
             >
-              {copiedPanic ? <Check className="w-3 h-3 text-[#10B981]" /> : <Copy className="w-3 h-3" />}
-              {copiedPanic ? 'Copied' : `Copy Panic Stack${panicCount > 0 ? ` (${panicCount})` : ''}`}
+              <Download className="h-3 w-3" />
+              <span>Export</span>
             </button>
 
             <button
               type="button"
-              onClick={handleSaveLocalLog}
-              disabled={frames.length === 0 && !activeLogFile}
-              className="flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#E2E8F0] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-40 rounded transition-colors whitespace-nowrap shrink-0"
+              onClick={onClearConsole}
+              className="rounded-md border border-slate-800 bg-[#090D14] p-1.5 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+              title="Clear console buffer"
             >
-              <Download className="w-3 h-3" />
-              Save .LOG File
+              <Trash2 className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
+      </section>
 
-        {/* Full-Height Monospace Terminal */}
-        <div
-          ref={viewportRef}
-          className="bg-[#070A0F] font-mono text-xs leading-relaxed overflow-y-auto px-5 py-4 min-h-[520px] max-h-[68vh]"
-        >
+      {/* Terminal Output Viewport + Live UART TX Bar */}
+      <section className="rounded-lg border border-slate-800 bg-[#070A0F] overflow-hidden">
+        <div className="flex items-center justify-between border-b border-slate-800 bg-[#0D121A] px-4 py-2 font-mono text-[11px] text-slate-400">
+          <span>
+            Showing {filteredFrames.length} / {frames.length} lines
+            {activeLogFile ? ` · Recording -> ./serial_logs/${activeLogFile}` : ''}
+          </span>
+          <span>1.2V SBU1/SBU2 · UTF-8</span>
+        </div>
+
+        <div className="h-[420px] overflow-auto p-4 font-mono text-xs leading-relaxed space-y-1">
           {filteredFrames.length === 0 ? (
-            <div className="h-[440px] flex flex-col items-center justify-center text-center text-[#64748B] space-y-2">
-              <Terminal className="w-7 h-7 text-[#334155]" />
-              <p className="text-[#CBD5E1] text-sm">
+            <div className="flex h-full flex-col items-center justify-center text-center text-slate-500">
+              <Terminal className="h-7 w-7 text-slate-700 mb-2" />
+              <div className="text-xs font-medium text-slate-400">
                 {frames.length === 0
-                  ? 'USB-C Serial Console Ready'
-                  : 'No log lines match the active filter'}
-              </p>
-              <p className="text-xs max-w-lg text-[#64748B]">
-                {frames.length === 0
-                  ? 'Click "One-Click Read USB-C Terminal Logs" to switch the USB-C port into 1.2V UART debug mode via macvdmtool and stream 115200-baud iBoot, SEP, NAND, PMU, and macOS kernel logs.'
-                  : 'Clear the search input or reset keyword filter buttons to view all captured frames.'}
-              </p>
+                  ? 'Console ready — click "Attach 1.2V UART" or "Reboot + Boot Serial" to stream iBoot logs.'
+                  : 'No log lines match the active filter.'}
+              </div>
             </div>
           ) : (
-            <div className="space-y-0.5">
-              {filteredFrames.map((frame) => {
-                const rowColor =
-                  frame.severity === 'panic'
-                    ? 'text-[#FCA5A5] bg-[#EF4444]/12'
-                    : frame.severity === 'error'
-                    ? 'text-[#F87171]'
-                    : frame.severity === 'warn'
-                    ? 'text-[#FBBF24]'
-                    : frame.source === 'system'
-                    ? 'text-[#60A5FA]'
-                    : 'text-[#CBD5E1]';
-
-                return (
-                  <div
-                    key={frame.id}
-                    className={`flex items-start gap-3 px-2 py-0.5 rounded-xs ${rowColor}`}
-                  >
-                    <span className="text-[#475569] shrink-0 select-none tabular-nums">
-                      {formatTimestampShort(frame.timestamp)}
-                    </span>
-                    <span className="text-[#64748B] shrink-0 w-12 uppercase text-[10px] pt-0.5 select-none">
-                      {frame.source}
-                    </span>
-                    <span className="break-all whitespace-pre-wrap flex-1">{frame.line}</span>
-                  </div>
-                );
-              })}
-            </div>
+            filteredFrames.map((f) => {
+              const rowClass =
+                f.severity === 'panic'
+                  ? 'bg-red-500/12 text-red-300 px-2 py-0.5 rounded'
+                  : f.severity === 'error'
+                    ? 'text-red-400'
+                    : f.severity === 'warn'
+                      ? 'text-amber-300'
+                      : f.source === 'system'
+                        ? 'text-blue-300'
+                        : 'text-slate-300';
+              return (
+                <div key={f.id} className={`flex items-start gap-3 ${rowClass}`}>
+                  <span className="text-slate-600 select-none shrink-0">
+                    {formatTimestampShort(f.timestamp)}
+                  </span>
+                  <span className="text-slate-500 uppercase text-[10px] mt-0.5 w-12 shrink-0 select-none">
+                    {f.source}
+                  </span>
+                  <span className="break-all flex-1">{f.line}</span>
+                </div>
+              );
+            })
           )}
+          <div ref={terminalEndRef} />
         </div>
 
-        {/* Quiet Log File Footer */}
-        <div className="px-5 py-2.5 bg-[#0F141C] border-t border-[#1E293B] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#64748B]">
-          <span>
-            Captured lines: {frames.length} (showing {filteredFrames.length})
+        {/* Interactive UART TX Command Input Bar */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleTxSubmit(txInput);
+          }}
+          className="flex flex-wrap items-center gap-2 border-t border-slate-800 bg-[#0D121A] px-4 py-2.5"
+        >
+          <span className="font-mono text-xs font-semibold text-blue-400 select-none">
+            UART TX&gt;
           </span>
-          <span>
-            {activeLogFile ? `Auto-saving transcript -> ./serial_logs/${activeLogFile}` : 'Transcripts auto-save to ./serial_logs/'}
-          </span>
-        </div>
+          <input
+            type="text"
+            value={txInput}
+            onChange={(e) => setTxInput(e.target.value)}
+            disabled={!serialActive}
+            placeholder={
+              serialActive
+                ? 'Send interactive iBoot / serial shell command (e.g. help, printenv, reset)...'
+                : 'Attach UART console to enable interactive TX commands...'
+            }
+            className="flex-1 min-w-[200px] bg-transparent font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none disabled:opacity-50"
+          />
+          <div className="flex items-center gap-1.5">
+            {QUICK_UART_CMDS.map((cmd) => (
+              <button
+                key={cmd}
+                type="button"
+                disabled={!serialActive || sendingTx}
+                onClick={() => void handleTxSubmit(cmd)}
+                className="rounded border border-slate-800 bg-[#090D14] px-2 py-1 font-mono text-[11px] text-slate-400 hover:border-slate-700 hover:text-slate-200 disabled:opacity-35 whitespace-nowrap shrink-0"
+              >
+                {cmd}
+              </button>
+            ))}
+            <button
+              type="submit"
+              disabled={!serialActive || sendingTx || !txInput.trim()}
+              className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-40 whitespace-nowrap shrink-0"
+            >
+              <Send className="h-3 w-3" />
+              <span>Send</span>
+            </button>
+          </div>
+        </form>
       </section>
+
+      {/* Saved Serial Log Files */}
+      {savedLogs.length > 0 && (
+        <section className="rounded-lg border border-slate-800 bg-[#0D121A] p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-slate-100">
+            Saved Serial Captures (./serial_logs)
+          </h3>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {savedLogs.slice(0, 9).map((log) => (
+              <div
+                key={log.filename}
+                className="flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-[#090D14] px-3 py-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-mono text-slate-200 truncate">{log.filename}</div>
+                  <div className="font-mono text-[11px] text-slate-500">
+                    {formatBytes(log.sizeBytes)}
+                  </div>
+                </div>
+                {!previewMode && (
+                  <a
+                    href={`${apiBaseUrl}/api/serial/logs/${encodeURIComponent(log.filename)}`}
+                    download={log.filename}
+                    className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    .log
+                  </a>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
-}
+};
