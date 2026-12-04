@@ -20,11 +20,16 @@ export interface RepairHistoryEntry {
   id: string;
   attemptNumber?: number;
   timestamp: string;
+  completedAt?: string | null;
   action: HistoryActionType;
   status: HistoryStatus;
+  outcome?: 'passed' | 'failed' | 'info';
   summary: string;
+  failureReason?: string | null;
+  toolUsed?: string | null;
   buildId?: string | null;
   ipswFilename?: string | null;
+  attemptLogFile?: string | null;
   logFile?: string | null;
   sessionLogFile?: string | null;
 }
@@ -155,6 +160,9 @@ export interface RestoreJobState {
   progressPercent: number;
   toolUsed: string;
   status: JobStatus;
+  verdict?: 'passed' | 'failed' | null;
+  attemptLogFile?: string | null;
+  failureReason?: string | null;
   logs: string[];
   updatedAt: string;
 }

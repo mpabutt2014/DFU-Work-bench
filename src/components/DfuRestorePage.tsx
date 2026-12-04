@@ -2,9 +2,11 @@ import {
   AlertTriangle,
   CheckCircle2,
   CloudDownload,
+  Download,
   HardDrive,
   RefreshCw,
   Usb,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import { formatBytes } from '../data/dfuPorts';
@@ -30,6 +32,7 @@ interface DfuRestorePageProps {
   onRevive: () => void;
   onOpenEraseModal: () => void;
   onAutoResolveIpsw: () => void;
+  onDownloadEcidLog: (ecid: string, filename?: string) => void;
   onNavigatePage: (page: WorkbenchPage) => void;
 }
 
@@ -56,6 +59,7 @@ export function DfuRestorePage({
   onRevive,
   onOpenEraseModal,
   onAutoResolveIpsw,
+  onDownloadEcidLog,
   onNavigatePage,
 }: DfuRestorePageProps) {
   const isRestoreRunning =
@@ -251,33 +255,83 @@ export function DfuRestorePage({
         </div>
       </section>
 
-      {/* Live 5-Stage Progress & Output Stream */}
+      {/* Live 5-Stage Progress & Device/Restore Console Stream */}
       <section className="bg-[#131922] border border-[#1E293B] rounded-lg overflow-hidden">
         <div className="px-6 py-4 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <CheckCircle2
-              className={`w-4 h-4 ${
-                activeJob?.status === 'completed'
-                  ? 'text-[#10B981]'
-                  : activeJob?.status === 'failed'
-                  ? 'text-[#EF4444]'
-                  : activeJob?.status === 'running'
-                  ? 'text-[#3B82F6]'
-                  : 'text-[#64748B]'
-              }`}
-            />
+            {activeJob?.status === 'failed' ? (
+              <XCircle className="w-4 h-4 text-[#EF4444]" />
+            ) : (
+              <CheckCircle2
+                className={`w-4 h-4 ${
+                  activeJob?.status === 'completed'
+                    ? 'text-[#10B981]'
+                    : activeJob?.status === 'running'
+                    ? 'text-[#3B82F6]'
+                    : 'text-[#64748B]'
+                }`}
+              />
+            )}
             <h2 className="text-sm font-semibold text-[#F1F5F9]">
-              Live Execution Pipeline &amp; Output
+              Live Execution Pipeline &amp; Device Console Output
             </h2>
           </div>
-          <span className="text-xs font-mono text-[#94A3B8] tabular-nums">
-            {activeJob
-              ? `${activeJob.mode.toUpperCase()} · ${activeJob.stage} · ${activeJob.progressPercent}% (${activeJob.toolUsed})`
-              : 'Idle — Every run automatically appends to the target ECID session log'}
-          </span>
+          <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+            <span className="text-[#94A3B8] tabular-nums">
+              {activeJob
+                ? `${activeJob.mode.toUpperCase()} · ${activeJob.stage} · ${activeJob.progressPercent}% (${activeJob.toolUsed})`
+                : 'Idle — Every attempt writes a new unique .log file per ECID'}
+            </span>
+            {activeJob?.attemptLogFile && activeJob.ecid.startsWith('0x') && (
+              <button
+                type="button"
+                onClick={() => onDownloadEcidLog(activeJob.ecid, activeJob.attemptLogFile || undefined)}
+                className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] text-[#E2E8F0] bg-[#1E293B] hover:bg-[#2A374C] rounded whitespace-nowrap"
+              >
+                <Download className="w-3 h-3" />
+                Download Attempt .LOG
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="p-6 space-y-5">
+          {/* Explicit Console-Evaluated Verdict Banner */}
+          {activeJob && (activeJob.status === 'completed' || activeJob.status === 'failed') && (
+            <div
+              className={`px-4 py-3 rounded-md border flex flex-wrap items-center justify-between gap-3 text-xs font-mono ${
+                activeJob.status === 'completed' && activeJob.verdict !== 'failed'
+                  ? 'bg-[#10B981]/10 border-[#10B981]/40 text-[#34D399]'
+                  : 'bg-[#EF4444]/10 border-[#EF4444]/40 text-[#FCA5A5]'
+              }`}
+            >
+              <div className="space-y-0.5 min-w-0">
+                <p className="font-semibold">
+                  {activeJob.status === 'completed' && activeJob.verdict !== 'failed'
+                    ? `● ${activeJob.mode.toUpperCase()} PASSED — Device console & exit status verified clean`
+                    : `✖ ${activeJob.mode.toUpperCase()} FAILED — Marked failed from device/console log analysis`}
+                </p>
+                {activeJob.failureReason && (
+                  <p className="text-[11px] opacity-90 break-words">
+                    Cause: {activeJob.failureReason}
+                  </p>
+                )}
+                {activeJob.attemptLogFile && (
+                  <p className="text-[11px] opacity-80 truncate">
+                    Saved Log: ./device_db/sessions/{activeJob.attemptLogFile}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigatePage('ecid-sessions')}
+                className="text-[11px] underline underline-offset-2 hover:opacity-100 opacity-90 whitespace-nowrap shrink-0"
+              >
+                Open ECID Session History →
+              </button>
+            </div>
+          )}
+
           {/* 5-Stage Progress Bar */}
           <div className="space-y-3">
             <div className="w-full h-2 bg-[#0A0E14] border border-[#1E293B] rounded-full overflow-hidden">
@@ -324,14 +378,28 @@ export function DfuRestorePage({
           <div className="bg-[#070A0F] border border-[#1E293B] rounded-md p-4 font-mono text-xs min-h-[220px] max-h-[340px] overflow-y-auto space-y-1">
             {!activeJob || activeJob.logs.length === 0 ? (
               <p className="text-[#64748B]">
-                Start Enter DFU, Revive Firmware, or Erase &amp; Restore above to stream real-time stage output here. Results (passed or failed) are automatically logged under the target&apos;s ECID session.
+                Start Enter DFU, Revive Firmware, or Erase &amp; Restore above to stream real-time tool and device console output here. Each attempt automatically creates a unique timestamped .log file and is marked PASSED or FAILED based on device console analysis.
               </p>
             ) : (
-              activeJob.logs.map((line, idx) => (
-                <div key={idx} className="text-[#CBD5E1] break-words">
-                  {line}
-                </div>
-              ))
+              activeJob.logs.map((line, idx) => {
+                const low = line.toLowerCase();
+                const isErr =
+                  low.includes('failed') ||
+                  low.includes('error') ||
+                  low.includes('panic') ||
+                  low.includes('unable to');
+                const isPass = low.includes('verdict: passed') || low.includes('completed cleanly');
+                return (
+                  <div
+                    key={idx}
+                    className={`break-words ${
+                      isErr ? 'text-[#FCA5A5]' : isPass ? 'text-[#34D399]' : 'text-[#CBD5E1]'
+                    }`}
+                  >
+                    {line}
+                  </div>
+                );
+              })
             )}
           </div>
         </div>

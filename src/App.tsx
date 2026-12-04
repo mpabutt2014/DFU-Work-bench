@@ -34,11 +34,24 @@ import type {
   WorkbenchSettings,
 } from './types';
 
+const IS_LOCAL_VITE_DEV =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') &&
+  window.location.port === '5173';
+
 const BRIDGE_HTTP =
   (import.meta.env.VITE_BRIDGE_URL as string | undefined)?.replace(/\/$/, '') ||
-  'http://127.0.0.1:8765';
+  (IS_LOCAL_VITE_DEV ? '' : 'http://127.0.0.1:8765');
 
-const BRIDGE_WS = BRIDGE_HTTP.replace(/^http/, 'ws');
+const BRIDGE_WS =
+  (import.meta.env.VITE_BRIDGE_URL as string | undefined)
+    ?.replace(/\/$/, '')
+    .replace(/^http/, 'ws') ||
+  (IS_LOCAL_VITE_DEV && typeof window !== 'undefined'
+    ? `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}`
+    : 'ws://127.0.0.1:8765');
+
+const BRIDGE_DISPLAY_URL = BRIDGE_HTTP || 'http://127.0.0.1:8765';
 
 const DEFAULT_SETTINGS: WorkbenchSettings = {
   customFolders: [],
@@ -242,6 +255,16 @@ export default function App() {
     }
   }, []);
 
+  const fetchEcidLogText = useCallback(async (ecid: string, filename?: string): Promise<string> => {
+    const qs = filename ? `?filename=${encodeURIComponent(filename)}` : '';
+    const res = await fetch(`${BRIDGE_HTTP}/api/device-db/${encodeURIComponent(ecid)}/log${qs}`);
+    if (!res.ok) {
+      throw new Error(`Could not load log file (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    return data.content ?? '';
+  }, []);
+
   const fetchSerialMetadata = useCallback(async () => {
     try {
       const [portsRes, logsRes] = await Promise.all([
@@ -307,6 +330,15 @@ export default function App() {
     probeBridge();
   }, [probeBridge]);
 
+  // Auto-retry connection every 4 seconds while bridge is offline
+  useEffect(() => {
+    if (bridgeConnected) return;
+    const id = window.setInterval(() => {
+      probeBridge();
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [bridgeConnected, probeBridge]);
+
   // Connect WebSockets when bridge is online
   useEffect(() => {
     if (!bridgeConnected) return;
@@ -358,17 +390,34 @@ export default function App() {
                 mode: msg.mode ?? prev?.mode ?? 'revive',
                 stage: msg.stage,
                 progressPercent: msg.progressPercent,
-                toolUsed: prev?.toolUsed ?? 'bridge',
+                toolUsed: msg.toolUsed ?? prev?.toolUsed ?? 'bridge',
                 status: msg.status,
-                logs: logs.slice(-100),
+                verdict: msg.verdict ?? (sameJob ? prev.verdict : null) ?? null,
+                attemptLogFile: msg.attemptLogFile ?? (sameJob ? prev.attemptLogFile : null) ?? null,
+                failureReason: msg.failureReason ?? (sameJob ? prev.failureReason : null) ?? null,
+                logs: logs.slice(-200),
                 updatedAt: msg.timestamp,
               };
             });
             if (msg.status === 'completed' || msg.status === 'failed') {
               fetchIpswStatus(activeDevice?.productType, false);
               fetchDeviceDb();
-              if (activeDevice?.ecid) {
-                fetchEcidLog(activeDevice.ecid);
+              const targetEcid = msg.ecid || activeDevice?.ecid;
+              if (targetEcid && targetEcid.startsWith('0x')) {
+                fetchEcidLog(targetEcid, msg.attemptLogFile || undefined);
+              }
+              if (msg.mode === 'revive' || msg.mode === 'restore') {
+                if (msg.verdict === 'passed' || msg.status === 'completed') {
+                  showToast(
+                    'success',
+                    `${msg.mode.toUpperCase()} PASSED — Saved attempt log ${msg.attemptLogFile ?? ''}`
+                  );
+                } else {
+                  showToast(
+                    'error',
+                    `${msg.mode.toUpperCase()} FAILED — ${msg.failureReason || msg.message}`
+                  );
+                }
               }
             }
           }
@@ -405,7 +454,7 @@ export default function App() {
     }
 
     return closeAll;
-  }, [bridgeConnected, activeDevice?.ecid, activeDevice?.productType, fetchDeviceDb, fetchEcidLog, fetchIpswStatus]);
+  }, [bridgeConnected, activeDevice?.ecid, activeDevice?.productType, fetchDeviceDb, fetchEcidLog, fetchIpswStatus, showToast]);
 
   // Action Handlers
   const handleUpdateSettings = async (patch: Partial<WorkbenchSettings>) => {
@@ -463,12 +512,15 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'DFU VDM trigger failed');
       showToast(
-        'success',
+        data.verifiedDfu ? 'success' : 'error',
         data.verifiedDfu
-          ? 'Target verified in DFU Mode (0x1227) and logged to ECID session.'
-          : 'USB-PD VDM command sent. Confirm DFU port connection.'
+          ? `DFU PASSED (0x1227) — Logged to ${data.attemptLogFile || 'ECID session'}.`
+          : `DFU FAILED — ${data.failureReason || '0x1227 not detected within 10s.'}`
       );
       await fetchDeviceDb();
+      if (activeDevice?.ecid) {
+        await fetchEcidLog(activeDevice.ecid, data.attemptLogFile || undefined);
+      }
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Failed to enter DFU mode');
     } finally {
@@ -494,7 +546,7 @@ export default function App() {
       if (!res.ok) throw new Error(data.detail || `${mode} failed to start`);
       showToast(
         'info',
-        `${mode === 'revive' ? 'Revive' : 'Erase & Restore'} started via ${data.toolUsed}.`
+        `${mode === 'revive' ? 'Revive' : 'Erase & Restore'} started via ${data.toolUsed} → ${data.attemptLogFile || 'new attempt log'}`
       );
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Restore request failed');
@@ -961,6 +1013,7 @@ export default function App() {
               onRevive={() => handleTriggerRestore('revive')}
               onOpenEraseModal={() => setShowEraseModal(true)}
               onAutoResolveIpsw={() => handleAutoResolveIpsw()}
+              onDownloadEcidLog={handleDownloadEcidLog}
               onNavigatePage={navigateTo}
             />
           )}
@@ -1015,6 +1068,7 @@ export default function App() {
               onUpdateRecord={handleSaveDeviceDetails}
               onCreateNewSessionFile={handleCreateNewSessionFile}
               onDownloadEcidLog={handleDownloadEcidLog}
+              onReadEcidLog={fetchEcidLogText}
               onDownloadSerialLog={handleDownloadServerLog}
             />
           )}
@@ -1026,7 +1080,7 @@ export default function App() {
       {/* Local Bridge Setup Overlay when unreachable */}
       {!bridgeConnected && !overlayDismissed && (
         <BridgeSetupOverlay
-          bridgeUrl={BRIDGE_HTTP}
+          bridgeUrl={BRIDGE_DISPLAY_URL}
           isProbing={isProbingBridge}
           lastError={bridgeProbeError}
           onRetryConnection={probeBridge}

@@ -579,7 +579,7 @@ export function ActiveUsbTargetPage({
                         : 'text-[#94A3B8] hover:text-white'
                     }`}
                   >
-                    Attempts ({activeDevice.history.length})
+                    Session History ({activeDevice.history.length})
                   </button>
                   <button
                     type="button"
@@ -600,44 +600,85 @@ export function ActiveUsbTargetPage({
             </div>
 
             {logSubTab === 'timeline' ? (
-              <div className="divide-y divide-[#1E293B]/70 max-h-[340px] overflow-y-auto">
+              <div className="divide-y divide-[#1E293B]/70 max-h-[360px] overflow-y-auto">
                 {activeDevice.history.length === 0 ? (
                   <p className="px-5 py-8 text-xs text-[#64748B] text-center">
-                    No attempts logged yet for this ECID. Every DFU trigger, Revive, Restore, or Serial capture will append here automatically.
+                    No attempts logged yet for this ECID. Every DFU, Revive, or Restore attempt automatically generates a unique timestamped .log file here.
                   </p>
                 ) : (
-                  activeDevice.history.map((entry) => (
-                    <div key={entry.id} className="px-5 py-3 flex items-start justify-between gap-4 text-xs">
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                          <span className="text-[#94A3B8] tabular-nums">
-                            #{entry.attemptNumber ?? '—'}
-                          </span>
-                          <span
-                            className={
-                              entry.status === 'success'
-                                ? 'text-[#10B981] font-semibold'
-                                : entry.status === 'error'
-                                ? 'text-[#EF4444] font-semibold'
-                                : 'text-[#3B82F6] font-semibold'
-                            }
-                          >
-                            {entry.action.toUpperCase()} · {entry.status === 'success' ? 'PASSED' : entry.status === 'error' ? 'FAILED' : 'LOGGED'}
-                          </span>
-                          <span className="text-[#64748B] tabular-nums">
-                            {formatDateShort(entry.timestamp)}
-                          </span>
+                  activeDevice.history.map((entry) => {
+                    const isPassed = entry.outcome === 'passed' || entry.status === 'success';
+                    const isFailed = entry.outcome === 'failed' || entry.status === 'error';
+                    const attemptFile =
+                      entry.attemptLogFile || entry.sessionLogFile || entry.logFile || null;
+                    return (
+                      <div
+                        key={entry.id}
+                        className="px-5 py-3 flex flex-wrap items-start justify-between gap-3 text-xs"
+                      >
+                        <div className="space-y-1 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                            <span className="text-[#94A3B8] tabular-nums">
+                              #{entry.attemptNumber ?? '—'}
+                            </span>
+                            <span className="text-[#E2E8F0] font-semibold">
+                              {entry.action.toUpperCase()}
+                            </span>
+                            <span
+                              className={
+                                isPassed
+                                  ? 'text-[#10B981] font-semibold'
+                                  : isFailed
+                                  ? 'text-[#EF4444] font-semibold'
+                                  : 'text-[#3B82F6] font-semibold'
+                              }
+                            >
+                              {isPassed ? '● PASSED' : isFailed ? '✖ FAILED' : '● LOGGED'}
+                            </span>
+                            <span className="text-[#64748B] tabular-nums">
+                              {formatDateShort(entry.timestamp)}
+                            </span>
+                          </div>
+                          <p className="text-[#E2E8F0]">{entry.summary}</p>
+                          {entry.failureReason && (
+                            <p className="font-mono text-[11px] text-[#FCA5A5] break-words">
+                              Error: {entry.failureReason}
+                            </p>
+                          )}
+                          {(entry.ipswFilename || attemptFile) && (
+                            <p className="font-mono text-[11px] text-[#64748B] truncate">
+                              {entry.ipswFilename ? `IPSW: ${entry.ipswFilename} · ` : ''}
+                              {attemptFile}
+                            </p>
+                          )}
                         </div>
-                        <p className="text-[#E2E8F0]">{entry.summary}</p>
-                        {(entry.ipswFilename || entry.sessionLogFile) && (
-                          <p className="font-mono text-[11px] text-[#64748B] truncate">
-                            {entry.ipswFilename ? `IPSW: ${entry.ipswFilename} · ` : ''}
-                            {entry.sessionLogFile || entry.logFile}
-                          </p>
+
+                        {attemptFile && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedLogFile(attemptFile);
+                                setLogSubTab('raw-file');
+                                onRefreshEcidLog(activeDevice.ecid, attemptFile);
+                              }}
+                              className="px-2 py-1 text-[11px] font-mono text-[#CBD5E1] bg-[#0A0E14] hover:bg-[#1E293B] border border-[#1E293B] rounded whitespace-nowrap"
+                            >
+                              View
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDownloadEcidLog(activeDevice.ecid, attemptFile)}
+                              className="flex items-center gap-1 px-2 py-1 text-[11px] font-mono text-[#E2E8F0] bg-[#1E293B] hover:bg-[#2A374C] rounded whitespace-nowrap"
+                            >
+                              <Download className="w-3 h-3" />
+                              .LOG
+                            </button>
+                          </div>
                         )}
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             ) : (
@@ -650,7 +691,7 @@ export function ActiveUsbTargetPage({
                         setSelectedLogFile(e.target.value);
                         onRefreshEcidLog(activeDevice.ecid, e.target.value);
                       }}
-                      className="px-2.5 py-1.5 text-xs font-mono text-[#E2E8F0] bg-[#0A0E14] border border-[#1E293B] rounded"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono text-[#E2E8F0] bg-[#0A0E14] border border-[#1E293B] rounded"
                     >
                       {activeDevice.sessionLogFiles.map((f) => (
                         <option key={f.filename} value={f.filename}>
@@ -661,9 +702,9 @@ export function ActiveUsbTargetPage({
                     <button
                       type="button"
                       onClick={() => onDownloadEcidLog(activeDevice.ecid, selectedLogFile || undefined)}
-                      className="text-xs font-mono text-[#3B82F6] hover:text-[#60A5FA]"
+                      className="text-xs font-mono text-[#3B82F6] hover:text-[#60A5FA] whitespace-nowrap shrink-0"
                     >
-                      Download File
+                      Download .LOG
                     </button>
                   </div>
                 )}

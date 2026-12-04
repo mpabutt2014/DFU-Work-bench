@@ -261,9 +261,12 @@ def validate_firmware_url(url: str) -> str:
 
 
 def resolve_tool_binary(name: str) -> Optional[str]:
-    local_candidate = TOOLS_DIR / name
-    if local_candidate.exists() and os.access(local_candidate, os.X_OK):
-        return str(local_candidate)
+    try:
+        local_candidate = TOOLS_DIR / name
+        if local_candidate.is_file() and os.access(local_candidate, os.X_OK):
+            return str(local_candidate)
+    except OSError:
+        pass
     if name == "cfgutil":
         for app_bin in (
             "/Applications/Apple Configurator.app/Contents/MacOS/cfgutil",
@@ -587,15 +590,21 @@ class DeviceDatabase:
                 details=detail_lines,
             )
 
+            outcome = "passed" if status == "success" else "failed" if status == "error" else "info"
             entry = {
                 "id": str(uuid.uuid4())[:8],
                 "attemptNumber": attempt_number,
                 "timestamp": now,
+                "completedAt": now,
                 "action": action,
                 "status": status,
+                "outcome": outcome,
                 "summary": summary,
+                "failureReason": None,
+                "toolUsed": None,
                 "buildId": build_id,
                 "ipswFilename": ipsw_filename,
+                "attemptLogFile": log_file or session_log_name,
                 "logFile": log_file or session_log_name,
                 "sessionLogFile": session_log_name,
             }
@@ -605,6 +614,170 @@ class DeviceDatabase:
             self._data[canonical] = existing
             atomic_write_json(self.db_path, self._data)
             return self._decorate(existing)
+
+    async def start_attempt_log(
+        self,
+        ecid: str,
+        action: str,
+        job_id: str,
+        tool_used: str,
+        ipsw_filename: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Always generate a new unique .log file for every restore/revive/dfu attempt per ECID."""
+        canonical = normalize_ecid(ecid)
+        if not canonical:
+            raise HTTPException(status_code=400, detail="Invalid ECID format.")
+        now = utc_now_iso()
+        safe_action = re.sub(r"[^a-z0-9_-]", "", action.lower()) or "attempt"
+        safe_job = re.sub(r"[^A-Za-z0-9_-]", "", job_id)[:24] or str(uuid.uuid4())[:8]
+
+        async with self._lock:
+            existing = self._data.get(
+                canonical,
+                {
+                    "ecid": canonical,
+                    "ecidDecimal": ecid_to_decimal(canonical),
+                    "serialNumber": "",
+                    "productType": "Unknown",
+                    "modelName": "Apple Device",
+                    "chipId": "",
+                    "boardId": "",
+                    "udid": "",
+                    "firstSeen": now,
+                    "lastSeen": now,
+                    "repairNotes": "",
+                    "activeSessionLogFile": self._primary_log_filename(canonical),
+                    "history": [],
+                },
+            )
+            history = list(existing.get("history") or [])
+            attempt_number = len(history) + 1
+            ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            attempt_filename = (
+                f"ECID_{ecid_slug(canonical)}_{safe_action}_attempt{attempt_number}_{ts_slug}_{safe_job}.log"
+            )
+            target = validate_safe_path(self.sessions_dir, attempt_filename, ".log")
+
+            header_lines = [
+                f"================================================================",
+                f"AppleDFU & Serial Workbench — Attempt Log",
+                f"ECID          : {canonical} (Dec: {ecid_to_decimal(canonical)})",
+                f"Model         : {existing.get('modelName', 'Apple Device')} ({existing.get('productType', 'Unknown')})",
+                f"Serial Number : {existing.get('serialNumber') or 'Uncached'}",
+                f"Action        : {action.upper()} (Attempt #{attempt_number})",
+                f"Job ID        : {job_id}",
+                f"Tool Engine   : {tool_used}",
+                f"IPSW Firmware : {ipsw_filename or 'N/A'}",
+                f"Started At    : {now}",
+                f"================================================================",
+            ]
+            with target.open("w", encoding="utf-8") as fh:
+                fh.write("\n".join(header_lines) + "\n")
+
+            existing["activeSessionLogFile"] = attempt_filename
+            existing["lastSeen"] = now
+            self._data[canonical] = existing
+            atomic_write_json(self.db_path, self._data)
+
+            return {
+                "ecid": canonical,
+                "attemptNumber": attempt_number,
+                "startedAt": now,
+                "filename": attempt_filename,
+                "path": target,
+            }
+
+    def append_attempt_line(self, path: Path, source: str, line: str) -> None:
+        ts = utc_now_iso()
+        try:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] [{source}] {line}\n")
+        except Exception:
+            pass
+
+    async def finalize_attempt_log(
+        self,
+        ecid: str,
+        attempt_meta: dict[str, Any],
+        action: str,
+        passed: bool,
+        summary: str,
+        tool_used: str,
+        failure_reason: Optional[str] = None,
+        ipsw_filename: Optional[str] = None,
+        build_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        canonical = normalize_ecid(ecid)
+        if not canonical:
+            raise HTTPException(status_code=400, detail="Invalid ECID format.")
+        completed_at = utc_now_iso()
+        outcome = "passed" if passed else "failed"
+        status = "success" if passed else "error"
+        attempt_filename = str(attempt_meta["filename"])
+        attempt_path = Path(attempt_meta["path"])
+        attempt_number = int(attempt_meta["attemptNumber"])
+        started_at = str(attempt_meta["startedAt"])
+
+        footer_lines = [
+            "----------------------------------------------------------------",
+            f"Completed At  : {completed_at}",
+            f"VERDICT       : {'PASSED' if passed else 'FAILED'}",
+            f"Summary       : {summary}",
+        ]
+        if failure_reason:
+            footer_lines.append(f"Failure Cause : {failure_reason}")
+        footer_lines.append("================================================================")
+        try:
+            with attempt_path.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(footer_lines) + "\n")
+        except Exception:
+            pass
+
+        async with self._lock:
+            existing = self._data.get(
+                canonical,
+                {
+                    "ecid": canonical,
+                    "ecidDecimal": ecid_to_decimal(canonical),
+                    "serialNumber": "",
+                    "productType": "Unknown",
+                    "modelName": "Apple Device",
+                    "chipId": "",
+                    "boardId": "",
+                    "udid": "",
+                    "firstSeen": started_at,
+                    "lastSeen": completed_at,
+                    "repairNotes": "",
+                    "activeSessionLogFile": attempt_filename,
+                    "history": [],
+                },
+            )
+            history = list(existing.get("history") or [])
+            entry = {
+                "id": str(uuid.uuid4())[:8],
+                "attemptNumber": attempt_number,
+                "timestamp": started_at,
+                "completedAt": completed_at,
+                "action": action,
+                "status": status,
+                "outcome": outcome,
+                "summary": summary,
+                "failureReason": failure_reason,
+                "toolUsed": tool_used,
+                "buildId": build_id,
+                "ipswFilename": ipsw_filename,
+                "attemptLogFile": attempt_filename,
+                "logFile": attempt_filename,
+                "sessionLogFile": attempt_filename,
+            }
+            history.insert(0, entry)
+            existing["history"] = history[:200]
+            existing["activeSessionLogFile"] = attempt_filename
+            existing["lastSeen"] = completed_at
+            self._data[canonical] = existing
+            atomic_write_json(self.db_path, self._data)
+            return self._decorate(existing)
+
 
 
 # ------------------------------------------------------------------------------
@@ -1196,6 +1369,61 @@ state: dict[str, Any] = {
 }
 
 
+CONSOLE_FAILURE_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"AMRestoreErrorDomain", re.IGNORECASE),
+    re.compile(r"AMSupport[A-Za-z0-9_]*error", re.IGNORECASE),
+    re.compile(r"gave up waiting for device", re.IGNORECASE),
+    re.compile(r"unable to (?:place|open|send|enter|restore|revive|find|connect)", re.IGNORECASE),
+    re.compile(r"failed to (?:enter dfu|restore|revive|send|open|flash|verify|boot|connect|mount|update)", re.IGNORECASE),
+    re.compile(r"\b(?:dfu|restore|revive)\s+failed\b", re.IGNORECASE),
+    re.compile(r"could not enter dfu|not in dfu|dfu.*(?:error|timeout|failed|aborted)", re.IGNORECASE),
+    re.compile(r"device disconnected unexpectedly|lost connection to device", re.IGNORECASE),
+    re.compile(r"\b(?:fatal error|error:|err=|panic\(cpu|kernel panic|sep panic|nand.*error)\b", re.IGNORECASE),
+    re.compile(r"timeout waiting for|timed out waiting|operation aborted|verification failed", re.IGNORECASE),
+    re.compile(r"exited with (?:error )?code\s+[1-9]\d*", re.IGNORECASE),
+    re.compile(r"error\s*(?:code)?\s*[:=]\s*-?[1-9]\d*", re.IGNORECASE),
+]
+
+CONSOLE_BENIGN_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"\b(?:no errors?|0 errors?|error_count\s*=\s*0|err\s*=\s*0|without error)\b", re.IGNORECASE),
+]
+
+
+def evaluate_attempt_verdict(
+    action: str,
+    returncode: int,
+    log_lines: list[str],
+    verified_dfu: Optional[bool] = None,
+) -> tuple[bool, Literal["passed", "failed"], Optional[str]]:
+    """
+    Evaluate pass/fail verdict from BOTH exit code AND device/console log lines.
+    If DFU/Revive/Restore logs a console failure or exits non-zero, mark as FAILED.
+    """
+    matched_error: Optional[str] = None
+    for raw_line in log_lines:
+        clean = raw_line.strip()
+        if not clean:
+            continue
+        if any(bp.search(clean) for bp in CONSOLE_BENIGN_PATTERNS):
+            continue
+        if any(fp.search(clean) for fp in CONSOLE_FAILURE_PATTERNS):
+            matched_error = clean
+            break
+
+    if action == "dfu" and verified_dfu is False:
+        reason = matched_error or "Target did not enumerate in DFU Mode (USB PID 0x1227) within timeout."
+        return False, "failed", reason
+
+    if returncode != 0:
+        reason = matched_error or f"Process exited with non-zero status code {returncode}."
+        return False, "failed", reason
+
+    if matched_error:
+        return False, "failed", matched_error
+
+    return True, "passed", None
+
+
 async def emit_job_log(
     job_id: str,
     stage: str,
@@ -1204,8 +1432,12 @@ async def emit_job_log(
     status: Literal["running", "completed", "failed"] = "running",
     ecid: Optional[str] = None,
     mode: Optional[str] = None,
+    verdict: Optional[Literal["passed", "failed"]] = None,
+    attempt_log_file: Optional[str] = None,
+    failure_reason: Optional[str] = None,
+    tool_used: Optional[str] = None,
 ) -> None:
-    payload = {
+    payload: dict[str, Any] = {
         "type": "job_log",
         "jobId": job_id,
         "ecid": ecid,
@@ -1216,12 +1448,30 @@ async def emit_job_log(
         "status": status,
         "timestamp": utc_now_iso(),
     }
+    if verdict is not None:
+        payload["verdict"] = verdict
+    if attempt_log_file is not None:
+        payload["attemptLogFile"] = attempt_log_file
+    if failure_reason is not None:
+        payload["failureReason"] = failure_reason
+    if tool_used is not None:
+        payload["toolUsed"] = tool_used
+
     if state["active_job"] and state["active_job"].get("jobId") == job_id:
         state["active_job"]["stage"] = stage
         state["active_job"]["progressPercent"] = progress
         state["active_job"]["status"] = status
+        if verdict is not None:
+            state["active_job"]["verdict"] = verdict
+        if attempt_log_file is not None:
+            state["active_job"]["attemptLogFile"] = attempt_log_file
+        if failure_reason is not None:
+            state["active_job"]["failureReason"] = failure_reason
+        if tool_used is not None:
+            state["active_job"]["toolUsed"] = tool_used
         state["active_job"]["logs"].append(f"[{payload['timestamp']}] {message}")
     await hub.broadcast("logs", payload)
+
 
 
 async def emit_serial_frame(source: str, line: str, log_handle: Any = None) -> None:
@@ -1474,6 +1724,17 @@ async def create_new_ecid_session_file(ecid: str) -> dict[str, Any]:
 async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
     canonical_ecid = normalize_ecid(req.ecid) if req.ecid else None
     job_id = f"dfu-{str(uuid.uuid4())[:8]}"
+    attempt_meta: Optional[dict[str, Any]] = None
+    if canonical_ecid:
+        attempt_meta = await device_db.start_attempt_log(
+            ecid=canonical_ecid,
+            action="dfu",
+            job_id=job_id,
+            tool_used="macvdmtool",
+        )
+    attempt_filename = attempt_meta["filename"] if attempt_meta else None
+    captured_lines: list[str] = []
+
     state["active_job"] = {
         "jobId": job_id,
         "ecid": canonical_ecid or "AUTO",
@@ -1482,31 +1743,40 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
         "progressPercent": 15,
         "toolUsed": "macvdmtool",
         "status": "running",
+        "verdict": None,
+        "attemptLogFile": attempt_filename,
+        "failureReason": None,
         "logs": [],
     }
 
-    await emit_job_log(
-        job_id,
-        "Sending USB-PD VDM",
-        15,
-        "Triggering USB-C PD VDM DFU sequence via macvdmtool...",
-        "running",
-        canonical_ecid,
-        "dfu",
-    )
-
-    if state["demo_mode"]:
-        await asyncio.sleep(0.5)
+    async def _record_dfu_line(source: str, stage: str, pct: int, msg: str, status_val: Literal["running", "completed", "failed"] = "running") -> None:
+        captured_lines.append(msg)
+        if attempt_meta is not None:
+            device_db.append_attempt_line(Path(attempt_meta["path"]), source, msg)
         await emit_job_log(
             job_id,
+            stage,
+            pct,
+            msg,
+            status_val,
+            canonical_ecid,
+            "dfu",
+            attempt_log_file=attempt_filename,
+            tool_used="macvdmtool",
+        )
+        await emit_serial_frame("system", f"[dfu/{source}] {msg}")
+
+    await _record_dfu_line("macvdmtool", "Sending USB-PD VDM", 15, "Triggering USB-C PD VDM DFU sequence via macvdmtool...")
+
+    if state["demo_mode"]:
+        await asyncio.sleep(0.45)
+        await _record_dfu_line(
+            "macvdmtool",
             "Negotiating HPM VDM",
             55,
             "macvdmtool: Entering DFU mode via Apple Vendor Defined Message (0x05AC)...",
-            "running",
-            canonical_ecid,
-            "dfu",
         )
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.45)
         target_ecid = canonical_ecid
         for dev in state["demo_devices"]:
             if not target_ecid or dev["ecid"] == target_ecid:
@@ -1514,55 +1784,90 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
                 dev["serialSource"] = "cached"
                 target_ecid = dev["ecid"]
                 break
+        if target_ecid and attempt_meta is None:
+            attempt_meta = await device_db.start_attempt_log(target_ecid, "dfu", job_id, "macvdmtool")
+            attempt_filename = attempt_meta["filename"]
+            for line in captured_lines:
+                device_db.append_attempt_line(Path(attempt_meta["path"]), "macvdmtool", line)
+        canonical_ecid = target_ecid
+        final_msg = "USB target re-enumerated as Apple Mobile Device (DFU Mode / 0x1227)."
+        captured_lines.append(final_msg)
+        if attempt_meta is not None:
+            device_db.append_attempt_line(Path(attempt_meta["path"]), "usb-enum", final_msg)
+        passed, verdict, reason = evaluate_attempt_verdict("dfu", 0, captured_lines, verified_dfu=True)
         await emit_job_log(
             job_id,
             "DFU Verified (0x1227)",
             100,
-            "USB target re-enumerated as Apple Mobile Device (DFU Mode / 0x1227).",
-            "completed",
-            target_ecid,
+            final_msg,
+            "completed" if passed else "failed",
+            canonical_ecid,
             "dfu",
+            verdict=verdict,
+            attempt_log_file=attempt_filename,
+            failure_reason=reason,
+            tool_used="macvdmtool",
         )
-        if target_ecid:
-            await device_db.append_history(
-                ecid=target_ecid,
+        await emit_serial_frame("system", f"[dfu] VERDICT: {verdict.upper()} — {final_msg}")
+        if canonical_ecid and attempt_meta is not None:
+            await device_db.finalize_attempt_log(
+                ecid=canonical_ecid,
+                attempt_meta=attempt_meta,
                 action="dfu",
-                status="success",
+                passed=passed,
                 summary="Triggered DFU Mode via USB-C PD VDM (0x1227 verified)",
-                detail_lines=state["active_job"]["logs"],
+                tool_used="macvdmtool",
+                failure_reason=reason,
             )
-        return {"ok": True, "jobId": job_id, "verifiedDfu": True, "logs": state["active_job"]["logs"]}
+        return {
+            "ok": True,
+            "jobId": job_id,
+            "verifiedDfu": passed,
+            "verdict": verdict,
+            "attemptLogFile": attempt_filename,
+            "failureReason": reason,
+            "logs": state["active_job"]["logs"],
+        }
 
     rc, out, err = await run_macvdmtool("dfu", use_elevation=req.useElevation)
-    combined = (out + "\n" + err).strip()
+    combined_lines = [ln.strip() for ln in (out + "\n" + err).splitlines() if ln.strip()]
+    for ln in combined_lines:
+        await _record_dfu_line("macvdmtool", "Sending USB-PD VDM", 40, ln)
+
     if rc != 0:
+        reason_line = combined_lines[-1] if combined_lines else f"macvdmtool exited with code {rc}"
+        passed, verdict, failure_reason = evaluate_attempt_verdict("dfu", rc, captured_lines, verified_dfu=False)
         await emit_job_log(
             job_id,
-            "VDM Trigger Failed",
+            "DFU Failed",
             100,
-            combined or f"macvdmtool exited with code {rc}",
+            f"DFU FAILED: {failure_reason or reason_line}",
             "failed",
             canonical_ecid,
             "dfu",
+            verdict="failed",
+            attempt_log_file=attempt_filename,
+            failure_reason=failure_reason or reason_line,
+            tool_used="macvdmtool",
         )
-        if canonical_ecid:
-            await device_db.append_history(
-                canonical_ecid,
-                "dfu",
-                "error",
-                f"USB-C DFU trigger failed (rc={rc})",
-                detail_lines=state["active_job"]["logs"],
+        await emit_serial_frame("system", f"[dfu] VERDICT: FAILED — {failure_reason or reason_line}")
+        if canonical_ecid and attempt_meta is not None:
+            await device_db.finalize_attempt_log(
+                ecid=canonical_ecid,
+                attempt_meta=attempt_meta,
+                action="dfu",
+                passed=False,
+                summary=f"USB-C DFU trigger failed (rc={rc})",
+                tool_used="macvdmtool",
+                failure_reason=failure_reason or reason_line,
             )
-        raise HTTPException(status_code=500, detail=combined or f"macvdmtool failed with exit code {rc}")
+        raise HTTPException(status_code=500, detail=failure_reason or reason_line)
 
-    await emit_job_log(
-        job_id,
+    await _record_dfu_line(
+        "usb-enum",
         "Verifying USB 0x1227",
         65,
-        combined or "VDM sent. Waiting for USB re-enumeration into DFU (0x1227)...",
-        "running",
-        canonical_ecid,
-        "dfu",
+        "VDM sent. Polling USB bus & irecovery for DFU Mode (0x1227)...",
     )
 
     verified = False
@@ -1574,46 +1879,80 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
             if not canonical_ecid:
                 dfu_dev = next(d for d in devices if d["mode"] == "DFU")
                 canonical_ecid = dfu_dev["ecid"]
+                attempt_meta = await device_db.start_attempt_log(canonical_ecid, "dfu", job_id, "macvdmtool")
+                attempt_filename = attempt_meta["filename"]
+                for ln in captured_lines:
+                    device_db.append_attempt_line(Path(attempt_meta["path"]), "macvdmtool", ln)
             break
 
-    if verified:
+    passed, verdict, failure_reason = evaluate_attempt_verdict("dfu", rc, captured_lines, verified_dfu=verified)
+    if passed:
+        ok_msg = "Target confirmed in Apple Mobile Device (DFU Mode / 0x1227)."
+        if attempt_meta is not None:
+            device_db.append_attempt_line(Path(attempt_meta["path"]), "usb-enum", ok_msg)
         await emit_job_log(
             job_id,
             "DFU Verified (0x1227)",
             100,
-            "Target confirmed in Apple Mobile Device (DFU Mode / 0x1227).",
+            ok_msg,
             "completed",
             canonical_ecid,
             "dfu",
+            verdict="passed",
+            attempt_log_file=attempt_filename,
+            failure_reason=None,
+            tool_used="macvdmtool",
         )
-        if canonical_ecid:
-            await device_db.append_history(
-                canonical_ecid,
-                "dfu",
-                "success",
-                "Entered DFU Mode via USB-C VDM (0x1227 confirmed)",
-                detail_lines=state["active_job"]["logs"],
+        await emit_serial_frame("system", f"[dfu] VERDICT: PASSED — {ok_msg}")
+        if canonical_ecid and attempt_meta is not None:
+            await device_db.finalize_attempt_log(
+                ecid=canonical_ecid,
+                attempt_meta=attempt_meta,
+                action="dfu",
+                passed=True,
+                summary="Entered DFU Mode via USB-C VDM (0x1227 confirmed)",
+                tool_used="macvdmtool",
+                failure_reason=None,
             )
     else:
+        fail_msg = failure_reason or "VDM command completed, but DFU 0x1227 did not enumerate within 10s."
+        if attempt_meta is not None:
+            device_db.append_attempt_line(Path(attempt_meta["path"]), "usb-enum", f"DFU FAILED: {fail_msg}")
         await emit_job_log(
             job_id,
-            "VDM Sent — Awaiting DFU",
-            90,
-            "VDM command completed, but 0x1227 was not yet seen. Verify cable is plugged into the designated DFU port.",
+            "DFU Failed",
+            100,
+            f"DFU FAILED: {fail_msg}",
             "failed",
             canonical_ecid,
             "dfu",
+            verdict="failed",
+            attempt_log_file=attempt_filename,
+            failure_reason=fail_msg,
+            tool_used="macvdmtool",
         )
-        if canonical_ecid:
-            await device_db.append_history(
-                canonical_ecid,
-                "dfu",
-                "error",
-                "USB-C VDM sent but DFU 0x1227 did not enumerate within 10s",
-                detail_lines=state["active_job"]["logs"],
+        await emit_serial_frame("system", f"[dfu] VERDICT: FAILED — {fail_msg}")
+        if canonical_ecid and attempt_meta is not None:
+            await device_db.finalize_attempt_log(
+                ecid=canonical_ecid,
+                attempt_meta=attempt_meta,
+                action="dfu",
+                passed=False,
+                summary="USB-C DFU trigger failed — 0x1227 not detected",
+                tool_used="macvdmtool",
+                failure_reason=fail_msg,
             )
 
-    return {"ok": True, "jobId": job_id, "verifiedDfu": verified, "logs": state["active_job"]["logs"]}
+    return {
+        "ok": passed,
+        "jobId": job_id,
+        "verifiedDfu": passed,
+        "verdict": verdict,
+        "attemptLogFile": attempt_filename,
+        "failureReason": failure_reason,
+        "logs": state["active_job"]["logs"],
+    }
+
 
 
 # ------------------------------------------------------------------------------
@@ -1938,7 +2277,46 @@ async def delete_ipsw(filename: str) -> dict[str, Any]:
 
 # ------------------------------------------------------------------------------
 # Revive & Erase/Restore Engine (cfgutil primary, idevicerestore fallback)
+# Automatically creates a unique attempt .log file per ECID & reads device logs
 # ------------------------------------------------------------------------------
+async def _tap_device_console_during_restore(
+    stop_event: asyncio.Event,
+    on_device_line: Any,
+) -> None:
+    """
+    Opportunistically read live device UART (/dev/cu.debug-console or usbserial)
+    during restore/revive whenever the serial port isn't already held open by the user.
+    """
+    if state["demo_mode"] or state.get("serial_active") or serial is None:
+        return
+    ports = detect_serial_ports()
+    if not ports:
+        return
+    port = ports[0]
+    loop = asyncio.get_running_loop()
+    ser_conn = None
+    try:
+        ser_conn = serial.Serial(port, baudrate=115200, timeout=0.25)
+        await on_device_line("device-uart", f"Attached device console tap on {port} (115200 8N1)")
+        while not stop_event.is_set():
+            raw = await loop.run_in_executor(None, ser_conn.readline)
+            if raw:
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line:
+                    await on_device_line("device-uart", line)
+            else:
+                await asyncio.sleep(0.05)
+    except Exception:
+        # Port unavailable or busy; cfgutil/idevicerestore stdout/stderr still streams
+        return
+    finally:
+        if ser_conn is not None:
+            try:
+                ser_conn.close()
+            except Exception:
+                pass
+
+
 @app.post("/api/ipsw/restore")
 async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
     canonical_ecid = normalize_ecid(req.ecid)
@@ -1961,6 +2339,17 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail="Neither cfgutil nor idevicerestore is installed. Run ./setup_and_run.sh.")
 
     job_id = f"{req.mode}-{str(uuid.uuid4())[:8]}"
+    # Always generate a brand-new unique log file for every restore/revive attempt per ECID
+    attempt_meta = await device_db.start_attempt_log(
+        ecid=canonical_ecid,
+        action=req.mode,
+        job_id=job_id,
+        tool_used=tool_used,
+        ipsw_filename=req.ipswFilename,
+    )
+    attempt_filename = str(attempt_meta["filename"])
+    attempt_path = Path(attempt_meta["path"])
+
     state["active_job"] = {
         "jobId": job_id,
         "ecid": canonical_ecid,
@@ -1969,52 +2358,104 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         "progressPercent": 5,
         "toolUsed": tool_used,
         "status": "running",
+        "verdict": None,
+        "attemptLogFile": attempt_filename,
+        "failureReason": None,
         "logs": [],
     }
 
     async def _run_restore_job() -> None:
         action_label = "Revive (Preserve Data)" if req.mode == "revive" else "Erase & Restore (Factory Reset)"
+        captured_lines: list[str] = []
+        current_stage = "Loading IPSW"
+        current_pct = 10
+
+        async def _record_line(source: str, line: str, stage_override: Optional[str] = None, pct_override: Optional[int] = None) -> None:
+            nonlocal current_stage, current_pct
+            if stage_override:
+                current_stage = stage_override
+            if pct_override is not None:
+                current_pct = pct_override
+            captured_lines.append(line)
+            device_db.append_attempt_line(attempt_path, source, line)
+            await emit_job_log(
+                job_id,
+                current_stage,
+                current_pct,
+                f"[{source}] {line}",
+                "running",
+                canonical_ecid,
+                req.mode,
+                attempt_log_file=attempt_filename,
+                tool_used=tool_used,
+            )
+            await emit_serial_frame(
+                "uart" if source == "device-uart" else "system",
+                f"[{req.mode}/{source}] {line}",
+            )
+
+        stop_console_tap = asyncio.Event()
+        console_tap_task: Optional[asyncio.Task[Any]] = None
+
         try:
             if state["demo_mode"]:
                 stages = [
-                    ("Loading IPSW", 15, f"Loaded local offline archive ./ipsw_cache/{req.ipswFilename}"),
-                    ("Sending iBSS/iBEC", 40, f"{tool_used}: Transmitting signed iBSS & iBEC bootloader to ECID {canonical_ecid}..."),
-                    ("Updating SoC/BridgeOS", 72, f"{tool_used}: Flashing LLB, SEP firmware, and macOS/BridgeOS system volume ({action_label})..."),
-                    ("Verifying", 92, "Verifying APFS seal, SEP nonce, and BootROM secure boot chain..."),
-                    ("Complete", 100, f"{action_label} completed cleanly for {canonical_ecid}. Device rebooting."),
+                    ("Loading IPSW", 15, "demo-engine", f"Loaded local offline archive ./ipsw_cache/{req.ipswFilename}"),
+                    ("Sending iBSS/iBEC", 38, "device-uart", f"[iBoot-DFU] ECID {canonical_ecid}: Received signed iBSS & iBEC images cleanly"),
+                    ("Updating SoC/BridgeOS", 70, "device-uart", f"[SEP/LLB] Flashing LLB, SEP firmware, and macOS/BridgeOS system volume ({action_label})..."),
+                    ("Verifying", 90, "device-uart", "[APFS] Verified APFS seal, SEP nonce, and BootROM secure boot chain (0 errors)."),
+                    ("Complete", 100, "demo-engine", f"{action_label} completed cleanly for {canonical_ecid}. Device rebooting."),
                 ]
-                for st_name, pct, msg in stages:
-                    await emit_job_log(job_id, st_name, pct, msg, "completed" if pct == 100 else "running", canonical_ecid, req.mode)
-                    await asyncio.sleep(0.9)
+                for st_name, pct, src, msg in stages:
+                    await _record_line(src, msg, st_name, pct)
+                    await asyncio.sleep(0.75)
                 for dev in state["demo_devices"]:
                     if dev["ecid"] == canonical_ecid:
                         dev["mode"] = "Normal"
-                await device_db.append_history(
+                passed, verdict, failure_reason = evaluate_attempt_verdict(req.mode, 0, captured_lines)
+                await emit_job_log(
+                    job_id,
+                    "Complete" if passed else "Failed",
+                    100,
+                    f"VERDICT: {verdict.upper()} — {action_label} {'succeeded' if passed else 'failed'} (Log: {attempt_filename})",
+                    "completed" if passed else "failed",
+                    canonical_ecid,
+                    req.mode,
+                    verdict=verdict,
+                    attempt_log_file=attempt_filename,
+                    failure_reason=failure_reason,
+                    tool_used=tool_used,
+                )
+                await device_db.finalize_attempt_log(
                     ecid=canonical_ecid,
+                    attempt_meta=attempt_meta,
                     action=req.mode,
-                    status="success",
-                    summary=f"{action_label} succeeded via {tool_used}",
+                    passed=passed,
+                    summary=f"{action_label} {'passed' if passed else 'failed'} via {tool_used}",
+                    tool_used=tool_used,
+                    failure_reason=failure_reason,
                     ipsw_filename=req.ipswFilename,
-                    detail_lines=state["active_job"]["logs"],
                 )
                 return
 
             assert ipsw_path is not None
-            await emit_job_log(
-                job_id,
+            await _record_line(
+                tool_used,
+                f"Starting {action_label} using {tool_used} and {ipsw_path.name} -> {attempt_filename}",
                 "Loading IPSW",
                 10,
-                f"Starting {action_label} using {tool_used} and {ipsw_path.name}...",
-                "running",
-                canonical_ecid,
-                req.mode,
+            )
+
+            # Attach device console reader concurrently during restore/revive
+            console_tap_task = asyncio.create_task(
+                _tap_device_console_during_restore(stop_console_tap, _record_line)
             )
 
             if cfgutil_bin:
-                cmd = [cfgutil_bin, "-e", canonical_ecid, req.mode, "-I", str(ipsw_path)]
+                cmd = [cfgutil_bin, "--verbose", "-e", canonical_ecid, req.mode, "-I", str(ipsw_path)]
             else:
                 assert idevicerestore_bin is not None
-                cmd = [idevicerestore_bin, "-e", ecid_to_decimal(canonical_ecid)]
+                cmd = [idevicerestore_bin, "-d", "-e", ecid_to_decimal(canonical_ecid)]
                 if req.mode == "restore":
                     cmd.append("--erase")
                 cmd.append(str(ipsw_path))
@@ -2036,7 +2477,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 if not text:
                     continue
                 low = text.lower()
-                if "ibss" in low or "ibec" in low or "boot" in low:
+                if "ibss" in low or "ibec" in low or "boot" in low or "dfu" in low:
                     current_stage, current_pct = "Sending iBSS/iBEC", max(current_pct, 35)
                 elif "filesystem" in low or "bridge" in low or "nand" in low or "flash" in low or "restoring" in low:
                     current_stage, current_pct = "Updating SoC/BridgeOS", max(current_pct, 65)
@@ -2047,42 +2488,101 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     parsed_pct = int(pct_match.group(1))
                     if 0 <= parsed_pct <= 99:
                         current_pct = max(current_pct, parsed_pct)
-                await emit_job_log(job_id, current_stage, current_pct, text, "running", canonical_ecid, req.mode)
+                await _record_line(tool_used, text, current_stage, current_pct)
 
             rc = await proc.wait()
-            if rc == 0:
-                await emit_job_log(job_id, "Complete", 100, f"{action_label} completed successfully.", "completed", canonical_ecid, req.mode)
-                await device_db.append_history(
-                    ecid=canonical_ecid,
-                    action=req.mode,
-                    status="success",
-                    summary=f"{action_label} succeeded via {tool_used}",
-                    ipsw_filename=req.ipswFilename,
-                    detail_lines=state["active_job"]["logs"],
+            stop_console_tap.set()
+            if console_tap_task is not None:
+                try:
+                    await asyncio.wait_for(console_tap_task, timeout=1.5)
+                except Exception:
+                    console_tap_task.cancel()
+
+            # Evaluate BOTH process exit code AND captured device/console logs (e.g., DFU/AMRestore errors)
+            passed, verdict, failure_reason = evaluate_attempt_verdict(req.mode, rc, captured_lines)
+            if passed:
+                final_summary = f"{action_label} passed via {tool_used}"
+                await emit_job_log(
+                    job_id,
+                    "Complete",
+                    100,
+                    f"VERDICT: PASSED — {final_summary} (Log: {attempt_filename})",
+                    "completed",
+                    canonical_ecid,
+                    req.mode,
+                    verdict="passed",
+                    attempt_log_file=attempt_filename,
+                    failure_reason=None,
+                    tool_used=tool_used,
                 )
+                await emit_serial_frame("system", f"[{req.mode}] VERDICT: PASSED — {final_summary}")
             else:
-                await emit_job_log(job_id, "Failed", 100, f"{tool_used} exited with error code {rc}.", "failed", canonical_ecid, req.mode)
-                await device_db.append_history(
-                    ecid=canonical_ecid,
-                    action=req.mode,
-                    status="error",
-                    summary=f"{action_label} failed via {tool_used} (rc={rc})",
-                    ipsw_filename=req.ipswFilename,
-                    detail_lines=state["active_job"]["logs"],
+                final_summary = f"{action_label} failed via {tool_used} (rc={rc})"
+                detail_msg = failure_reason or f"{tool_used} exited with error code {rc}."
+                await emit_job_log(
+                    job_id,
+                    "Failed",
+                    100,
+                    f"VERDICT: FAILED — {detail_msg} (Log: {attempt_filename})",
+                    "failed",
+                    canonical_ecid,
+                    req.mode,
+                    verdict="failed",
+                    attempt_log_file=attempt_filename,
+                    failure_reason=detail_msg,
+                    tool_used=tool_used,
                 )
-        except Exception as exc:
-            await emit_job_log(job_id, "Failed", 100, f"Restore engine error: {exc}", "failed", canonical_ecid, req.mode)
-            await device_db.append_history(
+                await emit_serial_frame("system", f"[{req.mode}] VERDICT: FAILED — {detail_msg}")
+
+            await device_db.finalize_attempt_log(
                 ecid=canonical_ecid,
+                attempt_meta=attempt_meta,
                 action=req.mode,
-                status="error",
-                summary=f"{action_label} exception: {exc}",
+                passed=passed,
+                summary=final_summary,
+                tool_used=tool_used,
+                failure_reason=failure_reason,
                 ipsw_filename=req.ipswFilename,
-                detail_lines=state["active_job"]["logs"],
+            )
+        except Exception as exc:
+            stop_console_tap.set()
+            if console_tap_task is not None and not console_tap_task.done():
+                console_tap_task.cancel()
+            err_msg = f"Restore engine error: {exc}"
+            device_db.append_attempt_line(attempt_path, "engine", err_msg)
+            await emit_job_log(
+                job_id,
+                "Failed",
+                100,
+                f"VERDICT: FAILED — {err_msg}",
+                "failed",
+                canonical_ecid,
+                req.mode,
+                verdict="failed",
+                attempt_log_file=attempt_filename,
+                failure_reason=err_msg,
+                tool_used=tool_used,
+            )
+            await emit_serial_frame("system", f"[{req.mode}] VERDICT: FAILED — {err_msg}")
+            await device_db.finalize_attempt_log(
+                ecid=canonical_ecid,
+                attempt_meta=attempt_meta,
+                action=req.mode,
+                passed=False,
+                summary=f"{action_label} exception: {exc}",
+                tool_used=tool_used,
+                failure_reason=err_msg,
+                ipsw_filename=req.ipswFilename,
             )
 
     asyncio.create_task(_run_restore_job())
-    return {"ok": True, "jobId": job_id, "toolUsed": tool_used}
+    return {
+        "ok": True,
+        "jobId": job_id,
+        "toolUsed": tool_used,
+        "attemptLogFile": attempt_filename,
+    }
+
 
 
 # ------------------------------------------------------------------------------

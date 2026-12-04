@@ -8,11 +8,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="${ROOT_DIR}/tools"
-MACVDM_DIR="${TOOLS_DIR}/macvdmtool"
+MACVDM_SRC_DIR="${TOOLS_DIR}/macvdmtool_src"
 IPSW_CACHE_DIR="${ROOT_DIR}/ipsw_cache"
 DEVICE_DB_DIR="${ROOT_DIR}/device_db"
 SERIAL_LOGS_DIR="${ROOT_DIR}/serial_logs"
 VENV_DIR="${ROOT_DIR}/venv"
+BRIDGE_LOG_FILE="${ROOT_DIR}/backend/bridge.log"
 
 BACKEND_HOST="127.0.0.1"
 BACKEND_PORT="8765"
@@ -134,33 +135,40 @@ log_ok "Local directories verified: tools/, ipsw_cache/, device_db/sessions/, se
 # 4. Clone & Compile AsahiLinux/macvdmtool (macOS Apple Silicon / USB-PD)
 # ------------------------------------------------------------------------------
 if [[ "${OS_NAME}" == "Darwin" ]]; then
-  if [[ ! -d "${MACVDM_DIR}/.git" ]]; then
-    log_info "Cloning AsahiLinux/macvdmtool into ${MACVDM_DIR}..."
-    rm -rf "${MACVDM_DIR}"
-    git clone --depth 1 https://github.com/AsahiLinux/macvdmtool.git "${MACVDM_DIR}"
+  # Clean up any legacy directory or circular symlink at tools/macvdmtool
+  if [[ -d "${TOOLS_DIR}/macvdmtool" && ! -L "${TOOLS_DIR}/macvdmtool" ]]; then
+    rm -rf "${TOOLS_DIR}/macvdmtool"
+  elif [[ -L "${TOOLS_DIR}/macvdmtool" ]]; then
+    rm -f "${TOOLS_DIR}/macvdmtool"
+  fi
+
+  if [[ ! -d "${MACVDM_SRC_DIR}/.git" ]]; then
+    log_info "Cloning AsahiLinux/macvdmtool into ${MACVDM_SRC_DIR}..."
+    rm -rf "${MACVDM_SRC_DIR}"
+    git clone --depth 1 https://github.com/AsahiLinux/macvdmtool.git "${MACVDM_SRC_DIR}"
   else
     log_info "Updating existing macvdmtool repository..."
-    git -C "${MACVDM_DIR}" pull --ff-only || log_warn "Offline or detached HEAD; keeping existing macvdmtool checkout."
+    git -C "${MACVDM_SRC_DIR}" pull --ff-only || log_warn "Offline or detached HEAD; keeping existing macvdmtool checkout."
   fi
 
   log_info "Compiling macvdmtool..."
   MACVDM_BUILD_LOG="${TOOLS_DIR}/macvdmtool_build.log"
-  if make -C "${MACVDM_DIR}" clean >/dev/null 2>&1 || true; then :; fi
+  if make -C "${MACVDM_SRC_DIR}" clean >/dev/null 2>&1 || true; then :; fi
 
-  if make -C "${MACVDM_DIR}" >"${MACVDM_BUILD_LOG}" 2>&1 \
-    || make -C "${MACVDM_DIR}" CFLAGS="-O2 -Wall -Wno-error -Wno-deprecated-declarations" >>"${MACVDM_BUILD_LOG}" 2>&1 \
+  if make -C "${MACVDM_SRC_DIR}" >"${MACVDM_BUILD_LOG}" 2>&1 \
+    || make -C "${MACVDM_SRC_DIR}" CFLAGS="-O2 -Wall -Wno-error -Wno-deprecated-declarations" >>"${MACVDM_BUILD_LOG}" 2>&1 \
     || (
-      [[ -f "${MACVDM_DIR}/macvdmtool.c" ]] \
+      [[ -f "${MACVDM_SRC_DIR}/macvdmtool.c" ]] \
       && clang -O2 -Wno-error -Wno-deprecated-declarations \
            -framework IOKit -framework CoreFoundation \
-           "${MACVDM_DIR}/macvdmtool.c" -o "${MACVDM_DIR}/macvdmtool" >>"${MACVDM_BUILD_LOG}" 2>&1
+           "${MACVDM_SRC_DIR}/macvdmtool.c" -o "${MACVDM_SRC_DIR}/macvdmtool" >>"${MACVDM_BUILD_LOG}" 2>&1
     ); then
-    if [[ -x "${MACVDM_DIR}/macvdmtool" ]]; then
-      ln -sf "${MACVDM_DIR}/macvdmtool" "${TOOLS_DIR}/macvdmtool"
+    if [[ -f "${MACVDM_SRC_DIR}/macvdmtool" && -x "${MACVDM_SRC_DIR}/macvdmtool" ]]; then
+      ln -sf "${MACVDM_SRC_DIR}/macvdmtool" "${TOOLS_DIR}/macvdmtool"
       rm -f "${MACVDM_BUILD_LOG}"
       log_ok "macvdmtool compiled and linked at ${TOOLS_DIR}/macvdmtool"
     else
-      log_warn "macvdmtool build completed but binary was not found at ${MACVDM_DIR}/macvdmtool."
+      log_warn "macvdmtool build completed but binary was not found at ${MACVDM_SRC_DIR}/macvdmtool."
     fi
   else
     log_warn "macvdmtool compilation failed (see ${MACVDM_BUILD_LOG}). Last lines:"
@@ -235,24 +243,48 @@ log_ok "Frontend packages installed."
 # ------------------------------------------------------------------------------
 # 8. Launch FastAPI Hardware Bridge (:8765) & Vite UI (:5173)
 # ------------------------------------------------------------------------------
+# Stop any stale bridge left running on port 8765 from an earlier session
+if command -v lsof >/dev/null 2>&1; then
+  OLD_PIDS="$(lsof -ti tcp:${BACKEND_PORT} 2>/dev/null || true)"
+  if [[ -n "${OLD_PIDS}" ]]; then
+    log_warn "Stopping stale process on port ${BACKEND_PORT} (PID: ${OLD_PIDS})..."
+    kill ${OLD_PIDS} 2>/dev/null || true
+    sleep 0.5
+  fi
+fi
+
 log_info "Starting local FastAPI Hardware Bridge on http://${BACKEND_HOST}:${BACKEND_PORT}..."
+: > "${BRIDGE_LOG_FILE}"
 (
   cd "${ROOT_DIR}"
-  exec "${VENV_DIR}/bin/uvicorn" backend.server:app \
+  export PYTHONPATH="${ROOT_DIR}"
+  exec "${VENV_DIR}/bin/python" -m uvicorn backend.server:app \
     --host "${BACKEND_HOST}" \
     --port "${BACKEND_PORT}" \
     --log-level info
-) &
+) >>"${BRIDGE_LOG_FILE}" 2>&1 &
 BACKEND_PID=$!
 
-# Wait until FastAPI responds
-for i in $(seq 1 30); do
+# Wait until FastAPI responds on /api/health
+BRIDGE_READY=0
+for i in $(seq 1 40); do
+  if ! kill -0 "${BACKEND_PID}" 2>/dev/null; then
+    break
+  fi
   if curl -fsS "http://${BACKEND_HOST}:${BACKEND_PORT}/api/health" >/dev/null 2>&1; then
+    BRIDGE_READY=1
     log_ok "FastAPI Hardware Bridge is live at http://${BACKEND_HOST}:${BACKEND_PORT}"
     break
   fi
-  sleep 0.4
+  sleep 0.35
 done
+
+if [[ "${BRIDGE_READY}" -ne 1 ]]; then
+  log_err "FastAPI Hardware Bridge failed to start on http://${BACKEND_HOST}:${BACKEND_PORT}!"
+  log_err "Last lines from ${BRIDGE_LOG_FILE}:"
+  tail -n 30 "${BRIDGE_LOG_FILE}" || true
+  exit 1
+fi
 
 log_info "Starting Vite Workbench UI on http://${FRONTEND_HOST}:${FRONTEND_PORT}..."
 (
