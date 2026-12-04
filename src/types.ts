@@ -1,5 +1,9 @@
 export type DeviceMode = 'Normal' | 'Recovery' | 'DFU';
 
+export type HardwareArchitecture = 'ibridge_t2' | 'apple_silicon' | 'ios' | 'unknown';
+
+export type FirmwareKind = 'ibridge' | 'universal_mac' | 'ios' | 'other';
+
 export type SerialSource = 'live' | 'cached' | 'manual' | 'unknown';
 
 export type HistoryActionType = 'note' | 'dfu' | 'revive' | 'restore' | 'serial';
@@ -42,6 +46,14 @@ export interface ConnectedDevice {
   modelName: string;
   chipId: string;
   boardId: string;
+  architecture?: HardwareArchitecture;
+  chipFamily?: string;
+  requiredFirmwareKind?: FirmwareKind;
+  fallbackApiIdentifier?: string;
+  recommendedIpsw?: string | null;
+  recommendedIpswVersion?: string | null;
+  recommendedIpswBuild?: string | null;
+  recommendedIpswKind?: FirmwareKind;
   mode: DeviceMode;
   serialNumber: string;
   serialSource: SerialSource;
@@ -91,6 +103,7 @@ export interface IpswCacheEntry {
   downloadedAt: string;
   localPath: string;
   source?: string;
+  firmwareKind?: FirmwareKind;
 }
 
 export interface DiscoveredSystemIpsw extends IpswCacheEntry {
@@ -119,6 +132,12 @@ export interface WorkbenchSettings {
 export interface SystemIpswScanResponse {
   folders: SystemScanFolder[];
   discovered: DiscoveredSystemIpsw[];
+  summary?: {
+    totalDiscovered: number;
+    ibridgeCount: number;
+    universalMacCount: number;
+    spotlightExtraCount: number;
+  };
   settings: WorkbenchSettings;
   timestamp: string;
 }
@@ -144,6 +163,10 @@ export interface IpswStatusResponse {
   cacheDir: string;
   files: IpswCacheEntry[];
   matchingFiles: IpswCacheEntry[];
+  ibridgeCount?: number;
+  universalMacCount?: number;
+  latestIbridge?: IpswCacheEntry | null;
+  latestUniversalMac?: IpswCacheEntry | null;
   remoteLatest: RemoteIpswUpdate | null;
   updateStatus: IpswUpdateStatus;
   onlineError: string | null;

@@ -400,13 +400,38 @@ export function ActiveUsbTargetPage({
             </div>
 
             <dl className="space-y-2 pt-3 border-t border-[#1E293B] text-xs font-mono">
-              <div className="flex items-center justify-between">
-                <dt className="text-[#94A3B8]">Chip ID (CPID)</dt>
-                <dd className="text-[#F1F5F9] tabular-nums">{activeDevice?.chipId || '—'}</dd>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-[#94A3B8]">Detected Chip</dt>
+                <dd
+                  className={`font-semibold truncate ${
+                    activeDevice?.requiredFirmwareKind === 'ibridge'
+                      ? 'text-[#F59E0B]'
+                      : activeDevice?.requiredFirmwareKind === 'universal_mac'
+                      ? 'text-[#60A5FA]'
+                      : 'text-[#F1F5F9]'
+                  }`}
+                >
+                  {activeDevice?.chipFamily || '—'}
+                </dd>
               </div>
-              <div className="flex items-center justify-between">
-                <dt className="text-[#94A3B8]">Board ID (BDID)</dt>
-                <dd className="text-[#F1F5F9] tabular-nums">{activeDevice?.boardId || '—'}</dd>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-[#94A3B8]">Chip / Board</dt>
+                <dd className="text-[#F1F5F9] tabular-nums">
+                  {activeDevice ? `${activeDevice.chipId} · ${activeDevice.boardId}` : '—'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-[#94A3B8] shrink-0">Auto IPSW</dt>
+                <dd
+                  className={`truncate max-w-[155px] ${
+                    activeDevice?.recommendedIpsw ? 'text-[#10B981]' : 'text-[#94A3B8]'
+                  }`}
+                  title={activeDevice?.recommendedIpsw || 'Scanning MacBook cache...'}
+                >
+                  {activeDevice
+                    ? activeDevice.recommendedIpsw || 'Scanning / Not Cached'
+                    : '—'}
+                </dd>
               </div>
               <div className="flex items-center justify-between">
                 <dt className="text-[#94A3B8]">Last Sync</dt>
@@ -454,7 +479,22 @@ export function ActiveUsbTargetPage({
                     {activeDevice.modelName}
                   </h2>
                   <p className="text-xs font-mono text-[#94A3B8] mt-1">
-                    {activeDevice.productType}
+                    {activeDevice.productType} ·{' '}
+                    <span
+                      className={
+                        activeDevice.requiredFirmwareKind === 'ibridge'
+                          ? 'text-[#F59E0B]'
+                          : activeDevice.requiredFirmwareKind === 'universal_mac'
+                          ? 'text-[#60A5FA]'
+                          : 'text-[#CBD5E1]'
+                      }
+                    >
+                      {activeDevice.requiredFirmwareKind === 'ibridge'
+                        ? 'iBridgeOS Restore'
+                        : activeDevice.requiredFirmwareKind === 'universal_mac'
+                        ? 'UniversalMac Restore'
+                        : activeDevice.chipFamily || 'Apple Device'}
+                    </span>
                   </p>
                 </div>
 

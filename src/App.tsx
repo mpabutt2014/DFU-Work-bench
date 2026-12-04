@@ -124,11 +124,15 @@ export default function App() {
   const [ipswStatus, setIpswStatus] = useState<IpswStatusResponse | null>(null);
   const [systemScan, setSystemScan] = useState<SystemIpswScanResponse | null>(null);
   const [selectedIpswFilename, setSelectedIpswFilename] = useState<string | null>(null);
+  const [autoSelectedForEcid, setAutoSelectedForEcid] = useState<string | null>(null);
   const [isCheckingApple, setIsCheckingApple] = useState(false);
   const [isScanningMac, setIsScanningMac] = useState(false);
+  const [isAnalyzingMac, setIsAnalyzingMac] = useState(false);
   const [isPullingSystem, setIsPullingSystem] = useState(false);
   const [isAutoResolving, setIsAutoResolving] = useState(false);
   const [isUploadingIpsw, setIsUploadingIpsw] = useState(false);
+  const lastAutoAnalyzedKeyRef = useRef<string | null>(null);
+  const lastNotifiedSelectionRef = useRef<string | null>(null);
 
   const [activeJob, setActiveJob] = useState<RestoreJobState | null>(null);
   const [isDfuBusy, setIsDfuBusy] = useState(false);
@@ -171,11 +175,14 @@ export default function App() {
 
   // API Fetchers
   const fetchIpswStatus = useCallback(
-    async (identifier?: string, checkOnline = false) => {
+    async (identifier?: string, checkOnline = false, firmwareKind?: string) => {
       if (checkOnline) setIsCheckingApple(true);
       try {
         const params = new URLSearchParams();
         if (identifier && identifier !== 'Unknown') params.set('identifier', identifier);
+        if (firmwareKind && ['ibridge', 'universal_mac', 'ios'].includes(firmwareKind)) {
+          params.set('firmware_kind', firmwareKind);
+        }
         if (checkOnline) params.set('check_online', 'true');
         const qs = params.toString() ? `?${params.toString()}` : '';
         const res = await fetch(`${BRIDGE_HTTP}/api/ipsw/status${qs}`);
@@ -528,8 +535,124 @@ export default function App() {
     }
   };
 
+  const handleAnalyzeWholeMac = useCallback(
+    async (silent = false) => {
+      if (!bridgeConnected) return;
+      setIsAnalyzingMac(true);
+      try {
+        const res = await fetch(`${BRIDGE_HTTP}/api/ipsw/analyze-mac`, { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Whole-MacBook Firmware Analyzer failed');
+        if (data.scan) setSystemScan(data.scan);
+        await fetchIpswStatus(
+          activeDevice?.fallbackApiIdentifier || activeDevice?.productType,
+          false,
+          activeDevice?.requiredFirmwareKind
+        );
+        if (!silent) {
+          showToast(
+            'success',
+            `MacBook Analyzer cached ${data.ibridgeCount ?? 0} iBridgeOS & ${data.universalMacCount ?? 0} UniversalMac IPSW(s) (${data.pulledCount ?? 0} newly added).`
+          );
+        }
+      } catch (err) {
+        if (!silent) {
+          showToast('error', err instanceof Error ? err.message : 'MacBook Firmware Analyzer failed');
+        }
+      } finally {
+        setIsAnalyzingMac(false);
+      }
+    },
+    [
+      bridgeConnected,
+      activeDevice?.fallbackApiIdentifier,
+      activeDevice?.productType,
+      activeDevice?.requiredFirmwareKind,
+      fetchIpswStatus,
+      showToast,
+    ]
+  );
+
+  // Automatic DFU Hardware -> IPSW Selection:
+  // Every time a T2 (iBridgeOS) or Apple Silicon (M1/M2/M3/M4 UniversalMac) device connects or is selected,
+  // automatically pick its matching cached IPSW (and scan MacBook once if missing).
+  useEffect(() => {
+    if (!bridgeConnected || !activeDevice) return;
+
+    const cachedFiles = ipswStatus?.files ?? [];
+    const reqKind = activeDevice.requiredFirmwareKind;
+    let matchedFilename: string | null = activeDevice.recommendedIpsw ?? null;
+
+    if (!matchedFilename && cachedFiles.length > 0) {
+      if (reqKind === 'ibridge') {
+        matchedFilename =
+          cachedFiles.find(
+            (f) => f.firmwareKind === 'ibridge' || f.filename.toLowerCase().includes('ibridge')
+          )?.filename ?? null;
+      } else if (reqKind === 'universal_mac') {
+        matchedFilename =
+          cachedFiles.find(
+            (f) =>
+              f.firmwareKind === 'universal_mac' ||
+              f.filename.toLowerCase().includes('universalmac')
+          )?.filename ?? null;
+      } else if (activeDevice.productType && activeDevice.productType !== 'Unknown') {
+        matchedFilename =
+          cachedFiles.find(
+            (f) =>
+              f.identifier === activeDevice.productType ||
+              (f.supportedDevices ?? []).includes(activeDevice.productType)
+          )?.filename ?? null;
+      }
+    }
+
+    if (matchedFilename) {
+      // Refresh ipswStatus if backend already pulled a newer file not yet in frontend state
+      if (!cachedFiles.some((f) => f.filename === matchedFilename)) {
+        fetchIpswStatus(
+          activeDevice.fallbackApiIdentifier || activeDevice.productType,
+          false,
+          reqKind
+        );
+      }
+      setSelectedIpswFilename(matchedFilename);
+      setAutoSelectedForEcid(activeDevice.ecid);
+
+      const notifyKey = `${activeDevice.ecid}:${matchedFilename}`;
+      if (lastNotifiedSelectionRef.current !== notifyKey) {
+        lastNotifiedSelectionRef.current = notifyKey;
+        const chipLabel =
+          activeDevice.chipFamily ||
+          (reqKind === 'ibridge' ? 'Apple T2 (iBridgeOS)' : 'Apple Silicon');
+        showToast('info', `${chipLabel} detected · Auto-selected ${matchedFilename}`);
+      }
+      return;
+    }
+
+    // No matching iBridgeOS or UniversalMac IPSW in cache yet — run whole-MacBook analyzer once automatically
+    const analyzeKey = `${activeDevice.ecid}:${reqKind ?? 'unknown'}`;
+    if (lastAutoAnalyzedKeyRef.current !== analyzeKey && settings.autoPullSystemIpsw) {
+      lastAutoAnalyzedKeyRef.current = analyzeKey;
+      handleAnalyzeWholeMac(true);
+    }
+  }, [
+    bridgeConnected,
+    activeDevice?.ecid,
+    activeDevice?.requiredFirmwareKind,
+    activeDevice?.recommendedIpsw,
+    activeDevice?.productType,
+    activeDevice?.fallbackApiIdentifier,
+    activeDevice?.chipFamily,
+    ipswStatus?.files,
+    settings.autoPullSystemIpsw,
+    fetchIpswStatus,
+    handleAnalyzeWholeMac,
+    showToast,
+  ]);
+
   const handleTriggerRestore = async (mode: 'revive' | 'restore', confirmErase?: string) => {
-    if (!activeDevice || !selectedIpsw) return;
+    if (!activeDevice) return;
+    const chosenFilename = selectedIpsw?.filename || activeDevice.recommendedIpsw || 'AUTO';
     setShowEraseModal(false);
     try {
       const res = await fetch(`${BRIDGE_HTTP}/api/ipsw/restore`, {
@@ -537,7 +660,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ecid: activeDevice.ecid,
-          ipswFilename: selectedIpsw.filename,
+          ipswFilename: chosenFilename,
           mode,
           confirmErase,
         }),
@@ -546,7 +669,7 @@ export default function App() {
       if (!res.ok) throw new Error(data.detail || `${mode} failed to start`);
       showToast(
         'info',
-        `${mode === 'revive' ? 'Revive' : 'Erase & Restore'} started via ${data.toolUsed} → ${data.attemptLogFile || 'new attempt log'}`
+        `${mode === 'revive' ? 'Revive' : 'Erase & Restore'} started via ${data.toolUsed} using ${data.ipswFilename || chosenFilename}`
       );
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Restore request failed');
@@ -569,7 +692,14 @@ export default function App() {
           ? `Pulled ${data.pulledCount} firmware archive(s) from macOS folders into ./ipsw_cache/.`
           : 'All discovered macOS firmware files are already cached.'
       );
-      await Promise.all([fetchIpswStatus(activeDevice?.productType, false), fetchSystemScan()]);
+      await Promise.all([
+        fetchIpswStatus(
+          activeDevice?.fallbackApiIdentifier || activeDevice?.productType,
+          false,
+          activeDevice?.requiredFirmwareKind
+        ),
+        fetchSystemScan(),
+      ]);
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Failed to pull system firmware');
     } finally {
@@ -578,11 +708,20 @@ export default function App() {
   };
 
   const handleAutoResolveIpsw = async (identifierOverride?: string) => {
-    const id = identifierOverride || activeDevice?.productType;
+    const id =
+      identifierOverride ||
+      activeDevice?.fallbackApiIdentifier ||
+      activeDevice?.productType;
     if (!id || id === 'Unknown') {
-      showToast('error', 'Select or type an Apple ProductType (e.g. Mac15,6) to resolve firmware.');
+      showToast('error', 'Select or type an Apple ProductType (e.g. iBridge2,1 or MacBookAir10,1) to resolve firmware.');
       return;
     }
+    const fwKind =
+      !identifierOverride &&
+      activeDevice?.requiredFirmwareKind &&
+      ['ibridge', 'universal_mac', 'ios'].includes(activeDevice.requiredFirmwareKind)
+        ? activeDevice.requiredFirmwareKind
+        : undefined;
     setIsAutoResolving(true);
     try {
       const res = await fetch(`${BRIDGE_HTTP}/api/ipsw/auto-resolve`, {
@@ -590,6 +729,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           identifier: id,
+          firmwareKind: fwKind,
           autoDownload: settings.autoDownloadMissingIpsw,
           purgeOldBuilds: true,
         }),
@@ -597,9 +737,10 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Auto-resolve failed');
       showToast('success', data.message);
-      await Promise.all([fetchIpswStatus(id, false), fetchSystemScan()]);
+      await Promise.all([fetchIpswStatus(id, false, fwKind), fetchSystemScan()]);
       if (data.entry?.filename) {
         setSelectedIpswFilename(data.entry.filename);
+        if (activeDevice?.ecid) setAutoSelectedForEcid(activeDevice.ecid);
       }
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Firmware auto-resolve failed');
@@ -1004,15 +1145,21 @@ export default function App() {
               activeDevice={activeDevice}
               ipswFiles={ipswStatus?.files ?? []}
               selectedIpsw={selectedIpsw}
+              isAutoSelected={Boolean(activeDevice && autoSelectedForEcid === activeDevice.ecid && selectedIpsw)}
               activeJob={activeJob}
               isDfuBusy={isDfuBusy}
               isAutoResolving={isAutoResolving}
+              isAnalyzingMac={isAnalyzingMac}
               onSelectDevice={setSelectedEcid}
-              onSelectIpsw={setSelectedIpswFilename}
+              onSelectIpsw={(fn) => {
+                setSelectedIpswFilename(fn);
+                setAutoSelectedForEcid(null);
+              }}
               onEnterDfu={handleEnterDfu}
               onRevive={() => handleTriggerRestore('revive')}
               onOpenEraseModal={() => setShowEraseModal(true)}
               onAutoResolveIpsw={() => handleAutoResolveIpsw()}
+              onAnalyzeWholeMac={() => handleAnalyzeWholeMac(false)}
               onDownloadEcidLog={handleDownloadEcidLog}
               onNavigatePage={navigateTo}
             />
@@ -1028,13 +1175,18 @@ export default function App() {
               selectedIpswFilename={selectedIpsw?.filename ?? null}
               isCheckingOnline={isCheckingApple}
               isScanningMac={isScanningMac}
+              isAnalyzingMac={isAnalyzingMac}
               isPullingSystem={isPullingSystem}
               isAutoResolving={isAutoResolving}
               isUploading={isUploadingIpsw}
               activeJob={activeJob}
-              onSelectIpsw={setSelectedIpswFilename}
-              onCheckAppleServers={(id) => fetchIpswStatus(id, true)}
+              onSelectIpsw={(fn) => {
+                setSelectedIpswFilename(fn);
+                setAutoSelectedForEcid(null);
+              }}
+              onCheckAppleServers={(id) => fetchIpswStatus(id, true, activeDevice?.requiredFirmwareKind)}
               onAutoResolveIpsw={(id) => handleAutoResolveIpsw(id)}
+              onAnalyzeWholeMac={() => handleAnalyzeWholeMac(false)}
               onDownloadLatest={handleDownloadLatestIpsw}
               onUploadIpsw={handleUploadIpsw}
               onDeleteIpsw={handleDeleteIpsw}

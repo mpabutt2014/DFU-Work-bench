@@ -2,7 +2,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   CloudDownload,
+  Cpu,
   Download,
+  FolderSearch,
   HardDrive,
   RefreshCw,
   Usb,
@@ -12,6 +14,7 @@ import {
 import { formatBytes } from '../data/dfuPorts';
 import type {
   ConnectedDevice,
+  FirmwareKind,
   IpswCacheEntry,
   RestoreJobState,
   WorkbenchPage,
@@ -23,15 +26,18 @@ interface DfuRestorePageProps {
   activeDevice: ConnectedDevice | null;
   ipswFiles: IpswCacheEntry[];
   selectedIpsw: IpswCacheEntry | null;
+  isAutoSelected: boolean;
   activeJob: RestoreJobState | null;
   isDfuBusy: boolean;
   isAutoResolving: boolean;
+  isAnalyzingMac: boolean;
   onSelectDevice: (ecid: string) => void;
   onSelectIpsw: (filename: string) => void;
   onEnterDfu: () => void;
   onRevive: () => void;
   onOpenEraseModal: () => void;
   onAutoResolveIpsw: () => void;
+  onAnalyzeWholeMac: () => void;
   onDownloadEcidLog: (ecid: string, filename?: string) => void;
   onNavigatePage: (page: WorkbenchPage) => void;
 }
@@ -44,27 +50,45 @@ const RESTORE_STAGES = [
   'Complete',
 ];
 
+function firmwareKindTag(kind?: FirmwareKind): string {
+  if (kind === 'ibridge') return '[iBridgeOS]';
+  if (kind === 'universal_mac') return '[UniversalMac]';
+  if (kind === 'ios') return '[iOS]';
+  return '[IPSW]';
+}
+
 export function DfuRestorePage({
   bridgeConnected,
   devices,
   activeDevice,
   ipswFiles,
   selectedIpsw,
+  isAutoSelected,
   activeJob,
   isDfuBusy,
   isAutoResolving,
+  isAnalyzingMac,
   onSelectDevice,
   onSelectIpsw,
   onEnterDfu,
   onRevive,
   onOpenEraseModal,
   onAutoResolveIpsw,
+  onAnalyzeWholeMac,
   onDownloadEcidLog,
   onNavigatePage,
 }: DfuRestorePageProps) {
   const isRestoreRunning =
     activeJob?.status === 'running' &&
     (activeJob.mode === 'revive' || activeJob.mode === 'restore');
+
+  const isT2 =
+    activeDevice?.requiredFirmwareKind === 'ibridge' ||
+    activeDevice?.architecture === 'ibridge_t2';
+  const isAppleSilicon =
+    activeDevice?.requiredFirmwareKind === 'universal_mac' ||
+    activeDevice?.architecture === 'apple_silicon';
+  const hasReadyFirmware = Boolean(selectedIpsw || activeDevice?.recommendedIpsw);
 
   return (
     <div className="space-y-6">
@@ -98,8 +122,8 @@ export function DfuRestorePage({
       {/* Target & Firmware Pairing Bar */}
       <section className="bg-[#131922] border border-[#1E293B] rounded-lg p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
         {/* Target Summary */}
-        <div className="lg:col-span-5 space-y-1">
-          <div className="flex items-center gap-2 text-xs font-mono">
+        <div className="lg:col-span-5 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
             <span className="text-[#94A3B8]">TARGET</span>
             <span className="text-[#475569]">·</span>
             <span
@@ -119,38 +143,86 @@ export function DfuRestorePage({
           {activeDevice ? (
             <>
               <p className="text-base font-semibold text-[#F1F5F9]">{activeDevice.modelName}</p>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono">
+                <span className="inline-flex items-center gap-1 font-semibold text-[#F1F5F9]">
+                  <Cpu
+                    className={`w-3.5 h-3.5 ${
+                      isT2 ? 'text-[#F59E0B]' : isAppleSilicon ? 'text-[#3B82F6]' : 'text-[#94A3B8]'
+                    }`}
+                  />
+                  <span
+                    className={
+                      isT2
+                        ? 'text-[#F59E0B]'
+                        : isAppleSilicon
+                        ? 'text-[#60A5FA]'
+                        : 'text-[#CBD5E1]'
+                    }
+                  >
+                    {activeDevice.chipFamily || 'Apple Device'}
+                  </span>
+                </span>
+                <span className="text-[#475569]">→</span>
+                <span
+                  className={
+                    isT2
+                      ? 'text-[#FBBF24]'
+                      : isAppleSilicon
+                      ? 'text-[#93C5FD]'
+                      : 'text-[#94A3B8]'
+                  }
+                >
+                  {isT2
+                    ? 'iBridgeOS Restore IPSW'
+                    : isAppleSilicon
+                    ? 'UniversalMac Restore IPSW'
+                    : 'Device-Matched IPSW'}
+                </span>
+              </div>
               <p className="text-xs font-mono text-[#94A3B8] tabular-nums">
-                {activeDevice.productType} · Serial {activeDevice.serialNumber || 'Uncached'} · ECID {activeDevice.ecid}
+                {activeDevice.productType} · CPID {activeDevice.chipId} · Serial{' '}
+                {activeDevice.serialNumber || 'Uncached'} · ECID {activeDevice.ecid}
               </p>
               <p className="text-[11px] font-mono text-[#64748B] tabular-nums">
-                ECID Session: {activeDevice.sessionCount} tries ({activeDevice.passedCount} passed · {activeDevice.failedCount} failed) → {activeDevice.activeSessionLogFile}
+                ECID Session: {activeDevice.sessionCount} tries ({activeDevice.passedCount} passed ·{' '}
+                {activeDevice.failedCount} failed) → {activeDevice.activeSessionLogFile}
               </p>
             </>
           ) : (
             <div className="flex items-center gap-2 text-xs text-[#94A3B8] pt-1">
               <Usb className="w-4 h-4 text-[#64748B]" />
-              Connect an Apple device over USB-C to begin DFU or Firmware Restore.
+              Connect an Apple T2 or Apple Silicon Mac over USB-C to auto-detect chip &amp; IPSW.
             </div>
           )}
         </div>
 
-        {/* Firmware Selector + Auto-Resolve */}
+        {/* Firmware Selector + Whole-MacBook Analyzer + Auto-Resolve */}
         <div className="lg:col-span-7 lg:pl-5 lg:border-l border-[#1E293B] space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-medium text-[#E2E8F0] flex items-center gap-1.5">
-              <HardDrive className="w-3.5 h-3.5 text-[#3B82F6]" />
-              Selected Local IPSW Firmware
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium text-[#E2E8F0] flex items-center gap-1.5">
+                <HardDrive className="w-3.5 h-3.5 text-[#3B82F6]" />
+                Selected Local IPSW Firmware
+              </span>
+              {activeDevice && isAutoSelected && selectedIpsw && (
+                <>
+                  <span className="text-[#475569]">·</span>
+                  <span className="font-mono text-[#10B981] font-medium">
+                    ● Auto-Selected for {activeDevice.chipFamily || activeDevice.productType}
+                  </span>
+                </>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => onNavigatePage('ipsw-manager')}
-              className="text-[#3B82F6] hover:text-[#60A5FA] font-medium"
+              className="text-[#3B82F6] hover:text-[#60A5FA] font-medium whitespace-nowrap"
             >
-              Manage Cache &amp; Mac Drive →
+              Firmware Analyzer &amp; Cache →
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             {ipswFiles.length > 0 ? (
               <select
                 aria-label="Select local IPSW firmware"
@@ -160,26 +232,46 @@ export function DfuRestorePage({
               >
                 {ipswFiles.map((f) => (
                   <option key={f.filename} value={f.filename}>
-                    {f.filename} — v{f.version} ({f.buildId}) · {formatBytes(f.sizeBytes)}
+                    {firmwareKindTag(f.firmwareKind)} {f.filename} — v{f.version} ({f.buildId}) ·{' '}
+                    {formatBytes(f.sizeBytes)}
                   </option>
                 ))}
               </select>
             ) : (
               <div className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono text-[#94A3B8] bg-[#0A0E14] border border-[#1E293B] rounded-md">
-                No cached .ipsw yet — click Auto-Find / Download to scan Mac &amp; Apple API
+                {isAnalyzingMac
+                  ? 'Searching whole MacBook for iBridgeOS & UniversalMac IPSWs...'
+                  : 'No cached .ipsw yet — click Analyze MacBook or Auto-Fetch IPSW'}
               </div>
             )}
 
             <button
               type="button"
+              onClick={onAnalyzeWholeMac}
+              disabled={!bridgeConnected || isAnalyzingMac}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#E2E8F0] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
+              title="Search the entire MacBook for iBridgeOS and UniversalMac IPSWs and cache them"
+            >
+              <FolderSearch className={`w-3.5 h-3.5 text-[#10B981] ${isAnalyzingMac ? 'animate-pulse' : ''}`} />
+              {isAnalyzingMac ? 'Analyzing Mac...' : 'Analyze MacBook'}
+            </button>
+
+            <button
+              type="button"
               onClick={onAutoResolveIpsw}
               disabled={!bridgeConnected || !activeDevice || isAutoResolving}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#F1F5F9] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
             >
-              <CloudDownload className={`w-3.5 h-3.5 text-[#3B82F6] ${isAutoResolving ? 'animate-pulse' : ''}`} />
-              {isAutoResolving ? 'Resolving Firmware...' : 'Auto-Find / Download IPSW'}
+              <CloudDownload className={`w-3.5 h-3.5 ${isAutoResolving ? 'animate-pulse' : ''}`} />
+              {isAutoResolving ? 'Fetching...' : 'Auto-Fetch IPSW'}
             </button>
           </div>
+
+          {activeDevice && !selectedIpsw && (
+            <p className="text-[11px] font-mono text-[#F59E0B]">
+              No matching {isT2 ? 'iBridgeOS' : isAppleSilicon ? 'UniversalMac' : 'target'} IPSW cached yet. Click Analyze MacBook to pull from disk or Auto-Fetch IPSW to download from Apple.
+            </p>
+          )}
         </div>
       </section>
 
@@ -223,7 +315,7 @@ export function DfuRestorePage({
           <button
             type="button"
             onClick={onRevive}
-            disabled={!bridgeConnected || !activeDevice || !selectedIpsw || isRestoreRunning}
+            disabled={!bridgeConnected || !activeDevice || !hasReadyFirmware || isRestoreRunning}
             className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#F1F5F9] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isRestoreRunning ? 'animate-spin' : ''}`} />
@@ -246,7 +338,7 @@ export function DfuRestorePage({
           <button
             type="button"
             onClick={onOpenEraseModal}
-            disabled={!bridgeConnected || !activeDevice || !selectedIpsw || isRestoreRunning}
+            disabled={!bridgeConnected || !activeDevice || !hasReadyFirmware || isRestoreRunning}
             className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#FCA5A5] bg-[#EF4444]/15 hover:bg-[#EF4444]/25 border border-[#EF4444]/40 disabled:opacity-45 rounded-md transition-colors whitespace-nowrap"
           >
             <AlertTriangle className="w-3.5 h-3.5" />

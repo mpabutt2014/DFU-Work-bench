@@ -20,7 +20,9 @@ import platform
 import plistlib
 import re
 import shutil
+import subprocess
 import tempfile
+import time
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -94,7 +96,7 @@ TAG_PATTERNS: dict[str, re.Pattern[str]] = {
 IS_MACOS = platform.system() == "Darwin"
 HOME_DIR = Path.home()
 
-# Standard macOS firmware cache directories used by Apple Configurator & Finder
+# Standard macOS firmware cache directories used by Apple Configurator, Finder, and user drives
 DEFAULT_MACOS_IPSW_SOURCES: list[dict[str, str]] = [
     {
         "id": "apple_configurator",
@@ -102,6 +104,14 @@ DEFAULT_MACOS_IPSW_SOURCES: list[dict[str, str]] = [
         "path": str(
             HOME_DIR
             / "Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware"
+        ),
+    },
+    {
+        "id": "apple_configurator_2",
+        "label": "Apple Configurator 2 Cache",
+        "path": str(
+            HOME_DIR
+            / "Library/Containers/com.apple.configurator.ui/Data/Library/Caches/Firmware"
         ),
     },
     {
@@ -128,6 +138,21 @@ DEFAULT_MACOS_IPSW_SOURCES: list[dict[str, str]] = [
         "id": "user_downloads",
         "label": "User Downloads Folder",
         "path": str(HOME_DIR / "Downloads"),
+    },
+    {
+        "id": "user_desktop",
+        "label": "User Desktop Folder",
+        "path": str(HOME_DIR / "Desktop"),
+    },
+    {
+        "id": "user_documents",
+        "label": "User Documents Folder",
+        "path": str(HOME_DIR / "Documents"),
+    },
+    {
+        "id": "users_shared",
+        "label": "macOS Shared Folder",
+        "path": "/Users/Shared",
     },
 ]
 
@@ -166,13 +191,14 @@ class IpswDownloadRequest(BaseModel):
 
 class IpswAutoResolveRequest(BaseModel):
     identifier: str
+    firmwareKind: Optional[Literal["ibridge", "universal_mac", "ios"]] = None
     autoDownload: bool = True
     purgeOldBuilds: bool = True
 
 
 class IpswPullSystemRequest(BaseModel):
     sourcePaths: Optional[list[str]] = None
-    mode: Literal["copy", "link"] = "copy"
+    mode: Literal["copy", "link"] = "link"
 
 
 class ScanSettingsRequest(BaseModel):
@@ -184,7 +210,7 @@ class ScanSettingsRequest(BaseModel):
 
 class RestoreRequest(BaseModel):
     ecid: str
-    ipswFilename: str
+    ipswFilename: Optional[str] = None
     mode: Literal["revive", "restore"]
     confirmErase: Optional[str] = None
 
@@ -874,25 +900,169 @@ async def run_macvdmtool(
 # Native macOS USB & Device Discovery
 # ------------------------------------------------------------------------------
 APPLE_MODEL_MAP = {
+    "Mac13,1": "Mac Studio (M1 Max, 2022)",
+    "Mac13,2": "Mac Studio (M1 Ultra, 2022)",
     "Mac14,2": "MacBook Air 13\" (M2, 2022)",
+    "Mac14,5": "MacBook Pro 14\" (M2 Max, 2023)",
+    "Mac14,6": "MacBook Pro 16\" (M2 Max, 2023)",
     "Mac14,7": "MacBook Pro 13\" (M2, 2022)",
     "Mac14,9": "MacBook Pro 14\" (M2 Pro, 2023)",
-    "Mac14,10": "MacBook Pro 16\" (M2 Max, 2023)",
+    "Mac14,10": "MacBook Pro 16\" (M2 Pro/Max, 2023)",
+    "Mac14,15": "MacBook Air 15\" (M2, 2023)",
     "Mac15,3": "MacBook Pro 14\" (M3, Nov 2023)",
     "Mac15,6": "MacBook Pro 14\" (M3 Pro, Nov 2023)",
+    "Mac15,7": "MacBook Pro 16\" (M3 Pro, Nov 2023)",
+    "Mac15,8": "MacBook Pro 14\" (M3 Max, Nov 2023)",
     "Mac15,12": "MacBook Air 13\" (M3, 2024)",
+    "Mac15,13": "MacBook Air 15\" (M3, 2024)",
     "Mac16,1": "MacBook Pro 14\" (M4, 2024)",
+    "Mac16,6": "MacBook Pro 14\" (M4 Pro, 2024)",
     "MacBookAir10,1": "MacBook Air (M1, 2020)",
     "MacBookPro17,1": "MacBook Pro 13\" (M1, 2020)",
     "MacBookPro18,1": "MacBook Pro 16\" (M1 Pro, 2021)",
+    "MacBookPro18,2": "MacBook Pro 16\" (M1 Max, 2021)",
     "MacBookPro18,3": "MacBook Pro 14\" (M1 Pro, 2021)",
+    "MacBookPro18,4": "MacBook Pro 14\" (M1 Max, 2021)",
+    "Macmini9,1": "Mac mini (M1, 2020)",
+    "iMac21,1": "iMac 24\" (M1, 2021)",
+    "iBridge2,1": "Apple T2 Security Chip (iMac Pro)",
+    "iBridge2,3": "Apple T2 Security Chip (MacBook Pro 15\" 2018)",
+    "iBridge2,4": "Apple T2 Security Chip (MacBook Pro 13\" 2018)",
+    "iBridge2,5": "Apple T2 Security Chip (Mac mini 2018)",
+    "iBridge2,8": "Apple T2 Security Chip (MacBook Air 2018)",
+    "iBridge2,10": "Apple T2 Security Chip (MacBook Pro 13\" 2019)",
+    "iBridge2,12": "Apple T2 Security Chip (MacBook Air 2019)",
     "iBridge2,14": "Apple T2 Security Chip (MacBook Pro 16\" 2019)",
+    "iBridge2,15": "Apple T2 Security Chip (MacBook Air 2020)",
     "iBridge2,16": "Apple T2 Security Chip (MacBook Pro 13\" 2020)",
+    "iBridge2,19": "Apple T2 Security Chip (iMac 27\" 2020)",
+    "iBridge2,20": "Apple T2 Security Chip (MacBook Pro 13\" 2020 2-Port)",
+    "iBridge2,22": "Apple T2 Security Chip (Mac Pro 2019)",
     "iPhone15,2": "iPhone 14 Pro",
     "iPhone16,1": "iPhone 15 Pro",
     "iPhone17,1": "iPhone 16 Pro",
     "iPad14,3": "iPad Pro 11\" (4th Gen)",
 }
+
+# Hardware Chip ID (CPID) -> (architecture, chipFamily, requiredFirmwareKind, fallbackApiIdentifier)
+CHIP_ID_MAP: dict[str, tuple[str, str, str, str]] = {
+    "0x8012": ("ibridge_t2", "Apple T2 (iBridgeOS)", "ibridge", "iBridge2,1"),
+    "0x8103": ("apple_silicon", "Apple M1", "universal_mac", "MacBookAir10,1"),
+    "0x6000": ("apple_silicon", "Apple M1 Pro", "universal_mac", "MacBookPro18,3"),
+    "0x6001": ("apple_silicon", "Apple M1 Max", "universal_mac", "MacBookPro18,2"),
+    "0x6002": ("apple_silicon", "Apple M1 Ultra", "universal_mac", "Mac13,2"),
+    "0x8112": ("apple_silicon", "Apple M2", "universal_mac", "Mac14,2"),
+    "0x6020": ("apple_silicon", "Apple M2 Pro", "universal_mac", "Mac14,9"),
+    "0x6021": ("apple_silicon", "Apple M2 Max", "universal_mac", "Mac14,10"),
+    "0x6022": ("apple_silicon", "Apple M2 Ultra", "universal_mac", "Mac14,14"),
+    "0x8122": ("apple_silicon", "Apple M3", "universal_mac", "Mac15,3"),
+    "0x6030": ("apple_silicon", "Apple M3 Pro", "universal_mac", "Mac15,6"),
+    "0x6031": ("apple_silicon", "Apple M3 Max", "universal_mac", "Mac15,8"),
+    "0x6034": ("apple_silicon", "Apple M3 Max", "universal_mac", "Mac15,10"),
+    "0x8132": ("apple_silicon", "Apple M4", "universal_mac", "Mac16,1"),
+    "0x6040": ("apple_silicon", "Apple M4 Pro", "universal_mac", "Mac16,6"),
+    "0x6041": ("apple_silicon", "Apple M4 Max", "universal_mac", "Mac16,5"),
+}
+
+T2_INTEL_PREFIXES = (
+    "iBridge",
+    "MacBookPro15,",
+    "MacBookPro16,",
+    "MacBookAir8,",
+    "MacBookAir9,",
+    "Macmini8,",
+    "iMac20,",
+    "iMacPro1,",
+    "MacPro7,",
+)
+
+APPLE_SILICON_PREFIXES = (
+    "Mac13,",
+    "Mac14,",
+    "Mac15,",
+    "Mac16,",
+    "MacBookAir10,",
+    "MacBookPro17,",
+    "MacBookPro18,",
+    "Macmini9,",
+    "iMac21,",
+    "VirtualMac",
+)
+
+
+def normalize_chip_id(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    cleaned = raw.strip().lower().replace("0x", "")
+    if not re.match(r"^[0-9a-f]{1,8}$", cleaned):
+        return raw.strip()
+    return f"0x{int(cleaned, 16):04X}"
+
+
+def classify_apple_device_hardware(
+    chip_id: Optional[str],
+    product_type: Optional[str],
+    model_name: Optional[str] = None,
+) -> dict[str, str]:
+    """
+    Accurately detect whether a connected DFU/Recovery/Normal Mac is:
+    - Apple T2 / iBridgeOS (CPID 0x8012 or iBridge2,* / Intel T2 Mac) -> requires iBridge IPSW
+    - Apple Silicon M1/M2/M3/M4 (CPID 0x8103/0x6000+/etc.) -> requires UniversalMac IPSW
+    - iOS (iPhone / iPad) -> requires model-specific iOS IPSW
+    """
+    norm_cpid = normalize_chip_id(chip_id)
+    ptype = (product_type or "").strip()
+    mname = (model_name or "").strip()
+    mlow = mname.lower()
+
+    if norm_cpid in CHIP_ID_MAP:
+        arch, family, fw_kind, fallback_id = CHIP_ID_MAP[norm_cpid]
+        api_id = ptype if (ptype and ptype not in ("Unknown", "Apple Silicon / T2 Target") and IDENTIFIER_RE.match(ptype)) else fallback_id
+        if fw_kind == "ibridge" and not api_id.startswith("iBridge"):
+            api_id = "iBridge2,1"
+        return {
+            "architecture": arch,
+            "chipFamily": family,
+            "requiredFirmwareKind": fw_kind,
+            "fallbackApiIdentifier": api_id,
+        }
+
+    if any(ptype.startswith(pref) for pref in T2_INTEL_PREFIXES) or "ibridge" in mlow or "t2" in mlow:
+        api_id = ptype if ptype.startswith("iBridge") else "iBridge2,1"
+        return {
+            "architecture": "ibridge_t2",
+            "chipFamily": "Apple T2 (iBridgeOS)",
+            "requiredFirmwareKind": "ibridge",
+            "fallbackApiIdentifier": api_id,
+        }
+
+    if any(ptype.startswith(pref) for pref in APPLE_SILICON_PREFIXES) or any(
+        tok in mlow for tok in ("m1", "m2", "m3", "m4", "apple silicon")
+    ):
+        api_id = ptype if (ptype and ptype not in ("Unknown", "Apple Silicon / T2 Target") and IDENTIFIER_RE.match(ptype)) else "MacBookAir10,1"
+        family = "Apple M1" if "m1" in mlow else "Apple M2" if "m2" in mlow else "Apple M3" if "m3" in mlow else "Apple M4" if "m4" in mlow else "Apple Silicon (M-Series)"
+        return {
+            "architecture": "apple_silicon",
+            "chipFamily": family,
+            "requiredFirmwareKind": "universal_mac",
+            "fallbackApiIdentifier": api_id,
+        }
+
+    if ptype.startswith("iPhone") or ptype.startswith("iPad"):
+        return {
+            "architecture": "ios",
+            "chipFamily": "Apple iOS / iPadOS",
+            "requiredFirmwareKind": "ios",
+            "fallbackApiIdentifier": ptype,
+        }
+
+    return {
+        "architecture": "unknown",
+        "chipFamily": "Apple Hardware Target",
+        "requiredFirmwareKind": "universal_mac",
+        "fallbackApiIdentifier": ptype if (ptype and IDENTIFIER_RE.match(ptype)) else "MacBookAir10,1",
+    }
+
 
 
 def walk_usb_items(nodes: list[dict[str, Any]], out: list[dict[str, Any]]) -> None:
@@ -1087,8 +1257,57 @@ async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
 
 
 # ------------------------------------------------------------------------------
-# IPSW Local Cache & macOS System Hard-Drive Auto-Discovery (Finder / Configurator)
+# IPSW Local Cache & Whole-MacBook Firmware Analyzer (iBridgeOS & UniversalMac)
 # ------------------------------------------------------------------------------
+def classify_ipsw_firmware_kind(
+    filename: str,
+    identifier: Optional[str] = None,
+    supported_devices: Optional[list[str]] = None,
+) -> Literal["ibridge", "universal_mac", "ios", "other"]:
+    fname_low = (filename or "").lower()
+    ident_low = (identifier or "").lower()
+    supported = supported_devices or []
+
+    if (
+        "ibridge" in fname_low
+        or "bridgeos" in fname_low
+        or ident_low.startswith("ibridge")
+        or any(s.startswith("iBridge") for s in supported)
+    ):
+        return "ibridge"
+
+    if (
+        "universalmac" in fname_low
+        or ident_low == "universalmac"
+        or any(any(s.startswith(pref) for pref in APPLE_SILICON_PREFIXES) for s in supported)
+        or any(ident_low.startswith(pref.lower()) for pref in APPLE_SILICON_PREFIXES)
+    ):
+        return "universal_mac"
+
+    if (
+        "iphone" in fname_low
+        or "ipad" in fname_low
+        or ident_low.startswith(("iphone", "ipad"))
+        or any(s.startswith(("iPhone", "iPad")) for s in supported)
+    ):
+        return "ios"
+
+    return "other"
+
+
+def parse_version_sort_key(entry: dict[str, Any]) -> tuple[tuple[int, ...], str]:
+    ver = str(entry.get("version") or "0")
+    nums: list[int] = []
+    for part in re.findall(r"\d+", ver)[:4]:
+        try:
+            nums.append(int(part))
+        except ValueError:
+            nums.append(0)
+    while len(nums) < 4:
+        nums.append(0)
+    return (tuple(nums), str(entry.get("downloadedAt") or ""))
+
+
 def inspect_ipsw_archive(path: Path, source_label: str = "Local Cache") -> dict[str, Any]:
     st = path.stat()
     meta: dict[str, Any] = {
@@ -1103,6 +1322,7 @@ def inspect_ipsw_archive(path: Path, source_label: str = "Local Cache") -> dict[
         "downloadedAt": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
         "localPath": str(path),
         "source": source_label,
+        "firmwareKind": "other",
     }
 
     try:
@@ -1114,7 +1334,7 @@ def inspect_ipsw_archive(path: Path, source_label: str = "Local Cache") -> dict[
                     meta["buildId"] = str(plist_data.get("ProductBuildVersion") or meta["buildId"])
                     supported = plist_data.get("SupportedProductTypes") or []
                     if isinstance(supported, list) and supported:
-                        meta["supportedDevices"] = [str(s) for s in supported[:24]]
+                        meta["supportedDevices"] = [str(s) for s in supported[:48]]
                         meta["identifier"] = str(supported[0])
                     meta["verified"] = True
     except Exception:
@@ -1123,6 +1343,21 @@ def inspect_ipsw_archive(path: Path, source_label: str = "Local Cache") -> dict[
             meta["identifier"] = m.group(1)
             meta["version"] = m.group(2)
             meta["buildId"] = m.group(3)
+
+    if meta["version"] == "Unknown":
+        m = re.search(r"([A-Za-z0-9,]+)_([0-9.]+)_([0-9A-Za-z]+)_Restore\.ipsw$", path.name)
+        if m:
+            if meta["identifier"] == "UniversalMac":
+                meta["identifier"] = m.group(1)
+            meta["version"] = m.group(2)
+            meta["buildId"] = m.group(3)
+
+    fw_kind = classify_ipsw_firmware_kind(meta["filename"], meta["identifier"], meta["supportedDevices"])
+    meta["firmwareKind"] = fw_kind
+    if fw_kind == "universal_mac" and "universalmac" in path.name.lower():
+        meta["identifier"] = "UniversalMac"
+    elif fw_kind == "ibridge" and not str(meta["identifier"]).startswith("iBridge"):
+        meta["identifier"] = "iBridge2,1"
 
     return meta
 
@@ -1139,10 +1374,17 @@ def load_ipsw_cache_list() -> list[dict[str, Any]]:
             entry = dict(cached)
             entry["localPath"] = str(path)
             entry.setdefault("source", "Local Cache")
+            entry["firmwareKind"] = classify_ipsw_firmware_kind(
+                entry.get("filename", path.name),
+                entry.get("identifier"),
+                entry.get("supportedDevices"),
+            )
         else:
             entry = inspect_ipsw_archive(path, source_label="Local Cache")
         updated_index[path.name] = entry
         entries.append(entry)
+
+    entries.sort(key=parse_version_sort_key, reverse=True)
 
     if updated_index != index:
         atomic_write_json(IPSW_META_FILE, updated_index)
@@ -1168,12 +1410,98 @@ def get_configured_scan_sources() -> list[dict[str, str]]:
     return sources
 
 
-def scan_macos_system_ipsws() -> dict[str, Any]:
+SKIP_WALK_DIRS = {
+    ".Trash",
+    "node_modules",
+    ".git",
+    "venv",
+    ".venv",
+    "__pycache__",
+    ".npm",
+    ".cache",
+    "Photos Library.photoslibrary",
+}
+
+
+def _spotlight_find_ipsws() -> list[Path]:
+    """Use macOS Spotlight (mdfind) to discover .ipsw files anywhere on the MacBook instantly."""
+    if not IS_MACOS:
+        return []
+    mdfind_bin = shutil.which("mdfind") or "/usr/bin/mdfind"
+    if not os.path.isfile(mdfind_bin):
+        return []
+    try:
+        proc = subprocess.run(
+            [mdfind_bin, "kMDItemFSName == '*.ipsw'"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        found: list[Path] = []
+        for raw_line in proc.stdout.splitlines():
+            p = Path(raw_line.strip())
+            if p.suffix.lower() == ".ipsw" and p.is_file():
+                found.append(p)
+        return found
+    except Exception:
+        return []
+
+
+def _bounded_home_ipsw_walk(max_depth: int = 4) -> list[Path]:
+    """Safe bounded recursive scan across user home directory for unindexed .ipsw files."""
+    found: list[Path] = []
+    cache_resolved = str(IPSW_CACHE_DIR.resolve())
+    home_str = str(HOME_DIR.resolve())
+    try:
+        for root, dirs, files in os.walk(home_str, topdown=True):
+            rel_depth = root[len(home_str):].count(os.sep)
+            if root.startswith(cache_resolved):
+                dirs[:] = []
+                continue
+            if rel_depth >= max_depth:
+                dirs[:] = []
+            else:
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in SKIP_WALK_DIRS
+                    and not (rel_depth == 0 and d == "Library")
+                    and not d.startswith(".")
+                ]
+            for fn in files:
+                if fn.lower().endswith(".ipsw"):
+                    found.append(Path(root) / fn)
+    except Exception:
+        pass
+    return found
+
+
+def scan_macos_system_ipsws(deep_mac_scan: bool = True) -> dict[str, Any]:
     sources = get_configured_scan_sources()
     existing_cached = {p.name: p.stat().st_size for p in IPSW_CACHE_DIR.glob("*.ipsw")}
+    cache_dir_prefix = str(IPSW_CACHE_DIR.resolve()) + os.sep
     folders_report: list[dict[str, Any]] = []
     discovered_files: list[dict[str, Any]] = []
     seen_realpaths: set[str] = set()
+
+    def _register_ipsw(fp: Path, source_id: str, source_label: str) -> bool:
+        try:
+            if not fp.is_file():
+                return False
+            real = str(fp.resolve())
+            if real in seen_realpaths or real.startswith(cache_dir_prefix):
+                return False
+            seen_realpaths.add(real)
+            meta = inspect_ipsw_archive(fp, source_label=source_label)
+            meta["alreadyInCache"] = fp.name in existing_cached and existing_cached[fp.name] == meta["sizeBytes"]
+            meta["sourceId"] = source_id
+            meta["sourcePath"] = real
+            discovered_files.append(meta)
+            return True
+        except Exception:
+            return False
 
     for src in sources:
         folder = Path(src["path"]).expanduser()
@@ -1186,23 +1514,12 @@ def scan_macos_system_ipsws() -> dict[str, Any]:
             try:
                 os.listdir(folder)
                 readable = True
-                # Scan up to 2 directory levels deep (Apple Configurator nests UUID subdirs)
-                candidates = list(folder.glob("*.ipsw")) + list(folder.glob("*/*.ipsw"))
+                candidates = list(folder.glob("*.ipsw")) + list(folder.glob("*/*.ipsw")) + list(folder.glob("*/*/*.ipsw"))
                 for fp in candidates:
-                    if not fp.is_file():
-                        continue
-                    real = str(fp.resolve())
-                    if real in seen_realpaths or real.startswith(str(IPSW_CACHE_DIR.resolve()) + os.sep):
-                        continue
-                    seen_realpaths.add(real)
-                    found_count += 1
-                    meta = inspect_ipsw_archive(fp, source_label=src["label"])
-                    meta["alreadyInCache"] = fp.name in existing_cached and existing_cached[fp.name] == meta["sizeBytes"]
-                    meta["sourceId"] = src["id"]
-                    meta["sourcePath"] = real
-                    discovered_files.append(meta)
+                    if _register_ipsw(fp, src["id"], src["label"]):
+                        found_count += 1
             except PermissionError:
-                error_msg = "macOS permission required (grant Terminal/Python Full Disk Access or Folder access in System Settings -> Privacy & Security)"
+                error_msg = "macOS permission required (grant Terminal/Python Full Disk Access in System Settings -> Privacy & Security)"
             except Exception as exc:
                 error_msg = str(exc)
 
@@ -1218,16 +1535,51 @@ def scan_macos_system_ipsws() -> dict[str, Any]:
             }
         )
 
+    spotlight_found = 0
+    if deep_mac_scan:
+        for fp in _spotlight_find_ipsws():
+            if _register_ipsw(fp, "macos_spotlight", f"MacBook Spotlight ({fp.parent.name})"):
+                spotlight_found += 1
+        for fp in _bounded_home_ipsw_walk(max_depth=4):
+            if _register_ipsw(fp, "macos_drive_walk", f"MacBook Drive ({fp.parent.name})"):
+                spotlight_found += 1
+        folders_report.insert(
+            0,
+            {
+                "id": "macos_spotlight",
+                "label": "Whole-MacBook Spotlight & Drive Analyzer",
+                "path": "All mounted macOS volumes (iBridgeOS & UniversalMac)",
+                "exists": True,
+                "readable": True,
+                "foundCount": spotlight_found,
+                "error": None,
+            },
+        )
+
+    discovered_files.sort(key=parse_version_sort_key, reverse=True)
+    ibridge_found = [d for d in discovered_files if d.get("firmwareKind") == "ibridge"]
+    universal_found = [d for d in discovered_files if d.get("firmwareKind") == "universal_mac"]
+
     return {
         "folders": folders_report,
         "discovered": discovered_files,
+        "summary": {
+            "totalDiscovered": len(discovered_files),
+            "ibridgeCount": len(ibridge_found),
+            "universalMacCount": len(universal_found),
+            "spotlightExtraCount": spotlight_found,
+        },
         "settings": load_settings(),
         "timestamp": utc_now_iso(),
     }
 
 
-def pull_system_ipsw_files(source_paths: Optional[list[str]] = None, mode: Literal["copy", "link"] = "copy") -> dict[str, Any]:
-    scan = scan_macos_system_ipsws()
+def pull_system_ipsw_files(
+    source_paths: Optional[list[str]] = None,
+    mode: Literal["copy", "link"] = "link",
+    deep_mac_scan: bool = True,
+) -> dict[str, Any]:
+    scan = scan_macos_system_ipsws(deep_mac_scan=deep_mac_scan)
     allowed_discovered = {item["sourcePath"]: item for item in scan["discovered"]}
     targets = (
         [allowed_discovered[p] for p in source_paths if p in allowed_discovered]
@@ -1255,7 +1607,10 @@ def pull_system_ipsw_files(source_paths: Optional[list[str]] = None, mode: Liter
                 try:
                     os.link(src_path, dest_path)
                 except OSError:
-                    shutil.copy2(src_path, dest_path)
+                    try:
+                        os.symlink(src_path, dest_path)
+                    except OSError:
+                        shutil.copy2(src_path, dest_path)
             else:
                 shutil.copy2(src_path, dest_path)
 
@@ -1268,6 +1623,10 @@ def pull_system_ipsw_files(source_paths: Optional[list[str]] = None, mode: Liter
     if pulled:
         atomic_write_json(IPSW_META_FILE, index)
 
+    cached_now = load_ipsw_cache_list()
+    ibridge_cached = [f for f in cached_now if f.get("firmwareKind") == "ibridge"]
+    universal_cached = [f for f in cached_now if f.get("firmwareKind") == "universal_mac"]
+
     return {
         "ok": True,
         "pulledCount": len(pulled),
@@ -1275,51 +1634,97 @@ def pull_system_ipsw_files(source_paths: Optional[list[str]] = None, mode: Liter
         "pulled": pulled,
         "skipped": skipped,
         "errors": errors,
+        "cachedCount": len(cached_now),
+        "ibridgeCount": len(ibridge_cached),
+        "universalMacCount": len(universal_cached),
+        "latestIbridge": ibridge_cached[0] if ibridge_cached else None,
+        "latestUniversalMac": universal_cached[0] if universal_cached else None,
+        "scan": scan,
     }
 
 
-def match_ipsw_for_identifier(files: list[dict[str, Any]], identifier: Optional[str]) -> list[dict[str, Any]]:
+def match_ipsw_for_identifier(
+    files: list[dict[str, Any]],
+    identifier: Optional[str],
+    firmware_kind: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    if firmware_kind == "ibridge" or (identifier and identifier.startswith("iBridge")):
+        matches = [f for f in files if f.get("firmwareKind") == "ibridge" or "ibridge" in f.get("filename", "").lower()]
+        matches.sort(key=parse_version_sort_key, reverse=True)
+        return matches
+
+    if firmware_kind == "universal_mac" or (
+        identifier and any(identifier.startswith(pref) for pref in APPLE_SILICON_PREFIXES)
+    ):
+        matches = [
+            f
+            for f in files
+            if f.get("firmwareKind") == "universal_mac"
+            or "universalmac" in f.get("filename", "").lower()
+            or (identifier and identifier in (f.get("supportedDevices") or []))
+        ]
+        matches.sort(key=parse_version_sort_key, reverse=True)
+        return matches
+
     if not identifier:
         return files
-    return [
+
+    matches = [
         f
         for f in files
         if f.get("identifier") == identifier
-        or f.get("identifier") == "UniversalMac"
         or identifier in (f.get("supportedDevices") or [])
         or ("Mac" in identifier and "UniversalMac" in f.get("filename", ""))
     ]
+    matches.sort(key=parse_version_sort_key, reverse=True)
+    return matches
+
+
+def select_best_ipsw_for_device(
+    cached_files: list[dict[str, Any]],
+    device: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    fw_kind = device.get("requiredFirmwareKind")
+    ptype = device.get("productType")
+    matches = match_ipsw_for_identifier(cached_files, ptype, firmware_kind=fw_kind)
+    if not matches:
+        return None
+    if ptype and ptype not in ("Unknown", "Apple Silicon / T2 Target"):
+        exact = [m for m in matches if ptype in (m.get("supportedDevices") or [])]
+        if exact:
+            return exact[0]
+    return matches[0]
 
 
 # ------------------------------------------------------------------------------
-# Simulated Lab Demo State (Fallback when no macOS hardware is attached)
+# Simulated Lab Demo State (Includes both Apple M1 and Apple T2 iBridgeOS targets)
 # ------------------------------------------------------------------------------
 DEMO_DEVICES_TEMPLATE = [
     {
-        "ecid": "0x001A4B8819C04E2E",
-        "ecidDecimal": str(int("0x001A4B8819C04E2E", 16)),
-        "udid": "00008122-000E19523E40C01E",
-        "productType": "Mac15,6",
-        "modelName": "MacBook Pro 14\" (M3 Pro, Nov 2023)",
-        "chipId": "0x8122",
-        "boardId": "0x0A",
-        "mode": "Normal",
-        "serialNumber": "C02LN4X9MD6R",
-        "serialSource": "live",
-        "usbLocation": "0x01100000 (Left Rear DFU Port)",
-    },
-    {
         "ecid": "0x000F9210A47B1104",
         "ecidDecimal": str(int("0x000F9210A47B1104", 16)),
-        "udid": "00008110-001428C11A02801E",
-        "productType": "Mac14,2",
-        "modelName": "MacBook Air 13\" (M2, 2022)",
-        "chipId": "0x8112",
-        "boardId": "0x28",
+        "udid": "00008103-001428C11A02801E",
+        "productType": "MacBookAir10,1",
+        "modelName": "MacBook Air (M1, 2020)",
+        "chipId": "0x8103",
+        "boardId": "0x22",
         "mode": "DFU",
         "serialNumber": "FVFHX2M4Q6LR",
         "serialSource": "cached",
         "usbLocation": "0x02100000 (Left Rear DFU Port)",
+    },
+    {
+        "ecid": "0x001C88407F2A0918",
+        "ecidDecimal": str(int("0x001C88407F2A0918", 16)),
+        "udid": "00008012-000B41C20E20001E",
+        "productType": "iBridge2,14",
+        "modelName": "Apple T2 Security Chip (MacBook Pro 16\" 2019)",
+        "chipId": "0x8012",
+        "boardId": "0x08",
+        "mode": "DFU",
+        "serialNumber": "C02ZK3B8MD6T",
+        "serialSource": "cached",
+        "usbLocation": "0x01100000 (Left Front T2 DFU Port)",
     },
 ]
 
@@ -1498,7 +1903,65 @@ async def emit_serial_frame(source: str, line: str, log_handle: Any = None) -> N
     )
 
 
+_last_auto_pull_ts: dict[str, float] = {}
+
+
+def _enrich_device_with_firmware_match(dev: dict[str, Any], cached_files: list[dict[str, Any]]) -> dict[str, Any]:
+    hw = classify_apple_device_hardware(
+        dev.get("chipId"),
+        dev.get("productType"),
+        dev.get("modelName"),
+    )
+    dev["chipId"] = normalize_chip_id(dev.get("chipId")) or dev.get("chipId", "")
+    dev["architecture"] = hw["architecture"]
+    dev["chipFamily"] = hw["chipFamily"]
+    dev["requiredFirmwareKind"] = hw["requiredFirmwareKind"]
+    dev["fallbackApiIdentifier"] = hw["fallbackApiIdentifier"]
+
+    # Improve generic DFU names using CPID classification (e.g. 0x8012 -> Apple T2 iBridgeOS, 0x8103 -> Apple M1)
+    generic_names = {"Apple Target (DFU)", "Apple Mobile Device (DFU Mode)", "Apple Silicon / T2 Target", "Unknown", ""}
+    if dev.get("modelName") in generic_names or (dev.get("modelName") or "").lower().startswith("apple mobile device"):
+        if hw["architecture"] == "ibridge_t2":
+            dev["modelName"] = "Apple T2 Mac (iBridgeOS DFU)"
+        elif hw["architecture"] == "apple_silicon":
+            dev["modelName"] = f"{hw['chipFamily']} Mac (DFU)"
+
+    if dev.get("productType") in ("Unknown", "Apple Silicon / T2 Target", ""):
+        dev["productType"] = hw["fallbackApiIdentifier"]
+
+    best_ipsw = select_best_ipsw_for_device(cached_files, dev)
+    dev["recommendedIpsw"] = best_ipsw["filename"] if best_ipsw else None
+    dev["recommendedIpswVersion"] = best_ipsw.get("version") if best_ipsw else None
+    dev["recommendedIpswBuild"] = best_ipsw.get("buildId") if best_ipsw else None
+    dev["recommendedIpswKind"] = best_ipsw.get("firmwareKind") if best_ipsw else hw["requiredFirmwareKind"]
+    return dev
+
+
+async def _maybe_background_pull_for_device(dev: dict[str, Any]) -> None:
+    """When a DFU device connects and its iBridge/UniversalMac IPSW is not cached yet, scan the MacBook once."""
+    if dev.get("recommendedIpsw") or state["demo_mode"]:
+        return
+    settings = load_settings()
+    if not settings.get("autoPullSystemIpsw", True):
+        return
+    fw_kind = str(dev.get("requiredFirmwareKind") or "universal_mac")
+    now_mono = time.monotonic()
+    if now_mono - _last_auto_pull_ts.get(fw_kind, 0.0) < 30.0:
+        return
+    _last_auto_pull_ts[fw_kind] = now_mono
+
+    async def _bg_pull() -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
+        except Exception:
+            pass
+
+    asyncio.create_task(_bg_pull())
+
+
 async def get_current_devices() -> list[dict[str, Any]]:
+    cached_files = load_ipsw_cache_list()
     if state["demo_mode"]:
         now = utc_now_iso()
         enriched: list[dict[str, Any]] = []
@@ -1527,11 +1990,15 @@ async def get_current_devices() -> list[dict[str, Any]]:
             copy_dev["lastSessionStatus"] = rec.get("lastSessionStatus", "idle")
             copy_dev["activeSessionLogFile"] = rec.get("activeSessionLogFile", "")
             copy_dev["sessionLogFiles"] = rec.get("sessionLogFiles", [])
+            _enrich_device_with_firmware_match(copy_dev, cached_files)
             enriched.append(copy_dev)
         state["devices"] = enriched
         return enriched
 
     devices = await poll_native_devices(device_db)
+    for dev in devices:
+        _enrich_device_with_firmware_match(dev, cached_files)
+        await _maybe_background_pull_for_device(dev)
     state["devices"] = devices
     return devices
 
@@ -1562,7 +2029,7 @@ async def auto_pull_on_startup() -> None:
         settings = load_settings()
         if settings.get("autoPullSystemIpsw", True):
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, pull_system_ipsw_files, None, "link")
+            await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
     except Exception:
         pass
 
@@ -2111,13 +2578,16 @@ def start_ipsw_download_task(
 @app.get("/api/ipsw/status")
 async def ipsw_status(
     identifier: Optional[str] = Query(default=None),
+    firmware_kind: Optional[Literal["ibridge", "universal_mac", "ios"]] = Query(default=None),
     check_online: bool = Query(default=False),
 ) -> dict[str, Any]:
     if identifier and not IDENTIFIER_RE.match(identifier):
         raise HTTPException(status_code=400, detail="Invalid Apple device identifier.")
 
     cached_files = load_ipsw_cache_list()
-    matching_cached = match_ipsw_for_identifier(cached_files, identifier)
+    matching_cached = match_ipsw_for_identifier(cached_files, identifier, firmware_kind=firmware_kind)
+    ibridge_files = [f for f in cached_files if f.get("firmwareKind") == "ibridge"]
+    universal_files = [f for f in cached_files if f.get("firmwareKind") == "universal_mac"]
 
     remote_latest: Optional[dict[str, Any]] = None
     update_status: Literal["offline_cached", "up_to_date", "update_available", "no_local_cache"] = (
@@ -2125,8 +2595,14 @@ async def ipsw_status(
     )
     online_error: Optional[str] = None
 
-    if check_online and identifier:
-        remote_latest, online_error = await fetch_apple_latest_firmware(identifier)
+    query_id = identifier
+    if not query_id and firmware_kind == "ibridge":
+        query_id = "iBridge2,1"
+    elif not query_id and firmware_kind == "universal_mac":
+        query_id = "MacBookAir10,1"
+
+    if check_online and query_id:
+        remote_latest, online_error = await fetch_apple_latest_firmware(query_id)
         if remote_latest:
             has_same_build = any(c.get("buildId") == remote_latest["buildId"] for c in cached_files)
             update_status = "up_to_date" if has_same_build else "update_available"
@@ -2135,6 +2611,10 @@ async def ipsw_status(
         "cacheDir": str(IPSW_CACHE_DIR),
         "files": cached_files,
         "matchingFiles": matching_cached,
+        "ibridgeCount": len(ibridge_files),
+        "universalMacCount": len(universal_files),
+        "latestIbridge": ibridge_files[0] if ibridge_files else None,
+        "latestUniversalMac": universal_files[0] if universal_files else None,
         "remoteLatest": remote_latest,
         "updateStatus": update_status,
         "onlineError": online_error,
@@ -2143,15 +2623,26 @@ async def ipsw_status(
 
 
 @app.get("/api/ipsw/system-scan")
-async def ipsw_system_scan() -> dict[str, Any]:
+async def ipsw_system_scan(deep: bool = Query(default=True)) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, scan_macos_system_ipsws)
+    return await loop.run_in_executor(None, scan_macos_system_ipsws, deep)
+
+
+@app.post("/api/ipsw/analyze-mac")
+async def ipsw_analyze_whole_mac() -> dict[str, Any]:
+    """
+    Whole-MacBook Firmware Analyzer:
+    Searches the entire MacBook (Spotlight + Configurator + Finder + Downloads/Desktop/Documents + Drive Walk)
+    for ALL available iBridgeOS and UniversalMac restore IPSW versions and automatically pulls them into ./ipsw_cache/.
+    """
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
 
 
 @app.post("/api/ipsw/pull-system")
 async def ipsw_pull_system(req: IpswPullSystemRequest) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, pull_system_ipsw_files, req.sourcePaths, req.mode)
+    return await loop.run_in_executor(None, pull_system_ipsw_files, req.sourcePaths, req.mode, True)
 
 
 @app.post("/api/ipsw/auto-resolve")
@@ -2159,40 +2650,49 @@ async def ipsw_auto_resolve(req: IpswAutoResolveRequest) -> dict[str, Any]:
     if not IDENTIFIER_RE.match(req.identifier):
         raise HTTPException(status_code=400, detail="Invalid device identifier.")
 
+    inferred_kind = req.firmwareKind
+    if not inferred_kind:
+        hw = classify_apple_device_hardware(None, req.identifier, None)
+        inferred_kind = hw["requiredFirmwareKind"] if hw["requiredFirmwareKind"] in ("ibridge", "universal_mac", "ios") else None
+
     # Step 1: Check ./ipsw_cache/
     cached = load_ipsw_cache_list()
-    matches = match_ipsw_for_identifier(cached, req.identifier)
+    matches = match_ipsw_for_identifier(cached, req.identifier, firmware_kind=inferred_kind)
     if matches:
         return {
             "resolution": "local_cache",
-            "message": f"Matched local cached IPSW: {matches[0]['filename']}",
+            "firmwareKind": inferred_kind,
+            "message": f"Auto-selected cached {'iBridgeOS' if inferred_kind == 'ibridge' else 'UniversalMac' if inferred_kind == 'universal_mac' else 'matching'} IPSW: {matches[0]['filename']}",
             "entry": matches[0],
         }
 
-    # Step 2: Scan macOS Finder / Apple Configurator / Downloads folders & pull into cache
+    # Step 2: Run Whole-MacBook Firmware Analyzer (Spotlight + Finder + Apple Configurator + Drive) & pull into cache
     loop = asyncio.get_running_loop()
-    scan = await loop.run_in_executor(None, scan_macos_system_ipsws)
-    sys_matches = match_ipsw_for_identifier(scan["discovered"], req.identifier)
+    scan = await loop.run_in_executor(None, scan_macos_system_ipsws, True)
+    sys_matches = match_ipsw_for_identifier(scan["discovered"], req.identifier, firmware_kind=inferred_kind)
     if sys_matches:
         pull_res = await loop.run_in_executor(
             None,
             pull_system_ipsw_files,
             [sys_matches[0]["sourcePath"]],
             "link",
+            True,
         )
         if pull_res["pulled"]:
             return {
                 "resolution": "pulled_from_macos",
-                "message": f"Found in {sys_matches[0]['source']} and pulled into ./ipsw_cache/ automatically.",
+                "firmwareKind": inferred_kind,
+                "message": f"Found {sys_matches[0]['filename']} in {sys_matches[0]['source']} and pulled into ./ipsw_cache/ automatically.",
                 "entry": pull_res["pulled"][0],
             }
 
-    # Step 3: Not found locally on Mac — query Apple API (api.ipsw.me/v4) and start download
-    remote, err = await fetch_apple_latest_firmware(req.identifier)
+    # Step 3: Not found anywhere on MacBook — query Apple API (api.ipsw.me/v4) and download
+    api_identifier = "iBridge2,1" if inferred_kind == "ibridge" and not req.identifier.startswith("iBridge") else req.identifier
+    remote, err = await fetch_apple_latest_firmware(api_identifier)
     if err or not remote:
         raise HTTPException(
             status_code=502,
-            detail=err or f"No local IPSW found and Apple API could not resolve {req.identifier}.",
+            detail=err or f"No local IPSW found on MacBook and Apple API could not resolve {api_identifier}.",
         )
 
     if req.autoDownload:
@@ -2206,7 +2706,8 @@ async def ipsw_auto_resolve(req: IpswAutoResolveRequest) -> dict[str, Any]:
         )
         return {
             "resolution": "downloading_from_apple",
-            "message": f"Not found on Mac drive. Automatically downloading v{remote['version']} ({remote['buildId']}) from Apple servers.",
+            "firmwareKind": inferred_kind,
+            "message": f"Not found on MacBook drive. Automatically downloading v{remote['version']} ({remote['buildId']}) from Apple servers.",
             "jobId": job_id,
             "filename": filename,
             "remoteLatest": remote,
@@ -2214,6 +2715,7 @@ async def ipsw_auto_resolve(req: IpswAutoResolveRequest) -> dict[str, Any]:
 
     return {
         "resolution": "remote_found",
+        "firmwareKind": inferred_kind,
         "message": f"Found signed build v{remote['version']} ({remote['buildId']}) on Apple servers.",
         "remoteLatest": remote,
     }
@@ -2325,11 +2827,39 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
     if req.mode == "restore" and (req.confirmErase or "").strip() != "RESTORE":
         raise HTTPException(status_code=400, detail="Destructive Erase & Restore requires typing RESTORE confirmation.")
 
+    # Auto-detect matching iBridgeOS or UniversalMac IPSW if filename is omitted or "AUTO"
+    selected_filename = (req.ipswFilename or "").strip()
+    target_device = next((d for d in state.get("devices", []) if d.get("ecid") == canonical_ecid), None)
+
+    if not selected_filename or selected_filename.upper() == "AUTO":
+        cached_now = load_ipsw_cache_list()
+        best = select_best_ipsw_for_device(cached_now, target_device) if target_device else (cached_now[0] if cached_now else None)
+        if not best and not state["demo_mode"]:
+            # Try one automatic whole-MacBook pull before giving up
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
+            cached_now = load_ipsw_cache_list()
+            best = select_best_ipsw_for_device(cached_now, target_device) if target_device else (cached_now[0] if cached_now else None)
+        if best:
+            selected_filename = best["filename"]
+        elif state["demo_mode"] and target_device:
+            selected_filename = (
+                "iBridge2,1_8.5_21P5072_Restore.ipsw"
+                if target_device.get("requiredFirmwareKind") == "ibridge"
+                else "UniversalMac_15.1.1_24B91_Restore.ipsw"
+            )
+        else:
+            needed = "iBridgeOS (T2)" if target_device and target_device.get("requiredFirmwareKind") == "ibridge" else "UniversalMac (Apple Silicon)"
+            raise HTTPException(
+                status_code=404,
+                detail=f"No cached {needed} IPSW found. Run Firmware Analyzer or Auto-Resolve to download from Apple.",
+            )
+
     ipsw_path: Optional[Path] = None
     if not state["demo_mode"]:
-        ipsw_path = validate_safe_path(IPSW_CACHE_DIR, req.ipswFilename, ".ipsw")
+        ipsw_path = validate_safe_path(IPSW_CACHE_DIR, selected_filename, ".ipsw")
         if not ipsw_path.exists():
-            raise HTTPException(status_code=404, detail=f"Cached IPSW not found: {req.ipswFilename}")
+            raise HTTPException(status_code=404, detail=f"Cached IPSW not found: {selected_filename}")
 
     cfgutil_bin = resolve_tool_binary("cfgutil")
     idevicerestore_bin = resolve_tool_binary("idevicerestore")
@@ -2345,7 +2875,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         action=req.mode,
         job_id=job_id,
         tool_used=tool_used,
-        ipsw_filename=req.ipswFilename,
+        ipsw_filename=selected_filename,
     )
     attempt_filename = str(attempt_meta["filename"])
     attempt_path = Path(attempt_meta["path"])
@@ -2400,7 +2930,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         try:
             if state["demo_mode"]:
                 stages = [
-                    ("Loading IPSW", 15, "demo-engine", f"Loaded local offline archive ./ipsw_cache/{req.ipswFilename}"),
+                    ("Loading IPSW", 15, "demo-engine", f"Loaded local offline archive ./ipsw_cache/{selected_filename}"),
                     ("Sending iBSS/iBEC", 38, "device-uart", f"[iBoot-DFU] ECID {canonical_ecid}: Received signed iBSS & iBEC images cleanly"),
                     ("Updating SoC/BridgeOS", 70, "device-uart", f"[SEP/LLB] Flashing LLB, SEP firmware, and macOS/BridgeOS system volume ({action_label})..."),
                     ("Verifying", 90, "device-uart", "[APFS] Verified APFS seal, SEP nonce, and BootROM secure boot chain (0 errors)."),
@@ -2434,7 +2964,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     summary=f"{action_label} {'passed' if passed else 'failed'} via {tool_used}",
                     tool_used=tool_used,
                     failure_reason=failure_reason,
-                    ipsw_filename=req.ipswFilename,
+                    ipsw_filename=selected_filename,
                 )
                 return
 
@@ -2542,7 +3072,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 summary=final_summary,
                 tool_used=tool_used,
                 failure_reason=failure_reason,
-                ipsw_filename=req.ipswFilename,
+                ipsw_filename=selected_filename,
             )
         except Exception as exc:
             stop_console_tap.set()
@@ -2572,7 +3102,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 summary=f"{action_label} exception: {exc}",
                 tool_used=tool_used,
                 failure_reason=err_msg,
-                ipsw_filename=req.ipswFilename,
+                ipsw_filename=selected_filename,
             )
 
     asyncio.create_task(_run_restore_job())
@@ -2580,6 +3110,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         "ok": True,
         "jobId": job_id,
         "toolUsed": tool_used,
+        "ipswFilename": selected_filename,
         "attemptLogFile": attempt_filename,
     }
 
