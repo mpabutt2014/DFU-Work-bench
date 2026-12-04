@@ -103,10 +103,9 @@ if [[ "${OS_NAME}" == "Darwin" ]]; then
     "python@3.12"
     "node"
     "libusb"
+    "libusbmuxd"
     "libimobiledevice"
     "libirecovery"
-    "idevicerestore"
-    "usbmuxd"
     "picocom"
     "automake"
     "autoconf"
@@ -145,20 +144,32 @@ if [[ "${OS_NAME}" == "Darwin" ]]; then
   fi
 
   log_info "Compiling macvdmtool..."
-  if make -C "${MACVDM_DIR}" >/dev/null 2>&1; then
+  MACVDM_BUILD_LOG="${TOOLS_DIR}/macvdmtool_build.log"
+  if make -C "${MACVDM_DIR}" clean >/dev/null 2>&1 || true; then :; fi
+
+  if make -C "${MACVDM_DIR}" >"${MACVDM_BUILD_LOG}" 2>&1 \
+    || make -C "${MACVDM_DIR}" CFLAGS="-O2 -Wall -Wno-error -Wno-deprecated-declarations" >>"${MACVDM_BUILD_LOG}" 2>&1 \
+    || (
+      [[ -f "${MACVDM_DIR}/macvdmtool.c" ]] \
+      && clang -O2 -Wno-error -Wno-deprecated-declarations \
+           -framework IOKit -framework CoreFoundation \
+           "${MACVDM_DIR}/macvdmtool.c" -o "${MACVDM_DIR}/macvdmtool" >>"${MACVDM_BUILD_LOG}" 2>&1
+    ); then
     if [[ -x "${MACVDM_DIR}/macvdmtool" ]]; then
       ln -sf "${MACVDM_DIR}/macvdmtool" "${TOOLS_DIR}/macvdmtool"
+      rm -f "${MACVDM_BUILD_LOG}"
       log_ok "macvdmtool compiled and linked at ${TOOLS_DIR}/macvdmtool"
     else
-      log_warn "make succeeded but binary not found at ${MACVDM_DIR}/macvdmtool."
+      log_warn "macvdmtool build completed but binary was not found at ${MACVDM_DIR}/macvdmtool."
     fi
   else
-    log_warn "macvdmtool compilation encountered an error (note: macvdmtool targets Apple Silicon macOS hosts). Falling back gracefully."
+    log_warn "macvdmtool compilation failed (see ${MACVDM_BUILD_LOG}). Last lines:"
+    tail -n 8 "${MACVDM_BUILD_LOG}" || true
   fi
 fi
 
 # ------------------------------------------------------------------------------
-# 5. Detect & Symlink Apple Configurator's cfgutil
+# 5. Detect & Symlink Apple Configurator's cfgutil (or verify idevicerestore)
 # ------------------------------------------------------------------------------
 CFGUTIL_APP_BIN="/Applications/Apple Configurator.app/Contents/MacOS/cfgutil"
 CFGUTIL_ALT_BIN="/Applications/Apple Configurator 2.app/Contents/MacOS/cfgutil"
@@ -172,8 +183,11 @@ elif [[ -x "${CFGUTIL_ALT_BIN}" ]]; then
 elif command -v cfgutil >/dev/null 2>&1; then
   ln -sf "$(command -v cfgutil)" "${TOOLS_DIR}/cfgutil"
   log_ok "System cfgutil symlinked -> ${TOOLS_DIR}/cfgutil"
+elif command -v idevicerestore >/dev/null 2>&1; then
+  ln -sf "$(command -v idevicerestore)" "${TOOLS_DIR}/idevicerestore"
+  log_ok "System idevicerestore linked -> ${TOOLS_DIR}/idevicerestore"
 else
-  log_warn "Apple Configurator cfgutil not found. Revive/Restore will use idevicerestore automatically."
+  log_warn "Apple Configurator cfgutil not found. Install Apple Configurator from the Mac App Store (recommended for Apple Silicon Macs) or build idevicerestore from source."
 fi
 
 # ------------------------------------------------------------------------------
@@ -212,7 +226,10 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 log_info "Installing frontend dependencies via npm..."
-(cd "${ROOT_DIR}" && npm install --no-audit --no-fund)
+if ! (cd "${ROOT_DIR}" && npm install --no-audit --no-fund); then
+  log_warn "Retrying npm install with --legacy-peer-deps to resolve optional peer mismatch..."
+  (cd "${ROOT_DIR}" && npm install --legacy-peer-deps --no-audit --no-fund)
+fi
 log_ok "Frontend packages installed."
 
 # ------------------------------------------------------------------------------
