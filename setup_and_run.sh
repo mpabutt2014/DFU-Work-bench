@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# AppleDFU & Serial Workbench — Zero-Touch macOS Bootstrapper & Auto-Installer
+# Supports Apple Silicon (arm64) and Intel (x86_64) macOS hosts.
+# ==============================================================================
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOLS_DIR="${ROOT_DIR}/tools"
+MACVDM_DIR="${TOOLS_DIR}/macvdmtool"
+IPSW_CACHE_DIR="${ROOT_DIR}/ipsw_cache"
+DEVICE_DB_DIR="${ROOT_DIR}/device_db"
+SERIAL_LOGS_DIR="${ROOT_DIR}/serial_logs"
+VENV_DIR="${ROOT_DIR}/venv"
+
+BACKEND_HOST="127.0.0.1"
+BACKEND_PORT="8765"
+FRONTEND_HOST="127.0.0.1"
+FRONTEND_PORT="5173"
+
+# ANSI formatting
+BOLD="\033[1m"
+CYAN="\033[0;36m"
+GREEN="\033[0;32m"
+YELLOW="\033[0;33m"
+RED="\033[0;31m"
+RESET="\033[0m"
+
+log_info()  { printf "${CYAN}[INFO]${RESET}  %s\n" "$1"; }
+log_ok()    { printf "${GREEN}[OK]${RESET}    %s\n" "$1"; }
+log_warn()  { printf "${YELLOW}[WARN]${RESET}  %s\n" "$1"; }
+log_err()   { printf "${RED}[ERR]${RESET}   %s\n" "$1" >&2; }
+
+cleanup() {
+  echo ""
+  log_info "Shutting down AppleDFU & Serial Workbench..."
+  if [[ -n "${BACKEND_PID:-}" ]] && kill -0 "${BACKEND_PID}" 2>/dev/null; then
+    kill "${BACKEND_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${FRONTEND_PID:-}" ]] && kill -0 "${FRONTEND_PID}" 2>/dev/null; then
+    kill "${FRONTEND_PID}" 2>/dev/null || true
+  fi
+  log_ok "All local services stopped."
+}
+trap cleanup EXIT INT TERM
+
+echo ""
+printf "${BOLD}================================================================${RESET}\n"
+printf "${BOLD}  AppleDFU & Serial Workbench — Local macOS Setup & Launcher${RESET}\n"
+printf "${BOLD}================================================================${RESET}\n"
+echo ""
+
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+log_info "Detected host: ${OS_NAME} (${ARCH_NAME})"
+
+if [[ "${OS_NAME}" != "Darwin" ]]; then
+  log_warn "Non-macOS host detected. Native macOS USB/VDM tools require macOS; backend will launch in Simulated Lab Demo Mode."
+fi
+
+# ------------------------------------------------------------------------------
+# 1. Xcode Command Line Tools (macOS only)
+# ------------------------------------------------------------------------------
+if [[ "${OS_NAME}" == "Darwin" ]]; then
+  if xcode-select -p >/dev/null 2>&1; then
+    log_ok "Xcode Command Line Tools already installed ($(xcode-select -p))."
+  else
+    log_info "Installing Xcode Command Line Tools..."
+    xcode-select --install || true
+    log_warn "Please complete the Xcode Command Line Tools installer prompt, then press Enter to continue."
+    read -r _
+    if ! xcode-select -p >/dev/null 2>&1; then
+      log_err "Xcode Command Line Tools are required to compile macvdmtool and Homebrew packages."
+      exit 1
+    fi
+    log_ok "Xcode Command Line Tools verified."
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# 2. Homebrew & Low-Level USB / Firmware Tooling (macOS only)
+# ------------------------------------------------------------------------------
+if [[ "${OS_NAME}" == "Darwin" ]]; then
+  if ! command -v brew >/dev/null 2>&1; then
+    if [[ -x "/opt/homebrew/bin/brew" ]]; then
+      eval "$(/opt/homebrew/bin/brew shellenv)"
+    elif [[ -x "/usr/local/bin/brew" ]]; then
+      eval "$(/usr/local/bin/brew shellenv)"
+    else
+      log_info "Homebrew not found. Installing Homebrew..."
+      NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+      if [[ -x "/opt/homebrew/bin/brew" ]]; then
+        eval "$(/opt/homebrew/bin/brew shellenv)"
+      elif [[ -x "/usr/local/bin/brew" ]]; then
+        eval "$(/usr/local/bin/brew shellenv)"
+      fi
+    fi
+  fi
+  log_ok "Homebrew ready ($(brew --prefix))."
+
+  BREW_PACKAGES=(
+    "python@3.12"
+    "node"
+    "libusb"
+    "libimobiledevice"
+    "libirecovery"
+    "idevicerestore"
+    "usbmuxd"
+    "picocom"
+    "automake"
+    "autoconf"
+    "libtool"
+    "pkg-config"
+  )
+
+  log_info "Checking and installing required Homebrew packages..."
+  for pkg in "${BREW_PACKAGES[@]}"; do
+    if brew list --formula "${pkg}" >/dev/null 2>&1; then
+      log_ok "Formula present: ${pkg}"
+    else
+      log_info "Installing ${pkg}..."
+      brew install "${pkg}" || log_warn "Could not install ${pkg} via brew; continuing with available tools."
+    fi
+  done
+fi
+
+# ------------------------------------------------------------------------------
+# 3. Create Required Local Directories
+# ------------------------------------------------------------------------------
+mkdir -p "${TOOLS_DIR}" "${IPSW_CACHE_DIR}" "${DEVICE_DB_DIR}" "${SERIAL_LOGS_DIR}"
+log_ok "Local directories verified: tools/, ipsw_cache/, device_db/, serial_logs/"
+
+# ------------------------------------------------------------------------------
+# 4. Clone & Compile AsahiLinux/macvdmtool (macOS Apple Silicon / USB-PD)
+# ------------------------------------------------------------------------------
+if [[ "${OS_NAME}" == "Darwin" ]]; then
+  if [[ ! -d "${MACVDM_DIR}/.git" ]]; then
+    log_info "Cloning AsahiLinux/macvdmtool into ${MACVDM_DIR}..."
+    rm -rf "${MACVDM_DIR}"
+    git clone --depth 1 https://github.com/AsahiLinux/macvdmtool.git "${MACVDM_DIR}"
+  else
+    log_info "Updating existing macvdmtool repository..."
+    git -C "${MACVDM_DIR}" pull --ff-only || log_warn "Offline or detached HEAD; keeping existing macvdmtool checkout."
+  fi
+
+  log_info "Compiling macvdmtool..."
+  if make -C "${MACVDM_DIR}" >/dev/null 2>&1; then
+    if [[ -x "${MACVDM_DIR}/macvdmtool" ]]; then
+      ln -sf "${MACVDM_DIR}/macvdmtool" "${TOOLS_DIR}/macvdmtool"
+      log_ok "macvdmtool compiled and linked at ${TOOLS_DIR}/macvdmtool"
+    else
+      log_warn "make succeeded but binary not found at ${MACVDM_DIR}/macvdmtool."
+    fi
+  else
+    log_warn "macvdmtool compilation encountered an error (note: macvdmtool targets Apple Silicon macOS hosts). Falling back gracefully."
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# 5. Detect & Symlink Apple Configurator's cfgutil
+# ------------------------------------------------------------------------------
+CFGUTIL_APP_BIN="/Applications/Apple Configurator.app/Contents/MacOS/cfgutil"
+CFGUTIL_ALT_BIN="/Applications/Apple Configurator 2.app/Contents/MacOS/cfgutil"
+
+if [[ -x "${CFGUTIL_APP_BIN}" ]]; then
+  ln -sf "${CFGUTIL_APP_BIN}" "${TOOLS_DIR}/cfgutil"
+  log_ok "Apple Configurator cfgutil symlinked -> ${TOOLS_DIR}/cfgutil"
+elif [[ -x "${CFGUTIL_ALT_BIN}" ]]; then
+  ln -sf "${CFGUTIL_ALT_BIN}" "${TOOLS_DIR}/cfgutil"
+  log_ok "Apple Configurator 2 cfgutil symlinked -> ${TOOLS_DIR}/cfgutil"
+elif command -v cfgutil >/dev/null 2>&1; then
+  ln -sf "$(command -v cfgutil)" "${TOOLS_DIR}/cfgutil"
+  log_ok "System cfgutil symlinked -> ${TOOLS_DIR}/cfgutil"
+else
+  log_warn "Apple Configurator cfgutil not found. Revive/Restore will use idevicerestore automatically."
+fi
+
+# ------------------------------------------------------------------------------
+# 6. Python Virtual Environment & FastAPI Backend Dependencies
+# ------------------------------------------------------------------------------
+PYTHON_BIN=""
+if command -v python3.12 >/dev/null 2>&1; then
+  PYTHON_BIN="$(command -v python3.12)"
+elif [[ -x "/opt/homebrew/opt/python@3.12/bin/python3.12" ]]; then
+  PYTHON_BIN="/opt/homebrew/opt/python@3.12/bin/python3.12"
+elif [[ -x "/usr/local/opt/python@3.12/bin/python3.12" ]]; then
+  PYTHON_BIN="/usr/local/opt/python@3.12/bin/python3.12"
+elif command -v python3 >/dev/null 2>&1; then
+  PYTHON_BIN="$(command -v python3)"
+else
+  log_err "Python 3 not found. Please install python@3.12 via Homebrew."
+  exit 1
+fi
+
+if [[ ! -d "${VENV_DIR}" ]]; then
+  log_info "Creating Python virtual environment at ${VENV_DIR} using ${PYTHON_BIN}..."
+  "${PYTHON_BIN}" -m venv "${VENV_DIR}"
+fi
+
+log_info "Installing backend Python dependencies..."
+"${VENV_DIR}/bin/pip" install --upgrade pip --quiet
+"${VENV_DIR}/bin/pip" install -r "${ROOT_DIR}/backend/requirements.txt" --quiet
+log_ok "Python FastAPI bridge environment ready."
+
+# ------------------------------------------------------------------------------
+# 7. Node.js / Vite Frontend Dependencies
+# ------------------------------------------------------------------------------
+if ! command -v npm >/dev/null 2>&1; then
+  log_err "npm not found. Please install Node.js via Homebrew."
+  exit 1
+fi
+
+log_info "Installing frontend dependencies via npm..."
+(cd "${ROOT_DIR}" && npm install --no-audit --no-fund)
+log_ok "Frontend packages installed."
+
+# ------------------------------------------------------------------------------
+# 8. Launch FastAPI Hardware Bridge (:8765) & Vite UI (:5173)
+# ------------------------------------------------------------------------------
+log_info "Starting local FastAPI Hardware Bridge on http://${BACKEND_HOST}:${BACKEND_PORT}..."
+(
+  cd "${ROOT_DIR}"
+  exec "${VENV_DIR}/bin/uvicorn" backend.server:app \
+    --host "${BACKEND_HOST}" \
+    --port "${BACKEND_PORT}" \
+    --log-level info
+) &
+BACKEND_PID=$!
+
+# Wait until FastAPI responds
+for i in $(seq 1 30); do
+  if curl -fsS "http://${BACKEND_HOST}:${BACKEND_PORT}/api/health" >/dev/null 2>&1; then
+    log_ok "FastAPI Hardware Bridge is live at http://${BACKEND_HOST}:${BACKEND_PORT}"
+    break
+  fi
+  sleep 0.4
+done
+
+log_info "Starting Vite Workbench UI on http://${FRONTEND_HOST}:${FRONTEND_PORT}..."
+(
+  cd "${ROOT_DIR}"
+  exec npx vite --host "${FRONTEND_HOST}" --port "${FRONTEND_PORT}" --strictPort
+) &
+FRONTEND_PID=$!
+
+for i in $(seq 1 30); do
+  if curl -fsS "http://${FRONTEND_HOST}:${FRONTEND_PORT}" >/dev/null 2>&1; then
+    log_ok "Workbench UI is live at http://${FRONTEND_HOST}:${FRONTEND_PORT}"
+    break
+  fi
+  sleep 0.4
+done
+
+echo ""
+printf "${GREEN}${BOLD}AppleDFU & Serial Workbench is running!${RESET}\n"
+printf "  Workbench UI : http://${FRONTEND_HOST}:${FRONTEND_PORT}\n"
+printf "  Local Bridge : http://${BACKEND_HOST}:${BACKEND_PORT}\n"
+printf "  IPSW Cache   : ${IPSW_CACHE_DIR}\n"
+printf "  Device DB    : ${DEVICE_DB_DIR}/devices.json\n"
+printf "  Serial Logs  : ${SERIAL_LOGS_DIR}\n"
+echo "  Press Ctrl+C to stop both services cleanly."
+echo ""
+
+if [[ "${OS_NAME}" == "Darwin" ]]; then
+  open "http://${FRONTEND_HOST}:${FRONTEND_PORT}" || true
+fi
+
+wait

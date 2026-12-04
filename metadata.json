@@ -1,0 +1,6 @@
+{
+  "name": "AppleDFU & Serial Workbench",
+  "description": "Local macOS hardware engineering workbench for USB-C PD DFU triggering, persistent ECID-to-Serial device tracking, offline-first IPSW firmware revive/restore, and live 115200-baud UART serial boot-log capture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
