@@ -1,38 +1,57 @@
-import { Cable, ShieldAlert, Usb } from 'lucide-react';
+import { Cable, FolderKey, ShieldAlert, Usb } from 'lucide-react';
 import { DFU_PORT_SPECS } from '../data/dfuPorts';
 
 export function DfuPortGuideView() {
   return (
-    <div className="space-y-5">
-      {/* Cable & Host Requirements */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-semibold text-[#F1F5F9] tracking-tight">
+          DFU Port, Cable &amp; macOS Disk Access Guide
+        </h1>
+        <p className="text-xs text-[#94A3B8] mt-1">
+          Bench reference for designated Apple Silicon &amp; T2 DFU ports, SuperSpeed USB-C cabling, and Finder / Apple Configurator cache permissions.
+        </p>
+      </div>
+
+      {/* Key Hardware & macOS Permission Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-5 bg-[#131922] border border-[#1E293B] rounded-lg space-y-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-[#F1F5F9]">
             <Cable className="w-4 h-4 text-[#3B82F6]" />
-            SuperSpeed USB-C / Thunderbolt Cable
+            SuperSpeed USB-C Cable
           </div>
           <p className="text-xs text-[#94A3B8] leading-relaxed">
-            Use a USB 3.x (5Gbps / 10Gbps) or passive Thunderbolt 3/4 cable with SBU1/SBU2 and SuperSpeed lanes wired. Standard Apple USB-C charging cables are USB 2.0 only and cannot carry 1.2V UART serial debug lines.
+            Use a USB 3.x (5–10 Gbps) or passive Thunderbolt 3/4 cable with SBU1/SBU2 lines wired. White Apple USB-C charge cables are USB 2.0 only and lack UART debug pins.
           </p>
         </div>
 
         <div className="p-5 bg-[#131922] border border-[#1E293B] rounded-lg space-y-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-[#F1F5F9]">
             <Usb className="w-4 h-4 text-[#10B981]" />
-            Direct Host-to-Target Connection
+            Direct Host-to-Target Link
           </div>
           <p className="text-xs text-[#94A3B8] leading-relaxed">
-            Plug directly from an Apple Silicon host Mac into the target Mac&apos;s designated DFU port. Intermediate USB-C docks or unpowered hubs intercept USB-PD Vendor Defined Messages (<span className="font-mono text-[#CBD5E1]">macvdmtool</span>).
+            Connect directly from an Apple Silicon Host Mac into the Target Mac&apos;s designated DFU port without hubs so USB-PD VDM commands reach the controller cleanly.
           </p>
         </div>
 
         <div className="p-5 bg-[#131922] border border-[#1E293B] rounded-lg space-y-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-[#F1F5F9]">
             <ShieldAlert className="w-4 h-4 text-[#F59E0B]" />
-            BootROM Serial Privacy in DFU
+            BootROM Serial Privacy
           </div>
           <p className="text-xs text-[#94A3B8] leading-relaxed">
-            In DFU Mode (<span className="font-mono text-[#CBD5E1]">0x1227</span>), Apple BootROM hides the hardware serial string and exposes only ECID, CPID, and BDID. Connect once in Normal/Recovery or tag manually to cache the Serial in <span className="font-mono text-[#CBD5E1]">./device_db/devices.json</span>.
+            In DFU (<span className="font-mono text-[#CBD5E1]">0x1227</span>), BootROM hides the string serial number. Once seen in Normal/Recovery or tagged manually, this workbench restores it from the ECID database.
+          </p>
+        </div>
+
+        <div className="p-5 bg-[#131922] border border-[#1E293B] rounded-lg space-y-2">
+          <div className="flex items-center gap-2 text-xs font-semibold text-[#F1F5F9]">
+            <FolderKey className="w-4 h-4 text-[#3B82F6]" />
+            macOS Hard Drive Permission
+          </div>
+          <p className="text-xs text-[#94A3B8] leading-relaxed">
+            To auto-pull IPSWs from Apple Configurator &amp; Finder caches, grant <strong className="text-[#E2E8F0]">Terminal</strong> Full Disk Access in <span className="font-mono text-[#CBD5E1]">System Settings → Privacy &amp; Security</span>.
           </p>
         </div>
       </div>

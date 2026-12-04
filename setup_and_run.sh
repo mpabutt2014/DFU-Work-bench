@@ -127,8 +127,8 @@ fi
 # ------------------------------------------------------------------------------
 # 3. Create Required Local Directories
 # ------------------------------------------------------------------------------
-mkdir -p "${TOOLS_DIR}" "${IPSW_CACHE_DIR}" "${DEVICE_DB_DIR}" "${SERIAL_LOGS_DIR}"
-log_ok "Local directories verified: tools/, ipsw_cache/, device_db/, serial_logs/"
+mkdir -p "${TOOLS_DIR}" "${IPSW_CACHE_DIR}" "${DEVICE_DB_DIR}/sessions" "${SERIAL_LOGS_DIR}"
+log_ok "Local directories verified: tools/, ipsw_cache/, device_db/sessions/, serial_logs/"
 
 # ------------------------------------------------------------------------------
 # 4. Clone & Compile AsahiLinux/macvdmtool (macOS Apple Silicon / USB-PD)

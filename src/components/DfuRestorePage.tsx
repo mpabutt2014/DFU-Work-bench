@@ -1,0 +1,341 @@
+import {
+  AlertTriangle,
+  CheckCircle2,
+  CloudDownload,
+  HardDrive,
+  RefreshCw,
+  Usb,
+  Zap,
+} from 'lucide-react';
+import { formatBytes } from '../data/dfuPorts';
+import type {
+  ConnectedDevice,
+  IpswCacheEntry,
+  RestoreJobState,
+  WorkbenchPage,
+} from '../types';
+
+interface DfuRestorePageProps {
+  bridgeConnected: boolean;
+  devices: ConnectedDevice[];
+  activeDevice: ConnectedDevice | null;
+  ipswFiles: IpswCacheEntry[];
+  selectedIpsw: IpswCacheEntry | null;
+  activeJob: RestoreJobState | null;
+  isDfuBusy: boolean;
+  isAutoResolving: boolean;
+  onSelectDevice: (ecid: string) => void;
+  onSelectIpsw: (filename: string) => void;
+  onEnterDfu: () => void;
+  onRevive: () => void;
+  onOpenEraseModal: () => void;
+  onAutoResolveIpsw: () => void;
+  onNavigatePage: (page: WorkbenchPage) => void;
+}
+
+const RESTORE_STAGES = [
+  'Loading IPSW',
+  'Sending iBSS/iBEC',
+  'Updating SoC/BridgeOS',
+  'Verifying',
+  'Complete',
+];
+
+export function DfuRestorePage({
+  bridgeConnected,
+  devices,
+  activeDevice,
+  ipswFiles,
+  selectedIpsw,
+  activeJob,
+  isDfuBusy,
+  isAutoResolving,
+  onSelectDevice,
+  onSelectIpsw,
+  onEnterDfu,
+  onRevive,
+  onOpenEraseModal,
+  onAutoResolveIpsw,
+  onNavigatePage,
+}: DfuRestorePageProps) {
+  const isRestoreRunning =
+    activeJob?.status === 'running' &&
+    (activeJob.mode === 'revive' || activeJob.mode === 'restore');
+
+  return (
+    <div className="space-y-6">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold text-[#F1F5F9] tracking-tight">
+            DFU &amp; Firmware Restore
+          </h1>
+          <p className="text-xs text-[#94A3B8] mt-1">
+            Dedicated workspace for USB-C VDM DFU triggering, non-destructive Revive, and factory Erase &amp; Restore.
+          </p>
+        </div>
+
+        {devices.length > 1 && (
+          <select
+            aria-label="Select target device"
+            value={activeDevice?.ecid ?? ''}
+            onChange={(e) => onSelectDevice(e.target.value)}
+            className="px-3 py-2 text-xs font-mono text-[#F1F5F9] bg-[#131922] border border-[#1E293B] rounded-md focus:outline-none focus:border-[#3B82F6]"
+          >
+            {devices.map((d) => (
+              <option key={d.ecid} value={d.ecid}>
+                {d.modelName} · {d.mode.toUpperCase()} · {d.serialNumber || d.ecid.slice(-8)}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      {/* Target & Firmware Pairing Bar */}
+      <section className="bg-[#131922] border border-[#1E293B] rounded-lg p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
+        {/* Target Summary */}
+        <div className="lg:col-span-5 space-y-1">
+          <div className="flex items-center gap-2 text-xs font-mono">
+            <span className="text-[#94A3B8]">TARGET</span>
+            <span className="text-[#475569]">·</span>
+            <span
+              className={
+                activeDevice?.mode === 'DFU'
+                  ? 'text-[#F59E0B] font-semibold'
+                  : activeDevice?.mode === 'Recovery'
+                  ? 'text-[#3B82F6] font-semibold'
+                  : activeDevice
+                  ? 'text-[#10B981] font-semibold'
+                  : 'text-[#64748B]'
+              }
+            >
+              {activeDevice ? `● ${activeDevice.mode.toUpperCase()} MODE` : '○ NO DEVICE'}
+            </span>
+          </div>
+          {activeDevice ? (
+            <>
+              <p className="text-base font-semibold text-[#F1F5F9]">{activeDevice.modelName}</p>
+              <p className="text-xs font-mono text-[#94A3B8] tabular-nums">
+                {activeDevice.productType} · Serial {activeDevice.serialNumber || 'Uncached'} · ECID {activeDevice.ecid}
+              </p>
+              <p className="text-[11px] font-mono text-[#64748B] tabular-nums">
+                ECID Session: {activeDevice.sessionCount} tries ({activeDevice.passedCount} passed · {activeDevice.failedCount} failed) → {activeDevice.activeSessionLogFile}
+              </p>
+            </>
+          ) : (
+            <div className="flex items-center gap-2 text-xs text-[#94A3B8] pt-1">
+              <Usb className="w-4 h-4 text-[#64748B]" />
+              Connect an Apple device over USB-C to begin DFU or Firmware Restore.
+            </div>
+          )}
+        </div>
+
+        {/* Firmware Selector + Auto-Resolve */}
+        <div className="lg:col-span-7 lg:pl-5 lg:border-l border-[#1E293B] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-[#E2E8F0] flex items-center gap-1.5">
+              <HardDrive className="w-3.5 h-3.5 text-[#3B82F6]" />
+              Selected Local IPSW Firmware
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigatePage('ipsw-manager')}
+              className="text-[#3B82F6] hover:text-[#60A5FA] font-medium"
+            >
+              Manage Cache &amp; Mac Drive →
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {ipswFiles.length > 0 ? (
+              <select
+                aria-label="Select local IPSW firmware"
+                value={selectedIpsw?.filename ?? ''}
+                onChange={(e) => onSelectIpsw(e.target.value)}
+                className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono text-[#F1F5F9] bg-[#0A0E14] border border-[#1E293B] rounded-md focus:outline-none focus:border-[#3B82F6]"
+              >
+                {ipswFiles.map((f) => (
+                  <option key={f.filename} value={f.filename}>
+                    {f.filename} — v{f.version} ({f.buildId}) · {formatBytes(f.sizeBytes)}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono text-[#94A3B8] bg-[#0A0E14] border border-[#1E293B] rounded-md">
+                No cached .ipsw yet — click Auto-Find / Download to scan Mac &amp; Apple API
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={onAutoResolveIpsw}
+              disabled={!bridgeConnected || !activeDevice || isAutoResolving}
+              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#F1F5F9] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <CloudDownload className={`w-3.5 h-3.5 text-[#3B82F6] ${isAutoResolving ? 'animate-pulse' : ''}`} />
+              {isAutoResolving ? 'Resolving Firmware...' : 'Auto-Find / Download IPSW'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Dedicated 3-Operation Deck */}
+      <section className="grid grid-cols-1 md:grid-cols-3 gap-5">
+        {/* Operation 1: Enter DFU */}
+        <div className="bg-[#131922] border border-[#1E293B] rounded-lg p-6 flex flex-col justify-between space-y-5">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-mono text-[#3B82F6]">STEP 01 · USB-C VDM</span>
+              <Zap className="w-4 h-4 text-[#3B82F6]" />
+            </div>
+            <h2 className="text-base font-semibold text-[#F1F5F9]">Enter DFU Mode</h2>
+            <p className="text-xs text-[#94A3B8] leading-relaxed">
+              Dispatches Apple Vendor Defined Messages via <span className="font-mono text-[#CBD5E1]">macvdmtool dfu</span> over a SuperSpeed USB-C cable and verifies USB re-enumeration into BootROM DFU (<span className="font-mono text-[#CBD5E1]">0x1227</span>).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onEnterDfu}
+            disabled={!bridgeConnected || isDfuBusy || isRestoreRunning}
+            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            {isDfuBusy ? 'Sending USB-PD VDM...' : 'Enter DFU Mode (USB-C VDM)'}
+          </button>
+        </div>
+
+        {/* Operation 2: Revive Firmware */}
+        <div className="bg-[#131922] border border-[#1E293B] rounded-lg p-6 flex flex-col justify-between space-y-5">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-mono text-[#10B981]">STEP 02 · PRESERVE DATA</span>
+              <RefreshCw className="w-4 h-4 text-[#10B981]" />
+            </div>
+            <h2 className="text-base font-semibold text-[#F1F5F9]">Revive Firmware</h2>
+            <p className="text-xs text-[#94A3B8] leading-relaxed">
+              Reflashes iBoot, LLB, SEP, and BridgeOS/SoC firmware via <span className="font-mono text-[#CBD5E1]">cfgutil revive</span> (or <span className="font-mono text-[#CBD5E1]">idevicerestore</span>) from the local cached IPSW while preserving all user data.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onRevive}
+            disabled={!bridgeConnected || !activeDevice || !selectedIpsw || isRestoreRunning}
+            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#F1F5F9] bg-[#1E293B] hover:bg-[#2A374C] disabled:opacity-45 rounded-md transition-colors whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRestoreRunning ? 'animate-spin' : ''}`} />
+            Revive Firmware
+          </button>
+        </div>
+
+        {/* Operation 3: Erase & Restore */}
+        <div className="bg-[#131922] border border-[#1E293B] rounded-lg p-6 flex flex-col justify-between space-y-5">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-mono text-[#EF4444]">STEP 03 · FACTORY WIPE</span>
+              <AlertTriangle className="w-4 h-4 text-[#EF4444]" />
+            </div>
+            <h2 className="text-base font-semibold text-[#F1F5F9]">Erase &amp; Restore</h2>
+            <p className="text-xs text-[#94A3B8] leading-relaxed">
+              Completely wipes internal storage, recreates APFS containers, and flashes a clean OS and firmware image. Requires explicit typed <span className="font-mono text-[#FCA5A5]">RESTORE</span> confirmation.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenEraseModal}
+            disabled={!bridgeConnected || !activeDevice || !selectedIpsw || isRestoreRunning}
+            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#FCA5A5] bg-[#EF4444]/15 hover:bg-[#EF4444]/25 border border-[#EF4444]/40 disabled:opacity-45 rounded-md transition-colors whitespace-nowrap"
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            Erase &amp; Restore Target
+          </button>
+        </div>
+      </section>
+
+      {/* Live 5-Stage Progress & Output Stream */}
+      <section className="bg-[#131922] border border-[#1E293B] rounded-lg overflow-hidden">
+        <div className="px-6 py-4 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2
+              className={`w-4 h-4 ${
+                activeJob?.status === 'completed'
+                  ? 'text-[#10B981]'
+                  : activeJob?.status === 'failed'
+                  ? 'text-[#EF4444]'
+                  : activeJob?.status === 'running'
+                  ? 'text-[#3B82F6]'
+                  : 'text-[#64748B]'
+              }`}
+            />
+            <h2 className="text-sm font-semibold text-[#F1F5F9]">
+              Live Execution Pipeline &amp; Output
+            </h2>
+          </div>
+          <span className="text-xs font-mono text-[#94A3B8] tabular-nums">
+            {activeJob
+              ? `${activeJob.mode.toUpperCase()} · ${activeJob.stage} · ${activeJob.progressPercent}% (${activeJob.toolUsed})`
+              : 'Idle — Every run automatically appends to the target ECID session log'}
+          </span>
+        </div>
+
+        <div className="p-6 space-y-5">
+          {/* 5-Stage Progress Bar */}
+          <div className="space-y-3">
+            <div className="w-full h-2 bg-[#0A0E14] border border-[#1E293B] rounded-full overflow-hidden">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  activeJob?.status === 'failed'
+                    ? 'bg-[#EF4444]'
+                    : activeJob?.status === 'completed'
+                    ? 'bg-[#10B981]'
+                    : 'bg-[#3B82F6]'
+                }`}
+                style={{ width: `${activeJob ? Math.max(3, activeJob.progressPercent) : 0}%` }}
+              />
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
+              {RESTORE_STAGES.map((stageName, idx) => {
+                const activeIdx = activeJob
+                  ? RESTORE_STAGES.findIndex((s) =>
+                      activeJob.stage.toLowerCase().includes(s.toLowerCase().split(' ')[0])
+                    )
+                  : -1;
+                const done = activeJob?.status === 'completed' || (activeIdx >= 0 && idx < activeIdx);
+                const current = activeJob?.status === 'running' && idx === activeIdx;
+                return (
+                  <div
+                    key={stageName}
+                    className={`px-3 py-2 rounded border ${
+                      done
+                        ? 'border-[#10B981]/40 bg-[#10B981]/10 text-[#34D399]'
+                        : current
+                        ? 'border-[#3B82F6]/50 bg-[#3B82F6]/12 text-[#93C5FD]'
+                        : 'border-[#1E293B] bg-[#0A0E14] text-[#64748B]'
+                    }`}
+                  >
+                    {idx + 1}. {stageName}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Live Output Log */}
+          <div className="bg-[#070A0F] border border-[#1E293B] rounded-md p-4 font-mono text-xs min-h-[220px] max-h-[340px] overflow-y-auto space-y-1">
+            {!activeJob || activeJob.logs.length === 0 ? (
+              <p className="text-[#64748B]">
+                Start Enter DFU, Revive Firmware, or Erase &amp; Restore above to stream real-time stage output here. Results (passed or failed) are automatically logged under the target&apos;s ECID session.
+              </p>
+            ) : (
+              activeJob.logs.map((line, idx) => (
+                <div key={idx} className="text-[#CBD5E1] break-words">
+                  {line}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

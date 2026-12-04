@@ -1,6 +1,12 @@
 """
 AppleDFU & Serial Workbench — Local macOS Hardware & USB Bridge
 Runs on http://127.0.0.1:8765 (FastAPI + WebSockets).
+Includes:
+- Live 1.5s USB device telemetry (cfgutil, irecovery, ideviceinfo, system_profiler)
+- Persistent per-ECID Session Engine & cumulative log files (./device_db/sessions/)
+- macOS Finder & Apple Configurator IPSW auto-discovery & cache puller
+- Automatic Apple API (api.ipsw.me/v4) firmware resolver & offline-first cache
+- One-click USB-C VDM DFU & 115200-baud UART / idevicesyslog streaming
 """
 
 from __future__ import annotations
@@ -41,11 +47,13 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 TOOLS_DIR = ROOT_DIR / "tools"
 IPSW_CACHE_DIR = ROOT_DIR / "ipsw_cache"
 DEVICE_DB_DIR = ROOT_DIR / "device_db"
+ECID_SESSIONS_DIR = DEVICE_DB_DIR / "sessions"
 DEVICE_DB_FILE = DEVICE_DB_DIR / "devices.json"
+SETTINGS_FILE = DEVICE_DB_DIR / "settings.json"
 IPSW_META_FILE = IPSW_CACHE_DIR / ".cache_index.json"
 SERIAL_LOGS_DIR = ROOT_DIR / "serial_logs"
 
-for _dir in (TOOLS_DIR, IPSW_CACHE_DIR, DEVICE_DB_DIR, SERIAL_LOGS_DIR):
+for _dir in (TOOLS_DIR, IPSW_CACHE_DIR, DEVICE_DB_DIR, ECID_SESSIONS_DIR, SERIAL_LOGS_DIR):
     _dir.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_ORIGINS = [
@@ -84,6 +92,44 @@ TAG_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 IS_MACOS = platform.system() == "Darwin"
+HOME_DIR = Path.home()
+
+# Standard macOS firmware cache directories used by Apple Configurator & Finder
+DEFAULT_MACOS_IPSW_SOURCES: list[dict[str, str]] = [
+    {
+        "id": "apple_configurator",
+        "label": "Apple Configurator Firmware Cache",
+        "path": str(
+            HOME_DIR
+            / "Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware"
+        ),
+    },
+    {
+        "id": "finder_mac",
+        "label": "Finder — Mac Software Updates",
+        "path": str(HOME_DIR / "Library/iTunes/Mac Software Updates"),
+    },
+    {
+        "id": "finder_iphone",
+        "label": "Finder — iPhone Software Updates",
+        "path": str(HOME_DIR / "Library/iTunes/iPhone Software Updates"),
+    },
+    {
+        "id": "finder_ipad",
+        "label": "Finder — iPad Software Updates",
+        "path": str(HOME_DIR / "Library/iTunes/iPad Software Updates"),
+    },
+    {
+        "id": "mobilesync_updates",
+        "label": "macOS MobileSync Software Updates",
+        "path": str(HOME_DIR / "Library/Application Support/MobileSync/Software Updates"),
+    },
+    {
+        "id": "user_downloads",
+        "label": "User Downloads Folder",
+        "path": str(HOME_DIR / "Downloads"),
+    },
+]
 
 
 # ------------------------------------------------------------------------------
@@ -116,6 +162,24 @@ class IpswDownloadRequest(BaseModel):
     buildId: str
     sha1: Optional[str] = None
     purgeOldBuilds: bool = True
+
+
+class IpswAutoResolveRequest(BaseModel):
+    identifier: str
+    autoDownload: bool = True
+    purgeOldBuilds: bool = True
+
+
+class IpswPullSystemRequest(BaseModel):
+    sourcePaths: Optional[list[str]] = None
+    mode: Literal["copy", "link"] = "copy"
+
+
+class ScanSettingsRequest(BaseModel):
+    customFolders: Optional[list[str]] = None
+    autoPullSystemIpsw: Optional[bool] = None
+    autoDownloadMissingIpsw: Optional[bool] = None
+    ecidLogMode: Optional[Literal["append", "new_file"]] = None
 
 
 class RestoreRequest(BaseModel):
@@ -151,7 +215,6 @@ def normalize_ecid(raw: Optional[str]) -> Optional[str]:
     cleaned = raw.strip()
     m = ECID_RE.match(cleaned)
     if not m:
-        # Handle purely decimal ECID values safely
         if cleaned.isdigit() and 4 <= len(cleaned) <= 24:
             return f"0x{int(cleaned):016X}"
         return None
@@ -165,11 +228,18 @@ def ecid_to_decimal(canonical_hex: str) -> str:
         return ""
 
 
+def ecid_slug(canonical_hex: str) -> str:
+    return canonical_hex.replace("0x", "").upper()
+
+
 def validate_safe_path(base_dir: Path, filename: str, allowed_suffix: str) -> Path:
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
         raise HTTPException(status_code=400, detail="Invalid filename.")
     if not SAFE_FILENAME_RE.match(filename) or not filename.lower().endswith(allowed_suffix):
-        raise HTTPException(status_code=400, detail=f"Filename must match safe characters and end with {allowed_suffix}.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Filename must match safe characters and end with {allowed_suffix}.",
+        )
     resolved_base = base_dir.resolve()
     resolved_target = (resolved_base / filename).resolve()
     if not str(resolved_target).startswith(str(resolved_base) + os.sep):
@@ -183,7 +253,10 @@ def validate_firmware_url(url: str) -> str:
         raise HTTPException(status_code=400, detail="Only HTTPS firmware URLs are permitted.")
     host = (parsed.hostname or "").lower()
     if host not in ALLOWED_FIRMWARE_HOSTS:
-        raise HTTPException(status_code=400, detail=f"Host '{host}' is not in the official Apple / IPSW.me allowlist.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Host '{host}' is not in the official Apple / IPSW.me allowlist.",
+        )
     return url.strip()
 
 
@@ -244,18 +317,95 @@ def load_json_file(target: Path) -> dict[str, Any]:
         return {}
 
 
+def load_settings() -> dict[str, Any]:
+    raw = load_json_file(SETTINGS_FILE)
+    return {
+        "customFolders": raw.get("customFolders") if isinstance(raw.get("customFolders"), list) else [],
+        "autoPullSystemIpsw": bool(raw.get("autoPullSystemIpsw", True)),
+        "autoDownloadMissingIpsw": bool(raw.get("autoDownloadMissingIpsw", True)),
+        "ecidLogMode": raw.get("ecidLogMode") if raw.get("ecidLogMode") in ("append", "new_file") else "append",
+    }
+
+
+def save_settings(settings: dict[str, Any]) -> None:
+    atomic_write_json(SETTINGS_FILE, settings)
+
+
 # ------------------------------------------------------------------------------
-# Persistent ECID-to-Serial, Repair Notes & Session History Store
+# Persistent Per-ECID Session & Repair Database
 # ------------------------------------------------------------------------------
 class DeviceDatabase:
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, sessions_dir: Path) -> None:
         self.db_path = db_path
+        self.sessions_dir = sessions_dir
         self._lock = asyncio.Lock()
         self._data: dict[str, dict[str, Any]] = load_json_file(db_path)
 
-    async def get_all(self) -> dict[str, dict[str, Any]]:
+    def _primary_log_filename(self, canonical_ecid: str) -> str:
+        return f"ECID_{ecid_slug(canonical_ecid)}.log"
+
+    def _list_ecid_log_files(self, canonical_ecid: str) -> list[dict[str, Any]]:
+        prefix = f"ECID_{ecid_slug(canonical_ecid)}"
+        files: list[dict[str, Any]] = []
+        for p in sorted(self.sessions_dir.glob(f"{prefix}*.log"), key=lambda x: x.stat().st_mtime, reverse=True):
+            st = p.stat()
+            files.append(
+                {
+                    "filename": p.name,
+                    "sizeBytes": st.st_size,
+                    "modifiedAt": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                }
+            )
+        return files
+
+    def _compute_session_stats(self, record: dict[str, Any]) -> dict[str, Any]:
+        history = record.get("history") or []
+        passed = sum(1 for h in history if h.get("status") == "success")
+        failed = sum(1 for h in history if h.get("status") == "error")
+        total = len(history)
+        last_status = "idle"
+        if history:
+            top = history[0].get("status")
+            last_status = "passed" if top == "success" else "failed" if top == "error" else "active"
+        log_files = self._list_ecid_log_files(record["ecid"])
+        active_log = record.get("activeSessionLogFile") or self._primary_log_filename(record["ecid"])
+        return {
+            "sessionCount": total,
+            "passedCount": passed,
+            "failedCount": failed,
+            "lastSessionStatus": last_status,
+            "activeSessionLogFile": active_log,
+            "sessionLogFiles": log_files,
+        }
+
+    def _decorate(self, record: dict[str, Any]) -> dict[str, Any]:
+        out = json.loads(json.dumps(record))
+        out.update(self._compute_session_stats(out))
+        return out
+
+    def _append_session_file_line(
+        self,
+        canonical_ecid: str,
+        filename: str,
+        action: str,
+        status: str,
+        summary: str,
+        details: Optional[list[str]] = None,
+    ) -> str:
+        target = validate_safe_path(self.sessions_dir, filename, ".log")
+        ts = utc_now_iso()
+        header = f"\n=== [{ts}] ECID={canonical_ecid} | ACTION={action.upper()} | RESULT={status.upper()} ===\n"
+        body = f"Summary: {summary}\n"
+        if details:
+            body += "\n".join(f"  {line}" for line in details[-60:]) + "\n"
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(header + body)
+        return target.name
+
+    async def get_all(self) -> list[dict[str, Any]]:
         async with self._lock:
-            return json.loads(json.dumps(self._data))
+            items = [self._decorate(r) for r in self._data.values()]
+            return sorted(items, key=lambda r: r.get("lastSeen", ""), reverse=True)
 
     async def get_record(self, ecid: str) -> Optional[dict[str, Any]]:
         canonical = normalize_ecid(ecid)
@@ -263,7 +413,42 @@ class DeviceDatabase:
             return None
         async with self._lock:
             rec = self._data.get(canonical)
-            return json.loads(json.dumps(rec)) if rec else None
+            return self._decorate(rec) if rec else None
+
+    async def create_new_session_file(self, ecid: str) -> dict[str, Any]:
+        canonical = normalize_ecid(ecid)
+        if not canonical:
+            raise HTTPException(status_code=400, detail="Invalid ECID format.")
+        ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        new_name = f"ECID_{ecid_slug(canonical)}_{ts_slug}.log"
+        target = validate_safe_path(self.sessions_dir, new_name, ".log")
+        with target.open("w", encoding="utf-8") as fh:
+            fh.write(f"=== New ECID Session Log Created: {utc_now_iso()} | ECID={canonical} ===\n")
+        async with self._lock:
+            rec = self._data.get(canonical)
+            if rec:
+                rec["activeSessionLogFile"] = new_name
+                self._data[canonical] = rec
+                atomic_write_json(self.db_path, self._data)
+                return self._decorate(rec)
+        return {"ecid": canonical, "activeSessionLogFile": new_name}
+
+    async def read_session_log(self, ecid: str, filename: Optional[str] = None) -> dict[str, Any]:
+        canonical = normalize_ecid(ecid)
+        if not canonical:
+            raise HTTPException(status_code=400, detail="Invalid ECID format.")
+        rec = await self.get_record(canonical)
+        target_name = filename or (rec.get("activeSessionLogFile") if rec else None) or self._primary_log_filename(canonical)
+        if not target_name.startswith(f"ECID_{ecid_slug(canonical)}"):
+            raise HTTPException(status_code=400, detail="Log file does not belong to this ECID.")
+        target = validate_safe_path(self.sessions_dir, target_name, ".log")
+        content = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
+        return {
+            "ecid": canonical,
+            "filename": target_name,
+            "content": content,
+            "files": self._list_ecid_log_files(canonical),
+        }
 
     async def upsert_seen_device(
         self,
@@ -293,11 +478,12 @@ class DeviceDatabase:
                 "firstSeen": existing.get("firstSeen") or now,
                 "lastSeen": now,
                 "repairNotes": existing.get("repairNotes") or "",
+                "activeSessionLogFile": existing.get("activeSessionLogFile") or self._primary_log_filename(canonical),
                 "history": existing.get("history") or [],
             }
             self._data[canonical] = record
             atomic_write_json(self.db_path, self._data)
-            return json.loads(json.dumps(record))
+            return self._decorate(record)
 
     async def update_manual_fields(
         self,
@@ -328,6 +514,7 @@ class DeviceDatabase:
                     "firstSeen": now,
                     "lastSeen": now,
                     "repairNotes": "",
+                    "activeSessionLogFile": self._primary_log_filename(canonical),
                     "history": [],
                 },
             )
@@ -340,7 +527,7 @@ class DeviceDatabase:
             existing["lastSeen"] = now
             self._data[canonical] = existing
             atomic_write_json(self.db_path, self._data)
-            return json.loads(json.dumps(existing))
+            return self._decorate(existing)
 
     async def append_history(
         self,
@@ -351,21 +538,14 @@ class DeviceDatabase:
         build_id: Optional[str] = None,
         ipsw_filename: Optional[str] = None,
         log_file: Optional[str] = None,
+        detail_lines: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         canonical = normalize_ecid(ecid)
         if not canonical:
             raise HTTPException(status_code=400, detail="Invalid ECID format.")
         now = utc_now_iso()
-        entry = {
-            "id": str(uuid.uuid4())[:8],
-            "timestamp": now,
-            "action": action,
-            "status": status,
-            "summary": summary,
-            "buildId": build_id,
-            "ipswFilename": ipsw_filename,
-            "logFile": log_file,
-        }
+        settings = load_settings()
+
         async with self._lock:
             existing = self._data.get(
                 canonical,
@@ -381,16 +561,50 @@ class DeviceDatabase:
                     "firstSeen": now,
                     "lastSeen": now,
                     "repairNotes": "",
+                    "activeSessionLogFile": self._primary_log_filename(canonical),
                     "history": [],
                 },
             )
+
             history = list(existing.get("history") or [])
+            attempt_number = len(history) + 1
+
+            # Choose cumulative per-ECID log file or create a fresh file per attempt based on user setting
+            if settings.get("ecidLogMode") == "new_file":
+                ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                session_log_name = f"ECID_{ecid_slug(canonical)}_try{attempt_number}_{ts_slug}.log"
+                existing["activeSessionLogFile"] = session_log_name
+            else:
+                session_log_name = existing.get("activeSessionLogFile") or self._primary_log_filename(canonical)
+                existing["activeSessionLogFile"] = session_log_name
+
+            self._append_session_file_line(
+                canonical_ecid=canonical,
+                filename=session_log_name,
+                action=f"{action} (#{attempt_number})",
+                status=status,
+                summary=summary,
+                details=detail_lines,
+            )
+
+            entry = {
+                "id": str(uuid.uuid4())[:8],
+                "attemptNumber": attempt_number,
+                "timestamp": now,
+                "action": action,
+                "status": status,
+                "summary": summary,
+                "buildId": build_id,
+                "ipswFilename": ipsw_filename,
+                "logFile": log_file or session_log_name,
+                "sessionLogFile": session_log_name,
+            }
             history.insert(0, entry)
-            existing["history"] = history[:100]
+            existing["history"] = history[:200]
             existing["lastSeen"] = now
             self._data[canonical] = existing
             atomic_write_json(self.db_path, self._data)
-            return json.loads(json.dumps(existing))
+            return self._decorate(existing)
 
 
 # ------------------------------------------------------------------------------
@@ -446,7 +660,9 @@ async def run_cmd(args: list[str], timeout: float = 10.0) -> tuple[int, str, str
         return 1, "", str(exc)
 
 
-async def run_macvdmtool(subcommand: Literal["dfu", "serial", "reboot_serial"], use_elevation: bool = True) -> tuple[int, str, str]:
+async def run_macvdmtool(
+    subcommand: Literal["dfu", "serial", "reboot_serial"], use_elevation: bool = True
+) -> tuple[int, str, str]:
     binary = resolve_tool_binary("macvdmtool")
     if not binary:
         return 127, "", "macvdmtool binary not found in ./tools/macvdmtool. Run ./setup_and_run.sh on Apple Silicon macOS."
@@ -464,7 +680,6 @@ async def run_macvdmtool(subcommand: Literal["dfu", "serial", "reboot_serial"], 
     if rc == 0 or not use_elevation or not IS_MACOS:
         return rc, out, err
 
-    # If root privileges are required for Apple Silicon HPM USB-PD VDM access, elevate cleanly via osascript
     needs_root = any(
         hint in (err + out).lower()
         for hint in ("permission", "root", "privilege", "open", "eperm", "access denied", "failed to open")
@@ -475,15 +690,15 @@ async def run_macvdmtool(subcommand: Literal["dfu", "serial", "reboot_serial"], 
     safe_bin = str(Path(binary).resolve())
     quoted_sub = " ".join(cmd_args)
     applescript = (
-        f'on run argv\n'
+        f"on run argv\n"
         f'  do shell script (quoted form of item 1 of argv) & " {quoted_sub}" with administrator privileges\n'
-        f'end run'
+        f"end run"
     )
     return await run_cmd(["/usr/bin/osascript", "-e", applescript, "--", safe_bin], timeout=60.0)
 
 
 # ------------------------------------------------------------------------------
-# Native macOS USB & Device Discovery (system_profiler + irecovery + ideviceinfo + cfgutil)
+# Native macOS USB & Device Discovery
 # ------------------------------------------------------------------------------
 APPLE_MODEL_MAP = {
     "Mac14,2": "MacBook Air 13\" (M2, 2022)",
@@ -524,7 +739,6 @@ async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
     discovered: dict[str, dict[str, Any]] = {}
     now = utc_now_iso()
 
-    # 1) cfgutil --format JSON list (best for Apple Silicon / T2 Macs in DFU/Recovery/Normal)
     cfgutil_bin = resolve_tool_binary("cfgutil")
     if cfgutil_bin:
         rc, out, _ = await run_cmd([cfgutil_bin, "--format", "JSON", "list"], timeout=5.0)
@@ -558,7 +772,6 @@ async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
             except Exception:
                 pass
 
-    # 2) irecovery -q (DFU / Recovery BootROM query)
     irecovery_bin = resolve_tool_binary("irecovery")
     if irecovery_bin:
         rc, out, _ = await run_cmd([irecovery_bin, "-q"], timeout=4.0)
@@ -590,7 +803,6 @@ async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
                     "lastSyncedAt": now,
                 }
 
-    # 3) ideviceinfo (Normal mode iOS / iPadOS / T2 BridgeOS)
     idevice_id_bin = resolve_tool_binary("idevice_id")
     ideviceinfo_bin = resolve_tool_binary("ideviceinfo")
     if idevice_id_bin and ideviceinfo_bin:
@@ -628,7 +840,6 @@ async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
                     "lastSyncedAt": now,
                 }
 
-    # 4) system_profiler SPUSBDataType -json (catches Apple Mobile Device DFU/Recovery 0x1227/0x1281 even without irecovery)
     if IS_MACOS:
         rc, out, _ = await run_cmd(["/usr/sbin/system_profiler", "SPUSBDataType", "-json"], timeout=6.0)
         if rc == 0 and out.strip():
@@ -670,7 +881,6 @@ async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
             except Exception:
                 pass
 
-    # Merge with persistent ECID-to-Serial database so DFU mode resolves cached serial & notes
     enriched: list[dict[str, Any]] = []
     for ecid, dev in discovered.items():
         live_serial = dev["serialNumber"] if dev["serialSource"] == "live" and dev["serialNumber"] else None
@@ -690,31 +900,38 @@ async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
             dev["productType"] = record["productType"]
             dev["modelName"] = record.get("modelName") or dev["modelName"]
         dev["repairNotes"] = record.get("repairNotes", "")
-        dev["historyCount"] = len(record.get("history", []))
         dev["history"] = record.get("history", [])
+        dev["historyCount"] = len(dev["history"])
+        dev["sessionCount"] = record.get("sessionCount", 0)
+        dev["passedCount"] = record.get("passedCount", 0)
+        dev["failedCount"] = record.get("failedCount", 0)
+        dev["lastSessionStatus"] = record.get("lastSessionStatus", "idle")
+        dev["activeSessionLogFile"] = record.get("activeSessionLogFile", "")
+        dev["sessionLogFiles"] = record.get("sessionLogFiles", [])
         enriched.append(dev)
 
     return enriched
 
 
 # ------------------------------------------------------------------------------
-# IPSW Local Cache Indexing & Inspection
+# IPSW Local Cache & macOS System Hard-Drive Auto-Discovery (Finder / Configurator)
 # ------------------------------------------------------------------------------
-def inspect_ipsw_archive(path: Path) -> dict[str, Any]:
+def inspect_ipsw_archive(path: Path, source_label: str = "Local Cache") -> dict[str, Any]:
+    st = path.stat()
     meta: dict[str, Any] = {
         "filename": path.name,
         "identifier": "UniversalMac",
         "supportedDevices": [],
         "version": "Unknown",
         "buildId": "Unknown",
-        "sizeBytes": path.stat().st_size,
+        "sizeBytes": st.st_size,
         "sha1": "",
         "verified": False,
-        "downloadedAt": datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat(),
+        "downloadedAt": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
         "localPath": str(path),
+        "source": source_label,
     }
 
-    # Parse BuildManifest.plist inside IPSW zip if present
     try:
         with zipfile.ZipFile(path, "r") as zf:
             if "BuildManifest.plist" in zf.namelist():
@@ -724,11 +941,10 @@ def inspect_ipsw_archive(path: Path) -> dict[str, Any]:
                     meta["buildId"] = str(plist_data.get("ProductBuildVersion") or meta["buildId"])
                     supported = plist_data.get("SupportedProductTypes") or []
                     if isinstance(supported, list) and supported:
-                        meta["supportedDevices"] = [str(s) for s in supported[:16]]
+                        meta["supportedDevices"] = [str(s) for s in supported[:24]]
                         meta["identifier"] = str(supported[0])
                     meta["verified"] = True
     except Exception:
-        # Fallback: extract version/build from standard Apple IPSW filename format
         m = re.search(r"([A-Za-z0-9,]+)_([0-9.]+)_([0-9A-Za-z]+)_Restore\.ipsw$", path.name)
         if m:
             meta["identifier"] = m.group(1)
@@ -749,8 +965,9 @@ def load_ipsw_cache_list() -> list[dict[str, Any]]:
         if isinstance(cached, dict) and cached.get("sizeBytes") == stat.st_size:
             entry = dict(cached)
             entry["localPath"] = str(path)
+            entry.setdefault("source", "Local Cache")
         else:
-            entry = inspect_ipsw_archive(path)
+            entry = inspect_ipsw_archive(path, source_label="Local Cache")
         updated_index[path.name] = entry
         entries.append(entry)
 
@@ -758,6 +975,147 @@ def load_ipsw_cache_list() -> list[dict[str, Any]]:
         atomic_write_json(IPSW_META_FILE, updated_index)
 
     return entries
+
+
+def get_configured_scan_sources() -> list[dict[str, str]]:
+    settings = load_settings()
+    sources = list(DEFAULT_MACOS_IPSW_SOURCES)
+    seen_paths = {s["path"] for s in sources}
+    for idx, custom in enumerate(settings.get("customFolders", [])):
+        expanded = str(Path(custom).expanduser())
+        if expanded and expanded not in seen_paths:
+            sources.append(
+                {
+                    "id": f"custom_{idx}",
+                    "label": f"Custom Folder ({Path(expanded).name or expanded})",
+                    "path": expanded,
+                }
+            )
+            seen_paths.add(expanded)
+    return sources
+
+
+def scan_macos_system_ipsws() -> dict[str, Any]:
+    sources = get_configured_scan_sources()
+    existing_cached = {p.name: p.stat().st_size for p in IPSW_CACHE_DIR.glob("*.ipsw")}
+    folders_report: list[dict[str, Any]] = []
+    discovered_files: list[dict[str, Any]] = []
+    seen_realpaths: set[str] = set()
+
+    for src in sources:
+        folder = Path(src["path"]).expanduser()
+        exists = folder.exists() and folder.is_dir()
+        readable = False
+        found_count = 0
+        error_msg: Optional[str] = None
+
+        if exists:
+            try:
+                os.listdir(folder)
+                readable = True
+                # Scan up to 2 directory levels deep (Apple Configurator nests UUID subdirs)
+                candidates = list(folder.glob("*.ipsw")) + list(folder.glob("*/*.ipsw"))
+                for fp in candidates:
+                    if not fp.is_file():
+                        continue
+                    real = str(fp.resolve())
+                    if real in seen_realpaths or real.startswith(str(IPSW_CACHE_DIR.resolve()) + os.sep):
+                        continue
+                    seen_realpaths.add(real)
+                    found_count += 1
+                    meta = inspect_ipsw_archive(fp, source_label=src["label"])
+                    meta["alreadyInCache"] = fp.name in existing_cached and existing_cached[fp.name] == meta["sizeBytes"]
+                    meta["sourceId"] = src["id"]
+                    meta["sourcePath"] = real
+                    discovered_files.append(meta)
+            except PermissionError:
+                error_msg = "macOS permission required (grant Terminal/Python Full Disk Access or Folder access in System Settings -> Privacy & Security)"
+            except Exception as exc:
+                error_msg = str(exc)
+
+        folders_report.append(
+            {
+                "id": src["id"],
+                "label": src["label"],
+                "path": str(folder),
+                "exists": exists,
+                "readable": readable,
+                "foundCount": found_count,
+                "error": error_msg,
+            }
+        )
+
+    return {
+        "folders": folders_report,
+        "discovered": discovered_files,
+        "settings": load_settings(),
+        "timestamp": utc_now_iso(),
+    }
+
+
+def pull_system_ipsw_files(source_paths: Optional[list[str]] = None, mode: Literal["copy", "link"] = "copy") -> dict[str, Any]:
+    scan = scan_macos_system_ipsws()
+    allowed_discovered = {item["sourcePath"]: item for item in scan["discovered"]}
+    targets = (
+        [allowed_discovered[p] for p in source_paths if p in allowed_discovered]
+        if source_paths
+        else list(allowed_discovered.values())
+    )
+
+    pulled: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+    index = load_json_file(IPSW_META_FILE)
+
+    for item in targets:
+        src_path = Path(item["sourcePath"])
+        raw_name = re.sub(r"[^A-Za-z0-9._-]", "_", src_path.name)
+        if not raw_name.lower().endswith(".ipsw"):
+            continue
+        try:
+            dest_path = validate_safe_path(IPSW_CACHE_DIR, raw_name, ".ipsw")
+            if dest_path.exists() and dest_path.stat().st_size == src_path.stat().st_size:
+                skipped.append(raw_name)
+                continue
+
+            if mode == "link":
+                try:
+                    os.link(src_path, dest_path)
+                except OSError:
+                    shutil.copy2(src_path, dest_path)
+            else:
+                shutil.copy2(src_path, dest_path)
+
+            entry = inspect_ipsw_archive(dest_path, source_label=f"Pulled from {item['source']}")
+            index[dest_path.name] = entry
+            pulled.append(entry)
+        except Exception as exc:
+            errors.append(f"{src_path.name}: {exc}")
+
+    if pulled:
+        atomic_write_json(IPSW_META_FILE, index)
+
+    return {
+        "ok": True,
+        "pulledCount": len(pulled),
+        "skippedCount": len(skipped),
+        "pulled": pulled,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+def match_ipsw_for_identifier(files: list[dict[str, Any]], identifier: Optional[str]) -> list[dict[str, Any]]:
+    if not identifier:
+        return files
+    return [
+        f
+        for f in files
+        if f.get("identifier") == identifier
+        or f.get("identifier") == "UniversalMac"
+        or identifier in (f.get("supportedDevices") or [])
+        or ("Mac" in identifier and "UniversalMac" in f.get("filename", ""))
+    ]
 
 
 # ------------------------------------------------------------------------------
@@ -811,7 +1169,7 @@ DEMO_SERIAL_LINES = [
 # ------------------------------------------------------------------------------
 # Application State & FastAPI Instance
 # ------------------------------------------------------------------------------
-app = FastAPI(title="AppleDFU & Serial Workbench Bridge", version="1.0.0")
+app = FastAPI(title="AppleDFU & Serial Workbench Bridge", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -821,7 +1179,7 @@ app.add_middleware(
 )
 
 hub = ChannelHub()
-device_db = DeviceDatabase(DEVICE_DB_FILE)
+device_db = DeviceDatabase(DEVICE_DB_FILE, ECID_SESSIONS_DIR)
 
 state: dict[str, Any] = {
     "demo_mode": not IS_MACOS,
@@ -913,6 +1271,12 @@ async def get_current_devices() -> list[dict[str, Any]]:
             copy_dev["repairNotes"] = rec.get("repairNotes", "")
             copy_dev["history"] = rec.get("history", [])
             copy_dev["historyCount"] = len(copy_dev["history"])
+            copy_dev["sessionCount"] = rec.get("sessionCount", 0)
+            copy_dev["passedCount"] = rec.get("passedCount", 0)
+            copy_dev["failedCount"] = rec.get("failedCount", 0)
+            copy_dev["lastSessionStatus"] = rec.get("lastSessionStatus", "idle")
+            copy_dev["activeSessionLogFile"] = rec.get("activeSessionLogFile", "")
+            copy_dev["sessionLogFiles"] = rec.get("sessionLogFiles", [])
             enriched.append(copy_dev)
         state["devices"] = enriched
         return enriched
@@ -943,9 +1307,20 @@ async def telemetry_poller_loop() -> None:
         await asyncio.sleep(1.5)
 
 
+async def auto_pull_on_startup() -> None:
+    try:
+        settings = load_settings()
+        if settings.get("autoPullSystemIpsw", True):
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, pull_system_ipsw_files, None, "link")
+    except Exception:
+        pass
+
+
 @app.on_event("startup")
 async def on_startup() -> None:
     state["poller_task"] = asyncio.create_task(telemetry_poller_loop())
+    asyncio.create_task(auto_pull_on_startup())
 
 
 @app.on_event("shutdown")
@@ -956,7 +1331,7 @@ async def on_shutdown() -> None:
 
 
 # ------------------------------------------------------------------------------
-# Health & Demo Mode Endpoints
+# Health & Settings Endpoints
 # ------------------------------------------------------------------------------
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
@@ -971,16 +1346,20 @@ async def health() -> dict[str, Any]:
     }
     return {
         "status": "ok",
-        "version": "1.0.0",
+        "version": "2.0.0",
+        "hostName": platform.node() or "Local Mac Host",
         "platform": platform.system(),
+        "osRelease": platform.mac_ver()[0] if IS_MACOS else platform.release(),
         "arch": platform.machine(),
         "demoMode": state["demo_mode"],
         "tools": tools,
         "paths": {
             "ipswCache": str(IPSW_CACHE_DIR),
             "deviceDb": str(DEVICE_DB_FILE),
+            "ecidSessions": str(ECID_SESSIONS_DIR),
             "serialLogs": str(SERIAL_LOGS_DIR),
         },
+        "settings": load_settings(),
         "serialActive": state["serial_active"],
         "serialPort": state["serial_port"],
         "timestamp": utc_now_iso(),
@@ -994,8 +1373,32 @@ async def toggle_demo(req: DemoToggleRequest) -> dict[str, Any]:
     return {"demoMode": state["demo_mode"], "devices": devices}
 
 
+@app.post("/api/settings")
+async def update_settings(req: ScanSettingsRequest) -> dict[str, Any]:
+    current = load_settings()
+    if req.customFolders is not None:
+        cleaned: list[str] = []
+        for raw_dir in req.customFolders[:12]:
+            d = raw_dir.strip()
+            if not d:
+                continue
+            p = Path(d).expanduser().resolve()
+            if str(p) in ("/", "/System", "/usr", "/bin", "/sbin"):
+                raise HTTPException(status_code=400, detail=f"Refusing broad system root path: {d}")
+            cleaned.append(str(p))
+        current["customFolders"] = cleaned
+    if req.autoPullSystemIpsw is not None:
+        current["autoPullSystemIpsw"] = req.autoPullSystemIpsw
+    if req.autoDownloadMissingIpsw is not None:
+        current["autoDownloadMissingIpsw"] = req.autoDownloadMissingIpsw
+    if req.ecidLogMode is not None:
+        current["ecidLogMode"] = req.ecidLogMode
+    save_settings(current)
+    return {"ok": True, "settings": current}
+
+
 # ------------------------------------------------------------------------------
-# Device Telemetry & Persistent ECID Database Endpoints
+# Device Telemetry & Persistent Per-ECID Session Endpoints
 # ------------------------------------------------------------------------------
 @app.get("/api/devices")
 async def list_devices() -> dict[str, Any]:
@@ -1009,8 +1412,7 @@ async def list_devices() -> dict[str, Any]:
 
 @app.get("/api/device-db")
 async def get_device_db() -> dict[str, Any]:
-    records = await device_db.get_all()
-    items = sorted(records.values(), key=lambda r: r.get("lastSeen", ""), reverse=True)
+    items = await device_db.get_all()
     return {"records": items, "count": len(items)}
 
 
@@ -1039,6 +1441,32 @@ async def add_device_history_entry(ecid: str, req: HistoryNoteRequest) -> dict[s
     return {"record": record}
 
 
+@app.get("/api/device-db/{ecid}/log")
+async def get_ecid_session_log(ecid: str, filename: Optional[str] = Query(default=None)) -> dict[str, Any]:
+    return await device_db.read_session_log(ecid, filename)
+
+
+@app.get("/api/device-db/{ecid}/log/download")
+async def download_ecid_session_log(ecid: str, filename: Optional[str] = Query(default=None)) -> FileResponse:
+    canonical = normalize_ecid(ecid)
+    if not canonical:
+        raise HTTPException(status_code=400, detail="Invalid ECID format.")
+    rec = await device_db.get_record(canonical)
+    target_name = filename or (rec.get("activeSessionLogFile") if rec else None) or f"ECID_{ecid_slug(canonical)}.log"
+    if not target_name.startswith(f"ECID_{ecid_slug(canonical)}"):
+        raise HTTPException(status_code=400, detail="Log file does not belong to this ECID.")
+    target = validate_safe_path(ECID_SESSIONS_DIR, target_name, ".log")
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Session log file not found for this ECID yet.")
+    return FileResponse(path=str(target), filename=target.name, media_type="text/plain")
+
+
+@app.post("/api/device-db/{ecid}/new-session-file")
+async def create_new_ecid_session_file(ecid: str) -> dict[str, Any]:
+    record = await device_db.create_new_session_file(ecid)
+    return {"ok": True, "record": record}
+
+
 # ------------------------------------------------------------------------------
 # One-Click USB-C DFU Mode Trigger (macvdmtool)
 # ------------------------------------------------------------------------------
@@ -1057,12 +1485,28 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
         "logs": [],
     }
 
-    await emit_job_log(job_id, "Sending USB-PD VDM", 15, "Triggering USB-C PD VDM DFU sequence via macvdmtool...", "running", canonical_ecid, "dfu")
+    await emit_job_log(
+        job_id,
+        "Sending USB-PD VDM",
+        15,
+        "Triggering USB-C PD VDM DFU sequence via macvdmtool...",
+        "running",
+        canonical_ecid,
+        "dfu",
+    )
 
     if state["demo_mode"]:
         await asyncio.sleep(0.5)
-        await emit_job_log(job_id, "Negotiating HPM VDM", 50, "macvdmtool: Entering DFU mode via Apple Vendor Defined Message (0x05AC)...", "running", canonical_ecid, "dfu")
-        await asyncio.sleep(0.6)
+        await emit_job_log(
+            job_id,
+            "Negotiating HPM VDM",
+            55,
+            "macvdmtool: Entering DFU mode via Apple Vendor Defined Message (0x05AC)...",
+            "running",
+            canonical_ecid,
+            "dfu",
+        )
+        await asyncio.sleep(0.5)
         target_ecid = canonical_ecid
         for dev in state["demo_devices"]:
             if not target_ecid or dev["ecid"] == target_ecid:
@@ -1070,25 +1514,56 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
                 dev["serialSource"] = "cached"
                 target_ecid = dev["ecid"]
                 break
+        await emit_job_log(
+            job_id,
+            "DFU Verified (0x1227)",
+            100,
+            "USB target re-enumerated as Apple Mobile Device (DFU Mode / 0x1227).",
+            "completed",
+            target_ecid,
+            "dfu",
+        )
         if target_ecid:
             await device_db.append_history(
                 ecid=target_ecid,
                 action="dfu",
                 status="success",
                 summary="Triggered DFU Mode via USB-C PD VDM (0x1227 verified)",
+                detail_lines=state["active_job"]["logs"],
             )
-        await emit_job_log(job_id, "DFU Verified (0x1227)", 100, "USB target re-enumerated as Apple Mobile Device (DFU Mode / 0x1227).", "completed", target_ecid, "dfu")
         return {"ok": True, "jobId": job_id, "verifiedDfu": True, "logs": state["active_job"]["logs"]}
 
     rc, out, err = await run_macvdmtool("dfu", use_elevation=req.useElevation)
     combined = (out + "\n" + err).strip()
     if rc != 0:
-        await emit_job_log(job_id, "VDM Trigger Failed", 100, combined or f"macvdmtool exited with code {rc}", "failed", canonical_ecid, "dfu")
+        await emit_job_log(
+            job_id,
+            "VDM Trigger Failed",
+            100,
+            combined or f"macvdmtool exited with code {rc}",
+            "failed",
+            canonical_ecid,
+            "dfu",
+        )
         if canonical_ecid:
-            await device_db.append_history(canonical_ecid, "dfu", "error", f"USB-C DFU trigger failed (rc={rc})")
+            await device_db.append_history(
+                canonical_ecid,
+                "dfu",
+                "error",
+                f"USB-C DFU trigger failed (rc={rc})",
+                detail_lines=state["active_job"]["logs"],
+            )
         raise HTTPException(status_code=500, detail=combined or f"macvdmtool failed with exit code {rc}")
 
-    await emit_job_log(job_id, "Verifying USB 0x1227", 65, combined or "VDM sent. Waiting for USB re-enumeration into DFU (0x1227)...", "running", canonical_ecid, "dfu")
+    await emit_job_log(
+        job_id,
+        "Verifying USB 0x1227",
+        65,
+        combined or "VDM sent. Waiting for USB re-enumeration into DFU (0x1227)...",
+        "running",
+        canonical_ecid,
+        "dfu",
+    )
 
     verified = False
     for _ in range(10):
@@ -1102,104 +1577,102 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
             break
 
     if verified:
+        await emit_job_log(
+            job_id,
+            "DFU Verified (0x1227)",
+            100,
+            "Target confirmed in Apple Mobile Device (DFU Mode / 0x1227).",
+            "completed",
+            canonical_ecid,
+            "dfu",
+        )
         if canonical_ecid:
-            await device_db.append_history(canonical_ecid, "dfu", "success", "Entered DFU Mode via USB-C VDM (0x1227 confirmed)")
-        await emit_job_log(job_id, "DFU Verified (0x1227)", 100, "Target confirmed in Apple Mobile Device (DFU Mode / 0x1227).", "completed", canonical_ecid, "dfu")
+            await device_db.append_history(
+                canonical_ecid,
+                "dfu",
+                "success",
+                "Entered DFU Mode via USB-C VDM (0x1227 confirmed)",
+                detail_lines=state["active_job"]["logs"],
+            )
     else:
-        await emit_job_log(job_id, "VDM Sent — Awaiting DFU", 90, "VDM command completed, but 0x1227 was not yet seen. Verify cable is plugged into the designated DFU port.", "completed", canonical_ecid, "dfu")
+        await emit_job_log(
+            job_id,
+            "VDM Sent — Awaiting DFU",
+            90,
+            "VDM command completed, but 0x1227 was not yet seen. Verify cable is plugged into the designated DFU port.",
+            "failed",
+            canonical_ecid,
+            "dfu",
+        )
+        if canonical_ecid:
+            await device_db.append_history(
+                canonical_ecid,
+                "dfu",
+                "error",
+                "USB-C VDM sent but DFU 0x1227 did not enumerate within 10s",
+                detail_lines=state["active_job"]["logs"],
+            )
 
     return {"ok": True, "jobId": job_id, "verifiedDfu": verified, "logs": state["active_job"]["logs"]}
 
 
 # ------------------------------------------------------------------------------
-# Local IPSW Cache & Online Apple Firmware Catalog Manager
+# Local IPSW Cache, System Hard-Drive Auto-Discovery & Apple API Resolver
 # ------------------------------------------------------------------------------
-@app.get("/api/ipsw/status")
-async def ipsw_status(
-    identifier: Optional[str] = Query(default=None),
-    check_online: bool = Query(default=False),
-) -> dict[str, Any]:
-    if identifier and not IDENTIFIER_RE.match(identifier):
-        raise HTTPException(status_code=400, detail="Invalid Apple device identifier.")
-
-    cached_files = load_ipsw_cache_list()
-    matching_cached = [
-        f
-        for f in cached_files
-        if not identifier
-        or f["identifier"] == identifier
-        or f["identifier"] == "UniversalMac"
-        or identifier in (f.get("supportedDevices") or [])
-        or ("Mac" in identifier and "UniversalMac" in f["filename"])
-    ]
-
-    remote_latest: Optional[dict[str, Any]] = None
-    update_status: Literal["offline_cached", "up_to_date", "update_available", "no_local_cache"] = (
-        "offline_cached" if matching_cached else "no_local_cache"
-    )
-    online_error: Optional[str] = None
-
-    if check_online and identifier:
-        lookup_id = identifier
-        url = f"https://api.ipsw.me/v4/device/{lookup_id}?type=ipsw"
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        firmwares = [fw for fw in data.get("firmwares", []) if fw.get("signed")]
-                        if firmwares:
-                            latest = firmwares[0]
-                            remote_latest = {
-                                "identifier": lookup_id,
-                                "version": str(latest.get("version", "")),
-                                "buildId": str(latest.get("buildid", "")),
-                                "url": str(latest.get("url", "")),
-                                "sha1": str(latest.get("sha1sum", "")),
-                                "sizeBytes": int(latest.get("filesize", 0)),
-                                "releaseDate": str(latest.get("releasedate", "")),
-                                "signed": True,
-                            }
-                            has_same_build = any(c.get("buildId") == remote_latest["buildId"] for c in cached_files)
-                            update_status = "up_to_date" if has_same_build else "update_available"
-                    else:
-                        online_error = f"ipsw.me returned HTTP {resp.status} for {lookup_id}"
-        except Exception as exc:
-            online_error = f"Offline or unreachable: {exc}"
-
-    return {
-        "cacheDir": str(IPSW_CACHE_DIR),
-        "files": cached_files,
-        "matchingFiles": matching_cached,
-        "remoteLatest": remote_latest,
-        "updateStatus": update_status,
-        "onlineError": online_error,
-        "timestamp": utc_now_iso(),
-    }
+async def fetch_apple_latest_firmware(identifier: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    url = f"https://api.ipsw.me/v4/device/{identifier}?type=ipsw"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return None, f"ipsw.me returned HTTP {resp.status} for {identifier}"
+                data = await resp.json()
+                firmwares = [fw for fw in data.get("firmwares", []) if fw.get("signed")]
+                if not firmwares:
+                    return None, f"No signed IPSW returned by Apple catalog for {identifier}"
+                latest = firmwares[0]
+                return (
+                    {
+                        "identifier": identifier,
+                        "version": str(latest.get("version", "")),
+                        "buildId": str(latest.get("buildid", "")),
+                        "url": str(latest.get("url", "")),
+                        "sha1": str(latest.get("sha1sum", "")),
+                        "sizeBytes": int(latest.get("filesize", 0)),
+                        "releaseDate": str(latest.get("releasedate", "")),
+                        "signed": True,
+                    },
+                    None,
+                )
+    except Exception as exc:
+        return None, f"Offline or unreachable: {exc}"
 
 
-@app.post("/api/ipsw/download")
-async def download_ipsw(req: IpswDownloadRequest) -> dict[str, Any]:
-    if not IDENTIFIER_RE.match(req.identifier):
-        raise HTTPException(status_code=400, detail="Invalid device identifier.")
-    validated_url = validate_firmware_url(req.url)
-
+def start_ipsw_download_task(
+    identifier: str,
+    url: str,
+    version: str,
+    build_id: str,
+    sha1_expected: Optional[str],
+    purge_old_builds: bool,
+) -> tuple[str, str]:
+    validated_url = validate_firmware_url(url)
     parsed_name = Path(urlparse(validated_url).path).name
     if not parsed_name.endswith(".ipsw") or not SAFE_FILENAME_RE.match(parsed_name):
-        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", req.identifier)
-        safe_ver = re.sub(r"[^A-Za-z0-9._-]", "_", req.version)
-        safe_bld = re.sub(r"[^A-Za-z0-9._-]", "_", req.buildId)
+        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", identifier)
+        safe_ver = re.sub(r"[^A-Za-z0-9._-]", "_", version)
+        safe_bld = re.sub(r"[^A-Za-z0-9._-]", "_", build_id)
         parsed_name = f"{safe_id}_{safe_ver}_{safe_bld}_Restore.ipsw"
 
     dest_path = validate_safe_path(IPSW_CACHE_DIR, parsed_name, ".ipsw")
     job_id = f"dl-{str(uuid.uuid4())[:8]}"
     state["active_job"] = {
         "jobId": job_id,
-        "ecid": req.identifier,
+        "ecid": identifier,
         "mode": "download",
         "stage": "Downloading IPSW",
         "progressPercent": 0,
-        "toolUsed": "aiohttp",
+        "toolUsed": "Apple CDN",
         "status": "running",
         "logs": [],
     }
@@ -1208,7 +1681,15 @@ async def download_ipsw(req: IpswDownloadRequest) -> dict[str, Any]:
         tmp_path = dest_path.with_suffix(".ipsw.part")
         sha1 = hashlib.sha1()
         try:
-            await emit_job_log(job_id, "Connecting to Apple CDN", 2, f"Downloading {parsed_name} ({req.version} / {req.buildId})...", "running", req.identifier, "download")
+            await emit_job_log(
+                job_id,
+                "Connecting to Apple CDN",
+                2,
+                f"Downloading {parsed_name} ({version} / {build_id})...",
+                "running",
+                identifier,
+                "download",
+            )
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=60)) as session:
                 async with session.get(validated_url) as resp:
                     if resp.status != 200:
@@ -1233,30 +1714,30 @@ async def download_ipsw(req: IpswDownloadRequest) -> dict[str, Any]:
                                         pct,
                                         f"Cached {gb_done:.2f} GB / {gb_tot:.2f} GB ({pct}%)",
                                         "running",
-                                        req.identifier,
+                                        identifier,
                                         "download",
                                     )
             computed_sha1 = sha1.hexdigest().lower()
             verified = True
-            if req.sha1 and req.sha1.strip().lower() != computed_sha1:
+            if sha1_expected and sha1_expected.strip().lower() != computed_sha1:
                 verified = False
-                raise RuntimeError(f"SHA1 mismatch: expected {req.sha1}, got {computed_sha1}")
+                raise RuntimeError(f"SHA1 mismatch: expected {sha1_expected}, got {computed_sha1}")
 
             os.replace(tmp_path, dest_path)
 
-            if req.purgeOldBuilds:
+            if purge_old_builds:
                 for old_file in IPSW_CACHE_DIR.glob("*.ipsw"):
-                    if old_file.name != dest_path.name and req.identifier.split(",")[0] in old_file.name:
+                    if old_file.name != dest_path.name and identifier.split(",")[0] in old_file.name:
                         try:
                             old_file.unlink()
                         except Exception:
                             pass
 
             index = load_json_file(IPSW_META_FILE)
-            entry = inspect_ipsw_archive(dest_path)
-            entry["identifier"] = req.identifier
-            entry["version"] = req.version
-            entry["buildId"] = req.buildId
+            entry = inspect_ipsw_archive(dest_path, source_label="Apple API Download")
+            entry["identifier"] = identifier
+            entry["version"] = version
+            entry["buildId"] = build_id
             entry["sha1"] = computed_sha1
             entry["verified"] = verified
             index[dest_path.name] = entry
@@ -1268,15 +1749,149 @@ async def download_ipsw(req: IpswDownloadRequest) -> dict[str, Any]:
                 100,
                 f"IPSW saved offline at ./ipsw_cache/{dest_path.name} (SHA1 verified).",
                 "completed",
-                req.identifier,
+                identifier,
                 "download",
             )
         except Exception as exc:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
-            await emit_job_log(job_id, "Download Failed", 100, f"IPSW download failed: {exc}", "failed", req.identifier, "download")
+            await emit_job_log(
+                job_id,
+                "Download Failed",
+                100,
+                f"IPSW download failed: {exc}",
+                "failed",
+                identifier,
+                "download",
+            )
 
     asyncio.create_task(_run_download())
+    return job_id, parsed_name
+
+
+@app.get("/api/ipsw/status")
+async def ipsw_status(
+    identifier: Optional[str] = Query(default=None),
+    check_online: bool = Query(default=False),
+) -> dict[str, Any]:
+    if identifier and not IDENTIFIER_RE.match(identifier):
+        raise HTTPException(status_code=400, detail="Invalid Apple device identifier.")
+
+    cached_files = load_ipsw_cache_list()
+    matching_cached = match_ipsw_for_identifier(cached_files, identifier)
+
+    remote_latest: Optional[dict[str, Any]] = None
+    update_status: Literal["offline_cached", "up_to_date", "update_available", "no_local_cache"] = (
+        "offline_cached" if matching_cached else "no_local_cache"
+    )
+    online_error: Optional[str] = None
+
+    if check_online and identifier:
+        remote_latest, online_error = await fetch_apple_latest_firmware(identifier)
+        if remote_latest:
+            has_same_build = any(c.get("buildId") == remote_latest["buildId"] for c in cached_files)
+            update_status = "up_to_date" if has_same_build else "update_available"
+
+    return {
+        "cacheDir": str(IPSW_CACHE_DIR),
+        "files": cached_files,
+        "matchingFiles": matching_cached,
+        "remoteLatest": remote_latest,
+        "updateStatus": update_status,
+        "onlineError": online_error,
+        "timestamp": utc_now_iso(),
+    }
+
+
+@app.get("/api/ipsw/system-scan")
+async def ipsw_system_scan() -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, scan_macos_system_ipsws)
+
+
+@app.post("/api/ipsw/pull-system")
+async def ipsw_pull_system(req: IpswPullSystemRequest) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, pull_system_ipsw_files, req.sourcePaths, req.mode)
+
+
+@app.post("/api/ipsw/auto-resolve")
+async def ipsw_auto_resolve(req: IpswAutoResolveRequest) -> dict[str, Any]:
+    if not IDENTIFIER_RE.match(req.identifier):
+        raise HTTPException(status_code=400, detail="Invalid device identifier.")
+
+    # Step 1: Check ./ipsw_cache/
+    cached = load_ipsw_cache_list()
+    matches = match_ipsw_for_identifier(cached, req.identifier)
+    if matches:
+        return {
+            "resolution": "local_cache",
+            "message": f"Matched local cached IPSW: {matches[0]['filename']}",
+            "entry": matches[0],
+        }
+
+    # Step 2: Scan macOS Finder / Apple Configurator / Downloads folders & pull into cache
+    loop = asyncio.get_running_loop()
+    scan = await loop.run_in_executor(None, scan_macos_system_ipsws)
+    sys_matches = match_ipsw_for_identifier(scan["discovered"], req.identifier)
+    if sys_matches:
+        pull_res = await loop.run_in_executor(
+            None,
+            pull_system_ipsw_files,
+            [sys_matches[0]["sourcePath"]],
+            "link",
+        )
+        if pull_res["pulled"]:
+            return {
+                "resolution": "pulled_from_macos",
+                "message": f"Found in {sys_matches[0]['source']} and pulled into ./ipsw_cache/ automatically.",
+                "entry": pull_res["pulled"][0],
+            }
+
+    # Step 3: Not found locally on Mac — query Apple API (api.ipsw.me/v4) and start download
+    remote, err = await fetch_apple_latest_firmware(req.identifier)
+    if err or not remote:
+        raise HTTPException(
+            status_code=502,
+            detail=err or f"No local IPSW found and Apple API could not resolve {req.identifier}.",
+        )
+
+    if req.autoDownload:
+        job_id, filename = start_ipsw_download_task(
+            identifier=remote["identifier"],
+            url=remote["url"],
+            version=remote["version"],
+            build_id=remote["buildId"],
+            sha1_expected=remote.get("sha1"),
+            purge_old_builds=req.purgeOldBuilds,
+        )
+        return {
+            "resolution": "downloading_from_apple",
+            "message": f"Not found on Mac drive. Automatically downloading v{remote['version']} ({remote['buildId']}) from Apple servers.",
+            "jobId": job_id,
+            "filename": filename,
+            "remoteLatest": remote,
+        }
+
+    return {
+        "resolution": "remote_found",
+        "message": f"Found signed build v{remote['version']} ({remote['buildId']}) on Apple servers.",
+        "remoteLatest": remote,
+    }
+
+
+@app.post("/api/ipsw/download")
+async def download_ipsw(req: IpswDownloadRequest) -> dict[str, Any]:
+    if not IDENTIFIER_RE.match(req.identifier):
+        raise HTTPException(status_code=400, detail="Invalid device identifier.")
+    job_id, parsed_name = start_ipsw_download_task(
+        identifier=req.identifier,
+        url=req.url,
+        version=req.version,
+        build_id=req.buildId,
+        sha1_expected=req.sha1,
+        purge_old_builds=req.purgeOldBuilds,
+    )
     return {"ok": True, "jobId": job_id, "filename": parsed_name}
 
 
@@ -1300,7 +1915,7 @@ async def upload_ipsw(file: UploadFile = File(...)) -> dict[str, Any]:
             tmp_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail=f"Failed to import IPSW: {exc}") from exc
 
-    entry = inspect_ipsw_archive(dest_path)
+    entry = inspect_ipsw_archive(dest_path, source_label="Manual Upload")
     entry["sha1"] = sha1.hexdigest().lower()
     entry["verified"] = True
     index = load_json_file(IPSW_META_FILE)
@@ -1380,11 +1995,20 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     status="success",
                     summary=f"{action_label} succeeded via {tool_used}",
                     ipsw_filename=req.ipswFilename,
+                    detail_lines=state["active_job"]["logs"],
                 )
                 return
 
             assert ipsw_path is not None
-            await emit_job_log(job_id, "Loading IPSW", 10, f"Starting {action_label} using {tool_used} and {ipsw_path.name}...", "running", canonical_ecid, req.mode)
+            await emit_job_log(
+                job_id,
+                "Loading IPSW",
+                10,
+                f"Starting {action_label} using {tool_used} and {ipsw_path.name}...",
+                "running",
+                canonical_ecid,
+                req.mode,
+            )
 
             if cfgutil_bin:
                 cmd = [cfgutil_bin, "-e", canonical_ecid, req.mode, "-I", str(ipsw_path)]
@@ -1434,6 +2058,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     status="success",
                     summary=f"{action_label} succeeded via {tool_used}",
                     ipsw_filename=req.ipswFilename,
+                    detail_lines=state["active_job"]["logs"],
                 )
             else:
                 await emit_job_log(job_id, "Failed", 100, f"{tool_used} exited with error code {rc}.", "failed", canonical_ecid, req.mode)
@@ -1443,9 +2068,18 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     status="error",
                     summary=f"{action_label} failed via {tool_used} (rc={rc})",
                     ipsw_filename=req.ipswFilename,
+                    detail_lines=state["active_job"]["logs"],
                 )
         except Exception as exc:
             await emit_job_log(job_id, "Failed", 100, f"Restore engine error: {exc}", "failed", canonical_ecid, req.mode)
+            await device_db.append_history(
+                ecid=canonical_ecid,
+                action=req.mode,
+                status="error",
+                summary=f"{action_label} exception: {exc}",
+                ipsw_filename=req.ipswFilename,
+                detail_lines=state["active_job"]["logs"],
+            )
 
     asyncio.create_task(_run_restore_job())
     return {"ok": True, "jobId": job_id, "toolUsed": tool_used}
@@ -1458,7 +2092,6 @@ def detect_serial_ports() -> list[str]:
     candidates: list[str] = []
     for pattern in ("/dev/cu.debug-console", "/dev/cu.usbserial*", "/dev/cu.usbmodem*"):
         candidates.extend(sorted(glob.glob(pattern)))
-    # Preserve order while deduplicating
     seen: set[str] = set()
     unique: list[str] = []
     for port in candidates:
@@ -1525,14 +2158,18 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
             ecid=canonical_ecid,
             action="serial",
             status="info",
-            summary=f"Started {req.mode} log capture ({req.baudrate} baud)",
+            summary=f"Started {req.mode} log capture ({req.baudrate} baud) -> {log_filename}",
             log_file=log_filename,
         )
 
     async def _demo_serial_runner() -> None:
         with log_path.open("a", encoding="utf-8") as log_fh:
             state["serial_port"] = "/dev/cu.debug-console"
-            await emit_serial_frame("system", f"macvdmtool {'reboot serial' if req.mode == 'reboot_serial' else 'serial'} -> 1.2V UART debug console enabled (115200 8N1)", log_fh)
+            await emit_serial_frame(
+                "system",
+                f"macvdmtool {'reboot serial' if req.mode == 'reboot_serial' else 'serial'} -> 1.2V UART debug console enabled (115200 8N1)",
+                log_fh,
+            )
             idx = 0
             while state["serial_active"]:
                 line = DEMO_SERIAL_LINES[idx % len(DEMO_SERIAL_LINES)]
@@ -1564,16 +2201,18 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
                     await emit_serial_frame("syslog", raw.decode("utf-8", errors="replace").rstrip(), log_fh)
                 return
 
-            # Trigger USB-PD 1.2V UART debug console mode via macvdmtool
             subcmd: Literal["serial", "reboot_serial"] = "reboot_serial" if req.mode == "reboot_serial" else "serial"
             await emit_serial_frame("system", f"Sending USB-PD VDM via macvdmtool ({subcmd})...", log_fh)
             rc, out, err = await run_macvdmtool(subcmd, use_elevation=req.useElevation)
             if out.strip():
                 await emit_serial_frame("system", out.strip(), log_fh)
             if rc != 0 and err.strip():
-                await emit_serial_frame("system", f"warn: macvdmtool returned rc={rc}: {err.strip()} — scanning existing /dev/cu.* ports anyway.", log_fh)
+                await emit_serial_frame(
+                    "system",
+                    f"warn: macvdmtool returned rc={rc}: {err.strip()} — scanning existing /dev/cu.* ports anyway.",
+                    log_fh,
+                )
 
-            # Wait briefly for /dev/cu.debug-console to enumerate
             selected_port = req.port
             if not selected_port:
                 for _ in range(8):
@@ -1584,7 +2223,11 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
                     await asyncio.sleep(0.5)
 
             if not selected_port:
-                await emit_serial_frame("system", "error: No /dev/cu.debug-console or /dev/cu.usbserial* device detected. Check cable & DFU port.", log_fh)
+                await emit_serial_frame(
+                    "system",
+                    "error: No /dev/cu.debug-console or /dev/cu.usbserial* device detected. Check cable & DFU port.",
+                    log_fh,
+                )
                 state["serial_active"] = False
                 return
 
@@ -1594,7 +2237,11 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
                 return
 
             state["serial_port"] = selected_port
-            await emit_serial_frame("system", f"Opened {selected_port} at {req.baudrate} baud (8N1). Recording to ./serial_logs/{log_filename}", log_fh)
+            await emit_serial_frame(
+                "system",
+                f"Opened {selected_port} at {req.baudrate} baud (8N1). Recording to ./serial_logs/{log_filename}",
+                log_fh,
+            )
 
             loop = asyncio.get_running_loop()
             ser_conn = None

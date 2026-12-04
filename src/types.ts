@@ -6,8 +6,19 @@ export type HistoryActionType = 'note' | 'dfu' | 'revive' | 'restore' | 'serial'
 
 export type HistoryStatus = 'success' | 'warning' | 'error' | 'info';
 
+export type SessionOutcome = 'passed' | 'failed' | 'active' | 'idle';
+
+export type EcidLogMode = 'append' | 'new_file';
+
+export interface SessionLogFileMeta {
+  filename: string;
+  sizeBytes: number;
+  modifiedAt: string;
+}
+
 export interface RepairHistoryEntry {
   id: string;
+  attemptNumber?: number;
   timestamp: string;
   action: HistoryActionType;
   status: HistoryStatus;
@@ -15,6 +26,7 @@ export interface RepairHistoryEntry {
   buildId?: string | null;
   ipswFilename?: string | null;
   logFile?: string | null;
+  sessionLogFile?: string | null;
 }
 
 export interface ConnectedDevice {
@@ -33,6 +45,12 @@ export interface ConnectedDevice {
   repairNotes: string;
   historyCount: number;
   history: RepairHistoryEntry[];
+  sessionCount: number;
+  passedCount: number;
+  failedCount: number;
+  lastSessionStatus: SessionOutcome;
+  activeSessionLogFile: string;
+  sessionLogFiles: SessionLogFileMeta[];
 }
 
 export interface DeviceDbRecord {
@@ -48,6 +66,12 @@ export interface DeviceDbRecord {
   lastSeen: string;
   repairNotes: string;
   history: RepairHistoryEntry[];
+  sessionCount: number;
+  passedCount: number;
+  failedCount: number;
+  lastSessionStatus: SessionOutcome;
+  activeSessionLogFile: string;
+  sessionLogFiles: SessionLogFileMeta[];
 }
 
 export interface IpswCacheEntry {
@@ -61,6 +85,37 @@ export interface IpswCacheEntry {
   verified: boolean;
   downloadedAt: string;
   localPath: string;
+  source?: string;
+}
+
+export interface DiscoveredSystemIpsw extends IpswCacheEntry {
+  alreadyInCache: boolean;
+  sourceId: string;
+  sourcePath: string;
+}
+
+export interface SystemScanFolder {
+  id: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  readable: boolean;
+  foundCount: number;
+  error: string | null;
+}
+
+export interface WorkbenchSettings {
+  customFolders: string[];
+  autoPullSystemIpsw: boolean;
+  autoDownloadMissingIpsw: boolean;
+  ecidLogMode: EcidLogMode;
+}
+
+export interface SystemIpswScanResponse {
+  folders: SystemScanFolder[];
+  discovered: DiscoveredSystemIpsw[];
+  settings: WorkbenchSettings;
+  timestamp: string;
 }
 
 export interface RemoteIpswUpdate {
@@ -131,15 +186,19 @@ export interface BridgeToolsStatus {
 export interface BridgeHealth {
   status: string;
   version: string;
+  hostName?: string;
   platform: string;
+  osRelease?: string;
   arch: string;
   demoMode: boolean;
   tools: BridgeToolsStatus;
   paths: {
     ipswCache: string;
     deviceDb: string;
+    ecidSessions?: string;
     serialLogs: string;
   };
+  settings?: WorkbenchSettings;
   serialActive: boolean;
   serialPort: string | null;
   timestamp: string;
@@ -151,4 +210,10 @@ export interface SavedSerialLogFile {
   modifiedAt: string;
 }
 
-export type WorkbenchTab = 'workbench' | 'logbook' | 'dfu-guide';
+export type WorkbenchPage =
+  | 'active-target'
+  | 'dfu-restore'
+  | 'ipsw-manager'
+  | 'serial-console'
+  | 'ecid-sessions'
+  | 'dfu-guide';
