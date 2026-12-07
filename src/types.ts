@@ -6,7 +6,7 @@ export type FirmwareKind = 'ibridge' | 'universal_mac' | 'ios' | 'other';
 
 export type SerialSource = 'live' | 'cached' | 'manual' | 'unknown';
 
-export type HistoryActionType = 'note' | 'dfu' | 'revive' | 'restore' | 'serial';
+export type HistoryActionType = 'note' | 'dfu' | 'revive' | 'restore' | 'serial' | 'info_pull';
 
 export type HistoryStatus = 'success' | 'warning' | 'error' | 'info';
 
@@ -269,8 +269,75 @@ export interface SavedSerialLogFile {
   modifiedAt: string;
 }
 
+export type InfoPullProbeKey = 'dfu_recovery' | 'normal_usb' | 'serial_uart' | 'ecid_cache';
+
+export type InfoPullStageStatus = 'pending' | 'running' | 'completed' | 'skipped' | 'error';
+
+export type InfoPullSerialSource =
+  | 'live_normal'
+  | 'live_recovery'
+  | 'live_serial'
+  | 'cached'
+  | 'unavailable';
+
+export interface InfoPullStageResult {
+  id: InfoPullProbeKey;
+  label: string;
+  status: InfoPullStageStatus;
+  durationMs: number;
+  toolsChecked: string[];
+  fieldsFoundCount: number;
+  summary: string;
+}
+
+export interface DeviceInfoPullReport {
+  pullId: string;
+  timestamp: string;
+  startedAt: string;
+  detected: boolean;
+  savedLogFile?: string | null;
+  ecid: string;
+  ecidDecimal: string;
+  udid: string;
+  serialNumber: string;
+  serialSource: InfoPullSerialSource;
+  modelName: string;
+  productType: string;
+  chipFamily: string;
+  chipId: string;
+  boardId: string;
+  architecture: HardwareArchitecture;
+  requiredFirmwareKind: FirmwareKind;
+  mode: DeviceMode;
+  usbLocation: string;
+  osVersion: string;
+  buildVersion: string;
+  bridgeOsVersion: string;
+  activationState: string;
+  hardwarePlatform: string;
+  hardwareModel: string;
+  cpuArchitecture: string;
+  deviceName: string;
+  modelNumber: string;
+  regionInfo: string;
+  bootromRegisters: BootromRegisters;
+  rawSources: string[];
+  stages: InfoPullStageResult[];
+  logs: string[];
+}
+
+export interface InfoPullLiveState {
+  pullId: string | null;
+  running: boolean;
+  stages: InfoPullStageResult[];
+  logs: string[];
+  report: DeviceInfoPullReport | null;
+  error: string | null;
+}
+
 export type WorkbenchPage =
   | 'active-target'
+  | 'info-puller'
   | 'dfu-restore'
   | 'ipsw-manager'
   | 'serial-console'

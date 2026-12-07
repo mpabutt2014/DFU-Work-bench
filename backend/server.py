@@ -167,7 +167,7 @@ class DeviceUpdateRequest(BaseModel):
 
 
 class HistoryNoteRequest(BaseModel):
-    action: Literal["note", "dfu", "revive", "restore", "serial"] = "note"
+    action: Literal["note", "dfu", "revive", "restore", "serial", "info_pull"] = "note"
     status: Literal["success", "warning", "error", "info"] = "info"
     summary: str = Field(..., min_length=1, max_length=500)
     buildId: Optional[str] = None
@@ -178,6 +178,12 @@ class HistoryNoteRequest(BaseModel):
 class EnterDfuRequest(BaseModel):
     ecid: Optional[str] = None
     useElevation: bool = True
+
+
+class InfoPullRequest(BaseModel):
+    ecid: Optional[str] = Field(default=None, max_length=64)
+    probes: Optional[dict[str, bool]] = None
+    serialPort: Optional[str] = Field(default=None, max_length=128)
 
 
 class IpswDownloadRequest(BaseModel):
@@ -2233,6 +2239,7 @@ state: dict[str, Any] = {
     "serial_task": None,
     "serial_proc": None,
     "serial_conn": None,
+    "serial_recent_lines": [],
     "poller_task": None,
 }
 
@@ -2354,6 +2361,10 @@ async def emit_job_log(
 async def emit_serial_frame(source: str, line: str, log_handle: Any = None) -> None:
     ts = utc_now_iso()
     severity, tags = classify_serial_line(line)
+    buf = state.setdefault("serial_recent_lines", [])
+    buf.append(f"[{ts}] [{source}] {line}")
+    if len(buf) > 400:
+        del buf[:-400]
     if log_handle is not None:
         try:
             log_handle.write(f"[{ts}] [{source}] {line}\n")
@@ -3157,6 +3168,774 @@ async def enter_recovery_mode(req: EnterDfuRequest) -> dict[str, Any]:
         tool_used="ideviceenterrecovery",
     )
     raise HTTPException(status_code=500, detail=last_err)
+
+
+SERIAL_PORT_SAFE_RE = re.compile(r"^/dev/cu\.[A-Za-z0-9._-]{1,80}$")
+SERIAL_NUMBER_EXTRACT_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"(?:SerialNumber|SrNm|serial[_ -]?number|MLB_SN)\s*[:=]\s*([A-Z0-9]{10,12})\b", re.IGNORECASE),
+    re.compile(r"SRNM:\[([A-Z0-9]{10,12})\]", re.IGNORECASE),
+]
+
+
+def _extract_serial_from_lines(lines: list[str]) -> Optional[str]:
+    for line in reversed(lines):
+        for pat in SERIAL_NUMBER_EXTRACT_PATTERNS:
+            m = pat.search(line)
+            if m:
+                candidate = m.group(1).strip().upper()
+                if 10 <= len(candidate) <= 12 and candidate.isalnum():
+                    return candidate
+    return None
+
+
+@app.post("/api/device/pull-info")
+async def pull_device_info(req: InfoPullRequest) -> dict[str, Any]:
+    """Run a safe 4-stage hardware diagnostic pull (DFU/Recovery, Normal/USB, Serial UART, ECID Cache)."""
+    pull_id = f"pull-{uuid.uuid4().hex[:8]}"
+    started_iso = utc_now_iso()
+
+    target_ecid: Optional[str] = None
+    if req.ecid:
+        target_ecid = normalize_ecid(req.ecid)
+        if not target_ecid:
+            raise HTTPException(status_code=400, detail="Invalid ECID format supplied.")
+
+    if req.serialPort and not SERIAL_PORT_SAFE_RE.match(req.serialPort.strip()):
+        raise HTTPException(status_code=400, detail="Invalid serial device path; expected /dev/cu.*")
+
+    probe_flags = {
+        "dfu_recovery": True,
+        "normal_usb": True,
+        "serial_uart": True,
+        "ecid_cache": True,
+    }
+    if req.probes:
+        for k in list(probe_flags.keys()):
+            if k in req.probes:
+                probe_flags[k] = bool(req.probes[k])
+
+    if not any(probe_flags.values()):
+        raise HTTPException(status_code=400, detail="Enable at least one diagnostic probe stage.")
+
+    stages: list[dict[str, Any]] = [
+        {
+            "id": "dfu_recovery",
+            "label": "USB DFU & Recovery",
+            "status": "pending" if probe_flags["dfu_recovery"] else "skipped",
+            "durationMs": 0,
+            "toolsChecked": ["irecovery", "cfgutil"],
+            "fieldsFoundCount": 0,
+            "summary": "Waiting to probe SecureROM / Recovery bus" if probe_flags["dfu_recovery"] else "Disabled by user",
+        },
+        {
+            "id": "normal_usb",
+            "label": "Normal Mode & USB Bus",
+            "status": "pending" if probe_flags["normal_usb"] else "skipped",
+            "durationMs": 0,
+            "toolsChecked": ["ideviceinfo", "system_profiler", "ioreg"],
+            "fieldsFoundCount": 0,
+            "summary": "Waiting to query usbmuxd / IORegistry" if probe_flags["normal_usb"] else "Disabled by user",
+        },
+        {
+            "id": "serial_uart",
+            "label": "USB-C Serial Console",
+            "status": "pending" if probe_flags["serial_uart"] else "skipped",
+            "durationMs": 0,
+            "toolsChecked": ["uart_buffer", "pyserial"],
+            "fieldsFoundCount": 0,
+            "summary": "Waiting to inspect serial console" if probe_flags["serial_uart"] else "Disabled by user",
+        },
+        {
+            "id": "ecid_cache",
+            "label": "ECID Cache & Archive",
+            "status": "pending" if probe_flags["ecid_cache"] else "skipped",
+            "durationMs": 0,
+            "toolsChecked": ["device_db", "session_log"],
+            "fieldsFoundCount": 0,
+            "summary": "Waiting to merge and save ECID snapshot" if probe_flags["ecid_cache"] else "Disabled by user",
+        },
+    ]
+    stage_map = {s["id"]: s for s in stages}
+    logs: list[str] = []
+
+    async def _emit(stage_id: str, message: str, level: str = "info", done: bool = False) -> None:
+        ts = utc_now_iso()
+        formatted = f"[{ts}] [{stage_id}] {message}"
+        logs.append(formatted)
+        await hub.broadcast(
+            "logs",
+            {
+                "type": "info_pull_progress",
+                "pullId": pull_id,
+                "stageId": stage_id,
+                "level": level,
+                "message": formatted,
+                "stages": [dict(s) for s in stages],
+                "done": done,
+                "timestamp": ts,
+            },
+        )
+
+    # Merged hardware report fields
+    merged: dict[str, Any] = {
+        "ecid": target_ecid or "",
+        "ecidDecimal": ecid_to_decimal(target_ecid) if target_ecid else "",
+        "udid": "",
+        "serialNumber": "",
+        "serialSource": "unavailable",
+        "modelName": "",
+        "productType": "",
+        "chipFamily": "",
+        "chipId": "",
+        "boardId": "",
+        "architecture": "unknown",
+        "requiredFirmwareKind": "other",
+        "mode": "DFU",
+        "usbLocation": "",
+        "osVersion": "",
+        "buildVersion": "",
+        "bridgeOsVersion": "",
+        "activationState": "",
+        "hardwarePlatform": "",
+        "hardwareModel": "",
+        "cpuArchitecture": "",
+        "deviceName": "",
+        "modelNumber": "",
+        "regionInfo": "",
+        "bootromRegisters": {},
+        "rawSources": [],
+    }
+
+    # Priority: live_normal (4) > live_recovery (3) > live_serial (2) > cached (1) > unavailable (0)
+    serial_priority = {"unavailable": 0, "cached": 1, "live_serial": 2, "live_recovery": 3, "live_normal": 4}
+
+    def _set_serial(value: str, source: str) -> None:
+        clean = value.strip().upper()
+        if not clean:
+            return
+        cur_p = serial_priority.get(str(merged["serialSource"]), 0)
+        new_p = serial_priority.get(source, 0)
+        if new_p >= cur_p:
+            merged["serialNumber"] = clean
+            merged["serialSource"] = source
+
+    await _emit("system", f"Starting 4-stage Hardware Info Pull ({pull_id})...")
+
+    # Demo / non-macOS mode path
+    if state["demo_mode"]:
+        demo_list = state["demo_devices"]
+        demo_dev = next((d for d in demo_list if target_ecid and d["ecid"] == target_ecid), demo_list[0])
+        merged["ecid"] = demo_dev["ecid"]
+        merged["ecidDecimal"] = ecid_to_decimal(demo_dev["ecid"])
+        merged["udid"] = demo_dev.get("udid", "")
+        merged["productType"] = demo_dev.get("productType", "")
+        merged["modelName"] = demo_dev.get("modelName", "")
+        merged["chipId"] = demo_dev.get("chipId", "")
+        merged["boardId"] = demo_dev.get("boardId", "")
+        merged["mode"] = demo_dev.get("mode", "DFU")
+        merged["usbLocation"] = demo_dev.get("usbLocation", "0x02100000")
+        merged["bootromRegisters"] = dict(demo_dev.get("bootromRegisters") or {})
+
+        if probe_flags["dfu_recovery"]:
+            t0 = time.monotonic()
+            stage_map["dfu_recovery"]["status"] = "running"
+            await _emit("dfu_recovery", "Probing USB DFU/Recovery bus via irecovery -q & cfgutil...")
+            await asyncio.sleep(0.35)
+            stage_map["dfu_recovery"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+            stage_map["dfu_recovery"]["status"] = "completed"
+            stage_map["dfu_recovery"]["fieldsFoundCount"] = 8
+            stage_map["dfu_recovery"]["summary"] = f"Detected {merged['productType']} ({merged['chipId']}) in {merged['mode']} mode"
+            merged["rawSources"].append("irecovery -q (demo)")
+            await _emit(
+                "dfu_recovery",
+                f"ECID={merged['ecid']} CPID={merged['chipId']} BDID={merged['boardId']} MODE={merged['mode']}",
+                "success",
+            )
+
+        if probe_flags["normal_usb"]:
+            t0 = time.monotonic()
+            stage_map["normal_usb"]["status"] = "running"
+            await _emit("normal_usb", "Querying usbmuxd (ideviceinfo) & system_profiler SPUSBDataType...")
+            await asyncio.sleep(0.35)
+            stage_map["normal_usb"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+            if merged["mode"] == "Normal" and demo_dev.get("serialNumber"):
+                _set_serial(demo_dev["serialNumber"], "live_normal")
+                merged["osVersion"] = "15.3.2"
+                merged["buildVersion"] = "24D81"
+                merged["activationState"] = "Activated"
+                stage_map["normal_usb"]["status"] = "completed"
+                stage_map["normal_usb"]["fieldsFoundCount"] = 5
+                stage_map["normal_usb"]["summary"] = f"Live Normal-mode serial & OS build read"
+            else:
+                stage_map["normal_usb"]["status"] = "completed"
+                stage_map["normal_usb"]["fieldsFoundCount"] = 2
+                stage_map["normal_usb"]["summary"] = "USB descriptor parsed (SecureROM DFU omits USB serial)"
+            await _emit("normal_usb", stage_map["normal_usb"]["summary"])
+
+        if probe_flags["serial_uart"]:
+            t0 = time.monotonic()
+            stage_map["serial_uart"]["status"] = "running"
+            await _emit("serial_uart", "Inspecting USB-C Serial debug console (/dev/cu.debug-console)...")
+            await asyncio.sleep(0.3)
+            stage_map["serial_uart"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+            if state.get("serial_active") and demo_dev.get("serialNumber"):
+                _set_serial(demo_dev["serialNumber"], "live_serial")
+                stage_map["serial_uart"]["status"] = "completed"
+                stage_map["serial_uart"]["fieldsFoundCount"] = 2
+                stage_map["serial_uart"]["summary"] = "Extracted SrNm from attached serial UART"
+            else:
+                stage_map["serial_uart"]["status"] = "skipped"
+                stage_map["serial_uart"]["summary"] = "No active USB-C serial console attached"
+            await _emit("serial_uart", stage_map["serial_uart"]["summary"])
+
+        if probe_flags["ecid_cache"]:
+            t0 = time.monotonic()
+            stage_map["ecid_cache"]["status"] = "running"
+            await _emit("ecid_cache", f"Checking local ECID database for {merged['ecid']}...")
+            rec = await device_db.get_record(merged["ecid"])
+            cached_sn = (rec or {}).get("serialNumber") or demo_dev.get("serialNumber") or ""
+            if cached_sn and merged["serialSource"] == "unavailable":
+                _set_serial(cached_sn, "cached")
+            stage_map["ecid_cache"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+            stage_map["ecid_cache"]["status"] = "completed"
+            stage_map["ecid_cache"]["fieldsFoundCount"] = 1 if cached_sn else 0
+            stage_map["ecid_cache"]["summary"] = (
+                f"Auto-filled cached serial ({cached_sn}) & archived snapshot"
+                if cached_sn
+                else "Archived snapshot to ECID session log"
+            )
+            await _emit("ecid_cache", stage_map["ecid_cache"]["summary"], "success")
+    else:
+        # ------------------------------------------------------------------
+        # Stage 1: USB DFU & Recovery (irecovery -q, cfgutil JSON list & get)
+        # ------------------------------------------------------------------
+        if probe_flags["dfu_recovery"]:
+            t0 = time.monotonic()
+            stage_map["dfu_recovery"]["status"] = "running"
+            found_count = 0
+            await _emit("dfu_recovery", "Running irecovery -q and cfgutil --format JSON list...")
+            irec_bin = resolve_tool_binary("irecovery")
+            cfg_bin = resolve_tool_binary("cfgutil")
+
+            if irec_bin:
+                rc, out, err = await run_cmd([irec_bin, "-q"], timeout=4.5)
+                if rc == 0 and out.strip():
+                    merged["rawSources"].append("irecovery -q")
+                    kv: dict[str, str] = {}
+                    for ln in out.splitlines():
+                        if ":" in ln:
+                            k, v = ln.split(":", 1)
+                            kv[k.strip().upper()] = v.strip()
+                    irec_ecid = normalize_ecid(kv.get("ECID"), base_hint=16)
+                    if irec_ecid and (not target_ecid or target_ecid == irec_ecid):
+                        merged["ecid"] = irec_ecid
+                        merged["ecidDecimal"] = ecid_to_decimal(irec_ecid)
+                        found_count += 1
+                    mode_raw = kv.get("MODE", "").upper()
+                    if mode_raw:
+                        merged["mode"] = (
+                            "DFU"
+                            if "DFU" in mode_raw
+                            else "Recovery"
+                            if ("REC" in mode_raw or "RESTORE" in mode_raw)
+                            else merged["mode"]
+                        )
+                    if kv.get("CPID"):
+                        merged["chipId"] = normalize_chip_id(kv["CPID"], base_hint=16)
+                        found_count += 1
+                    if kv.get("BDID"):
+                        merged["boardId"] = normalize_board_id(kv["BDID"], base_hint=16)
+                        found_count += 1
+                    if kv.get("PRODUCT"):
+                        merged["productType"] = kv["PRODUCT"]
+                        found_count += 1
+                    if kv.get("NAME") and not merged["modelName"]:
+                        merged["modelName"] = kv["NAME"]
+                    if kv.get("SRNM"):
+                        _set_serial(kv["SRNM"], "live_recovery")
+                        found_count += 1
+                    regs = merged["bootromRegisters"]
+                    for rkey in ("SRTG", "CPFM", "SCEP", "SDOM", "IBFL", "CPRV", "NONC", "PROD", "PWND"):
+                        if kv.get(rkey):
+                            regs[rkey.lower()] = kv[rkey]
+                            found_count += 1
+                    await _emit(
+                        "dfu_recovery",
+                        f"irecovery -q matched ECID={merged['ecid'] or 'N/A'} CPID={merged['chipId'] or 'N/A'} BDID={merged['boardId'] or 'N/A'} MODE={merged['mode']}",
+                        "success",
+                    )
+                else:
+                    await _emit("dfu_recovery", f"irecovery -q returned no DFU/Recovery device ({(err or 'none').strip()[:120]})")
+            else:
+                await _emit("dfu_recovery", "irecovery binary not found on host PATH.")
+
+            if cfg_bin:
+                rc, out, err = await run_cmd([cfg_bin, "--format", "JSON", "list"], timeout=5.0)
+                if rc == 0 and out.strip():
+                    try:
+                        parsed = json.loads(out)
+                        output_map = parsed.get("Output", {}) if isinstance(parsed, dict) else {}
+                        for _, info in output_map.items():
+                            if not isinstance(info, dict):
+                                continue
+                            cfg_ecid = normalize_ecid(info.get("ECID"))
+                            if not cfg_ecid:
+                                continue
+                            if target_ecid and cfg_ecid != target_ecid:
+                                continue
+                            if merged["ecid"] and cfg_ecid != merged["ecid"]:
+                                continue
+                            merged["rawSources"].append("cfgutil list")
+                            merged["ecid"] = cfg_ecid
+                            merged["ecidDecimal"] = ecid_to_decimal(cfg_ecid)
+                            if info.get("UDID"):
+                                merged["udid"] = str(info["UDID"])
+                                found_count += 1
+                            if info.get("deviceType") or info.get("productType"):
+                                merged["productType"] = str(info.get("deviceType") or info.get("productType"))
+                                found_count += 1
+                            if info.get("chipID") and not merged["chipId"]:
+                                merged["chipId"] = normalize_chip_id(info.get("chipID"))
+                            if info.get("boardID") and not merged["boardId"]:
+                                merged["boardId"] = normalize_board_id(info.get("boardID"))
+                            if info.get("serialNumber"):
+                                mode_l = str(info.get("mode", "")).lower()
+                                _set_serial(
+                                    str(info["serialNumber"]),
+                                    "live_normal" if "normal" in mode_l else "live_recovery",
+                                )
+                                found_count += 1
+                            loc_raw = info.get("locationID")
+                            if loc_raw is not None:
+                                merged["usbLocation"] = f"0x{loc_raw:08X}" if isinstance(loc_raw, int) else str(loc_raw)
+                            mode_raw = str(info.get("mode") or "").lower()
+                            if "dfu" in mode_raw:
+                                merged["mode"] = "DFU"
+                            elif "recovery" in mode_raw or "restore" in mode_raw:
+                                merged["mode"] = "Recovery"
+                            elif "normal" in mode_raw:
+                                merged["mode"] = "Normal"
+                            # Query additional safe read-only cfgutil properties for this ECID
+                            rc_g, out_g, _ = await run_cmd(
+                                [
+                                    cfg_bin,
+                                    "--format",
+                                    "JSON",
+                                    "-e",
+                                    ecid_to_decimal(cfg_ecid),
+                                    "get",
+                                    "serialNumber",
+                                    "firmwareVersion",
+                                    "buildVersion",
+                                    "activationState",
+                                    "name",
+                                ],
+                                timeout=4.5,
+                            )
+                            if rc_g == 0 and out_g.strip():
+                                try:
+                                    g_json = json.loads(out_g)
+                                    g_out = g_json.get("Output", {}) if isinstance(g_json, dict) else {}
+                                    for _, props in g_out.items():
+                                        if not isinstance(props, dict):
+                                            continue
+                                        if props.get("serialNumber"):
+                                            _set_serial(str(props["serialNumber"]), "live_recovery")
+                                            found_count += 1
+                                        if props.get("firmwareVersion"):
+                                            merged["osVersion"] = str(props["firmwareVersion"])
+                                            found_count += 1
+                                        if props.get("buildVersion"):
+                                            merged["buildVersion"] = str(props["buildVersion"])
+                                            found_count += 1
+                                        if props.get("activationState"):
+                                            merged["activationState"] = str(props["activationState"])
+                                            found_count += 1
+                                        if props.get("name"):
+                                            merged["deviceName"] = str(props["name"])
+                                except Exception:
+                                    pass
+                            await _emit("dfu_recovery", f"cfgutil matched ECID={cfg_ecid} ({merged['productType']})", "success")
+                            break
+                    except Exception as exc:
+                        await _emit("dfu_recovery", f"cfgutil JSON parse warning: {exc}", "warn")
+            else:
+                await _emit("dfu_recovery", "Apple Configurator cfgutil not found; skipping cfgutil probe.")
+
+            stage_map["dfu_recovery"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+            stage_map["dfu_recovery"]["fieldsFoundCount"] = found_count
+            stage_map["dfu_recovery"]["status"] = "completed" if found_count > 0 else "skipped"
+            stage_map["dfu_recovery"]["summary"] = (
+                f"Extracted {found_count} DFU/Recovery attributes"
+                if found_count > 0
+                else "No DFU or Recovery device answered irecovery/cfgutil"
+            )
+
+        # ------------------------------------------------------------------
+        # Stage 2: Normal Mode & USB Bus (ideviceinfo, system_profiler, ioreg)
+        # ------------------------------------------------------------------
+        if probe_flags["normal_usb"]:
+            t0 = time.monotonic()
+            stage_map["normal_usb"]["status"] = "running"
+            found_count = 0
+            await _emit("normal_usb", "Querying usbmuxd (ideviceinfo) & macOS USB bus (system_profiler / ioreg)...")
+
+            idevice_id_bin = resolve_tool_binary("idevice_id")
+            ideviceinfo_bin = resolve_tool_binary("ideviceinfo")
+            if idevice_id_bin and ideviceinfo_bin:
+                rc, out, _ = await run_cmd([idevice_id_bin, "-l"], timeout=4.0)
+                if rc == 0 and out.strip():
+                    udids = [ln.strip() for ln in out.splitlines() if re.match(r"^[A-Za-z0-9_-]{8,64}$", ln.strip())]
+                    for u in udids[:4]:
+                        rc2, info_out, _ = await run_cmd([ideviceinfo_bin, "-u", u], timeout=4.5)
+                        if rc2 != 0 or not info_out.strip():
+                            continue
+                        kv = {}
+                        for ln in info_out.splitlines():
+                            if ":" in ln:
+                                k, v = ln.split(":", 1)
+                                kv[k.strip()] = v.strip()
+                        idev_ecid = normalize_ecid(kv.get("UniqueChipID"), base_hint=10)
+                        if target_ecid and idev_ecid and idev_ecid != target_ecid:
+                            continue
+                        if merged["ecid"] and idev_ecid and idev_ecid != merged["ecid"]:
+                            continue
+                        merged["rawSources"].append("ideviceinfo")
+                        if idev_ecid:
+                            merged["ecid"] = idev_ecid
+                            merged["ecidDecimal"] = ecid_to_decimal(idev_ecid)
+                        merged["udid"] = u
+                        merged["mode"] = "Normal"
+                        if kv.get("SerialNumber"):
+                            _set_serial(kv["SerialNumber"], "live_normal")
+                            found_count += 1
+                        if kv.get("ProductType"):
+                            merged["productType"] = kv["ProductType"]
+                            found_count += 1
+                        if kv.get("ProductVersion"):
+                            merged["osVersion"] = kv["ProductVersion"]
+                            found_count += 1
+                        if kv.get("BuildVersion"):
+                            merged["buildVersion"] = kv["BuildVersion"]
+                            found_count += 1
+                        if kv.get("ActivationState"):
+                            merged["activationState"] = kv["ActivationState"]
+                            found_count += 1
+                        if kv.get("HardwarePlatform"):
+                            merged["hardwarePlatform"] = kv["HardwarePlatform"]
+                            found_count += 1
+                        if kv.get("HardwareModel"):
+                            merged["hardwareModel"] = kv["HardwareModel"]
+                        if kv.get("CPUArchitecture"):
+                            merged["cpuArchitecture"] = kv["CPUArchitecture"]
+                        if kv.get("DeviceName"):
+                            merged["deviceName"] = kv["DeviceName"]
+                        if kv.get("ModelNumber"):
+                            merged["modelNumber"] = kv["ModelNumber"]
+                        if kv.get("RegionInfo"):
+                            merged["regionInfo"] = kv["RegionInfo"]
+                        if kv.get("ChipID"):
+                            merged["chipId"] = normalize_chip_id(kv["ChipID"], base_hint=10)
+                        if kv.get("BoardId"):
+                            merged["boardId"] = normalize_board_id(kv["BoardId"], base_hint=10)
+                        await _emit(
+                            "normal_usb",
+                            f"ideviceinfo read Serial={merged['serialNumber'] or 'N/A'} OS={merged['osVersion'] or 'N/A'} ({merged['buildVersion'] or 'N/A'})",
+                            "success",
+                        )
+                        break
+
+            if IS_MACOS:
+                rc_sp, out_sp, _ = await run_cmd(["/usr/sbin/system_profiler", "SPUSBDataType", "-json"], timeout=6.0)
+                if rc_sp == 0 and out_sp.strip():
+                    try:
+                        sp = json.loads(out_sp)
+                        usb_nodes: list[dict[str, Any]] = []
+                        walk_usb_items(sp.get("SPUSBDataType", []), usb_nodes)
+                        for node in usb_nodes:
+                            name = str(node.get("_name", ""))
+                            pid = str(node.get("product_id", "")).lower()
+                            serial_str = str(node.get("serial_num", ""))
+                            is_dfu = "dfu" in name.lower() or "0x1227" in pid or "0x1222" in pid
+                            is_rec = "recovery" in name.lower() or "0x1281" in pid or "0x1881" in pid
+                            if not (is_dfu or is_rec):
+                                continue
+                            ecid_m = re.search(r"ECID:([0-9A-Fa-f]+)", serial_str)
+                            node_ecid = normalize_ecid(ecid_m.group(1), base_hint=16) if ecid_m else None
+                            if target_ecid and node_ecid and node_ecid != target_ecid:
+                                continue
+                            if merged["ecid"] and node_ecid and node_ecid != merged["ecid"]:
+                                continue
+                            merged["rawSources"].append("system_profiler SPUSBDataType")
+                            if node_ecid and not merged["ecid"]:
+                                merged["ecid"] = node_ecid
+                                merged["ecidDecimal"] = ecid_to_decimal(node_ecid)
+                            if node.get("location_id") and not merged["usbLocation"]:
+                                merged["usbLocation"] = str(node["location_id"])
+                            cpid_m = re.search(r"CPID:([0-9A-Fa-f]+)", serial_str)
+                            bdid_m = re.search(r"BDID:([0-9A-Fa-f]+)", serial_str)
+                            srnm_m = re.search(r"SRNM:\[([A-Za-z0-9-]+)\]", serial_str)
+                            srtg_m = re.search(r"SRTG:\[([^\]]+)\]", serial_str)
+                            if cpid_m and not merged["chipId"]:
+                                merged["chipId"] = normalize_chip_id(cpid_m.group(1), base_hint=16)
+                                found_count += 1
+                            if bdid_m and not merged["boardId"]:
+                                merged["boardId"] = normalize_board_id(bdid_m.group(1), base_hint=16)
+                                found_count += 1
+                            if srnm_m:
+                                _set_serial(srnm_m.group(1), "live_recovery")
+                                found_count += 1
+                            if srtg_m:
+                                merged["bootromRegisters"]["srtg"] = srtg_m.group(1)
+                                found_count += 1
+                            for reg_k in ("CPFM", "SCEP", "SDOM", "IBFL", "CPRV"):
+                                rm = re.search(rf"{reg_k}:([0-9A-Fa-f]+)", serial_str)
+                                if rm and reg_k.lower() not in merged["bootromRegisters"]:
+                                    merged["bootromRegisters"][reg_k.lower()] = f"0x{rm.group(1).upper()}"
+                                    found_count += 1
+                            await _emit("normal_usb", f"system_profiler matched USB descriptor ({pid or name})", "success")
+                            break
+                    except Exception:
+                        pass
+
+                # Quick non-blocking ioreg USB descriptor check for Apple vendor 0x05ac
+                rc_io, out_io, _ = await run_cmd(["/usr/sbin/ioreg", "-p", "IOUSB", "-l", "-w", "0"], timeout=4.5)
+                if rc_io == 0 and out_io:
+                    m_ibridge = re.search(r"iBridge[0-9],[0-9]+", out_io)
+                    if m_ibridge and not merged["productType"]:
+                        merged["productType"] = m_ibridge.group(0)
+                        found_count += 1
+                    m_bridge_ver = re.search(r"BridgeOS\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)", out_io, re.IGNORECASE)
+                    if m_bridge_ver and not merged["bridgeOsVersion"]:
+                        merged["bridgeOsVersion"] = m_bridge_ver.group(1)
+                        found_count += 1
+
+            stage_map["normal_usb"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+            stage_map["normal_usb"]["fieldsFoundCount"] = found_count
+            stage_map["normal_usb"]["status"] = "completed" if found_count > 0 else "skipped"
+            stage_map["normal_usb"]["summary"] = (
+                f"Collected {found_count} Normal-mode / USB bus fields"
+                if found_count > 0
+                else "No Normal-mode usbmuxd session active (device may be in DFU)"
+            )
+
+        # ------------------------------------------------------------------
+        # Stage 3: USB-C Serial Debug Console (buffered frames + optional read)
+        # ------------------------------------------------------------------
+        if probe_flags["serial_uart"]:
+            t0 = time.monotonic()
+            stage_map["serial_uart"]["status"] = "running"
+            found_count = 0
+            recent_lines = list(state.get("serial_recent_lines") or [])
+            await _emit("serial_uart", f"Scanning {len(recent_lines)} buffered UART frames & checking serial ports...")
+
+            uart_sn = _extract_serial_from_lines(recent_lines)
+            if uart_sn:
+                _set_serial(uart_sn, "live_serial")
+                found_count += 1
+                merged["rawSources"].append("serial_uart_buffer")
+                await _emit("serial_uart", f"Extracted Serial Number {uart_sn} from live UART buffer.", "success")
+
+            for ln in reversed(recent_lines[-120:]):
+                if not merged["bridgeOsVersion"]:
+                    m_bv = re.search(r"BridgeOS[:\s]+([0-9]+\.[0-9]+(?:\.[0-9]+)?)", ln, re.IGNORECASE)
+                    if m_bv:
+                        merged["bridgeOsVersion"] = m_bv.group(1)
+                        found_count += 1
+
+            ports = detect_serial_ports()
+            selected_serial = req.serialPort.strip() if req.serialPort else (ports[0] if ports else None)
+            if selected_serial and not state.get("serial_active") and serial is not None:
+                await _emit("serial_uart", f"Probing attached serial console {selected_serial} (read-only)...")
+                try:
+                    def _probe_uart_sync(port_path: str) -> list[str]:
+                        captured: list[str] = []
+                        with serial.Serial(port_path, 115200, timeout=0.6, write_timeout=0.6) as ser:
+                            ser.reset_input_buffer()
+                            ser.write(b"\r\n")
+                            ser.flush()
+                            time.sleep(0.25)
+                            for cmd_bytes in (b"printenv\r\n", b"syscfg print SrNm\r\n"):
+                                ser.write(cmd_bytes)
+                                ser.flush()
+                                deadline = time.monotonic() + 0.7
+                                while time.monotonic() < deadline:
+                                    raw_line = ser.readline()
+                                    if not raw_line:
+                                        break
+                                    text = raw_line.decode("utf-8", errors="replace").strip()
+                                    if text:
+                                        captured.append(text)
+                        return captured
+
+                    uart_out = await asyncio.to_thread(_probe_uart_sync, selected_serial)
+                    if uart_out:
+                        merged["rawSources"].append(f"uart:{selected_serial}")
+                        sn_live = _extract_serial_from_lines(uart_out)
+                        if sn_live:
+                            _set_serial(sn_live, "live_serial")
+                            found_count += 1
+                            await _emit("serial_uart", f"Read Serial Number {sn_live} directly from {selected_serial}.", "success")
+                        else:
+                            await _emit("serial_uart", f"Captured {len(uart_out)} lines from {selected_serial} (no SrNm key returned).")
+                    else:
+                        await _emit("serial_uart", f"Port {selected_serial} opened cleanly but produced no immediate console response.")
+                except Exception as exc:
+                    await _emit("serial_uart", f"Serial probe skipped on {selected_serial}: {exc}", "warn")
+            elif not selected_serial and not recent_lines:
+                await _emit("serial_uart", "No /dev/cu.debug-console or USB serial debug adapter detected.")
+
+            stage_map["serial_uart"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+            stage_map["serial_uart"]["fieldsFoundCount"] = found_count
+            if found_count > 0:
+                stage_map["serial_uart"]["status"] = "completed"
+                stage_map["serial_uart"]["summary"] = f"Extracted {found_count} field(s) from USB-C serial console"
+            else:
+                stage_map["serial_uart"]["status"] = "skipped"
+                stage_map["serial_uart"]["summary"] = (
+                    "Serial port checked; no readable serial output"
+                    if selected_serial
+                    else "No USB-C serial console attached"
+                )
+
+        # Fallback: if no live device answered Probes 1-3, check currently tracked state devices
+        if not merged["ecid"] and state.get("devices"):
+            fallback_dev = next(
+                (d for d in state["devices"] if target_ecid and d.get("ecid") == target_ecid),
+                state["devices"][0],
+            )
+            if fallback_dev and fallback_dev.get("ecid"):
+                merged["ecid"] = fallback_dev["ecid"]
+                merged["ecidDecimal"] = ecid_to_decimal(fallback_dev["ecid"])
+                merged["productType"] = merged["productType"] or fallback_dev.get("productType", "")
+                merged["modelName"] = merged["modelName"] or fallback_dev.get("modelName", "")
+                merged["chipId"] = merged["chipId"] or fallback_dev.get("chipId", "")
+                merged["boardId"] = merged["boardId"] or fallback_dev.get("boardId", "")
+                merged["udid"] = merged["udid"] or fallback_dev.get("udid", "")
+                merged["mode"] = fallback_dev.get("mode", merged["mode"])
+
+        # ------------------------------------------------------------------
+        # Stage 4: ECID Database Cache Lookup & Non-Destructive Merge
+        # ------------------------------------------------------------------
+        if probe_flags["ecid_cache"]:
+            t0 = time.monotonic()
+            stage_map["ecid_cache"]["status"] = "running"
+            found_count = 0
+            if merged["ecid"]:
+                await _emit("ecid_cache", f"Looking up cached records for ECID {merged['ecid']}...")
+                rec = await device_db.get_record(merged["ecid"])
+                if rec:
+                    if rec.get("serialNumber"):
+                        _set_serial(str(rec["serialNumber"]), "cached")
+                        found_count += 1
+                    if rec.get("productType") and not merged["productType"]:
+                        merged["productType"] = str(rec["productType"])
+                    if rec.get("modelName") and not merged["modelName"]:
+                        merged["modelName"] = str(rec["modelName"])
+                    if rec.get("chipId") and not merged["chipId"]:
+                        merged["chipId"] = str(rec["chipId"])
+                    if rec.get("boardId") and not merged["boardId"]:
+                        merged["boardId"] = str(rec["boardId"])
+                    if rec.get("udid") and not merged["udid"]:
+                        merged["udid"] = str(rec["udid"])
+                    await _emit(
+                        "ecid_cache",
+                        f"Matched ECID record ({rec.get('sessionCount', 0)} past sessions · cached SN: {rec.get('serialNumber') or 'none'}).",
+                        "success",
+                    )
+                else:
+                    await _emit("ecid_cache", f"First diagnostic pull for ECID {merged['ecid']}; creating new local record.")
+            else:
+                await _emit("ecid_cache", "No target ECID detected across USB probes; skipping ECID lookup.", "warn")
+
+            stage_map["ecid_cache"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+            stage_map["ecid_cache"]["fieldsFoundCount"] = found_count
+            stage_map["ecid_cache"]["status"] = "completed" if merged["ecid"] else "skipped"
+            stage_map["ecid_cache"]["summary"] = (
+                f"Merged ECID cache ({'serial auto-filled' if merged['serialSource'] == 'cached' else 'synced'})"
+                if merged["ecid"]
+                else "No ECID available for cache lookup"
+            )
+
+    # Classify hardware architecture & human model name
+    hw = classify_apple_device_hardware(
+        merged.get("productType", ""),
+        merged.get("chipId", ""),
+        merged.get("modelName", ""),
+    )
+    merged["architecture"] = hw["architecture"]
+    merged["chipFamily"] = hw["chipFamily"]
+    merged["requiredFirmwareKind"] = hw["requiredFirmwareKind"]
+    if not merged["modelName"] or merged["modelName"] == "Unknown":
+        merged["modelName"] = APPLE_MODEL_MAP.get(merged.get("productType", ""), hw.get("chipFamily") or "Apple MacBook")
+    elif merged.get("productType") in APPLE_MODEL_MAP:
+        merged["modelName"] = APPLE_MODEL_MAP[merged["productType"]]
+
+    # Persist merged snapshot to ECID device database and session log
+    saved_log_file: Optional[str] = None
+    if merged["ecid"]:
+        live_serial = merged["serialNumber"] if str(merged["serialSource"]).startswith("live_") else ""
+        await device_db.upsert_seen_device(
+            ecid=merged["ecid"],
+            product_type=merged["productType"] or "Unknown",
+            model_name=merged["modelName"] or "Apple Device",
+            chip_id=merged["chipId"],
+            board_id=merged["boardId"],
+            udid=merged["udid"],
+            live_serial=live_serial,
+        )
+        summary_line = (
+            f"Info Pull ({merged['mode']}): {merged['modelName']} · {merged['chipFamily']} "
+            f"· SN: {merged['serialNumber'] or 'Not Exposed'} ({merged['serialSource']})"
+        )
+        detail_lines = [
+            f"Pull ID: {pull_id}",
+            f"Model: {merged['modelName']} ({merged['productType'] or 'Unknown'})",
+            f"Chipset: {merged['chipFamily']} ({merged['chipId'] or 'N/A'}) · Board ID: {merged['boardId'] or 'N/A'}",
+            f"ECID: {merged['ecid']} (Dec: {merged['ecidDecimal']})",
+            f"Serial Number: {merged['serialNumber'] or 'Not Exposed in DFU'} [source={merged['serialSource']}]",
+            f"UDID: {merged['udid'] or 'N/A'} · Mode: {merged['mode']}",
+        ]
+        if merged["osVersion"] or merged["buildVersion"]:
+            detail_lines.append(f"OS / Build: {merged['osVersion'] or '—'} ({merged['buildVersion'] or '—'})")
+        if merged["bootromRegisters"]:
+            detail_lines.append(
+                "BootROM Registers: "
+                + ", ".join(f"{k.upper()}={v}" for k, v in merged["bootromRegisters"].items())
+            )
+        detail_lines.extend(logs[-25:])
+
+        updated_rec = await device_db.append_history(
+            ecid=merged["ecid"],
+            action="info_pull",
+            status="success",
+            summary=summary_line,
+            build_id=merged["buildVersion"] or None,
+            detail_lines=detail_lines,
+        )
+        saved_log_file = updated_rec.get("activeSessionLogFile")
+
+    completed_iso = utc_now_iso()
+    await _emit(
+        "system",
+        (
+            f"Hardware Info Pull complete for {merged['ecid'] or 'No Device'} "
+            f"(SN: {merged['serialNumber'] or 'Not Exposed'} · source: {merged['serialSource']})."
+        ),
+        "success" if merged["ecid"] else "warn",
+        done=True,
+    )
+
+    return {
+        "pullId": pull_id,
+        "timestamp": completed_iso,
+        "startedAt": started_iso,
+        "detected": bool(merged["ecid"]),
+        "savedLogFile": saved_log_file,
+        "stages": stages,
+        "logs": logs,
+        **merged,
+    }
 
 
 

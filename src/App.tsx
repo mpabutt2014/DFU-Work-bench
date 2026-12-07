@@ -8,6 +8,7 @@ import {
   History,
   Menu,
   RefreshCw,
+  SearchCheck,
   Terminal,
   Usb,
   X,
@@ -17,8 +18,12 @@ import type {
   BridgeHealth,
   ConnectedDevice,
   DeviceDbRecord,
+  DeviceInfoPullReport,
   DfuErrorDiagnosis,
   EcidLogMode,
+  InfoPullLiveState,
+  InfoPullProbeKey,
+  InfoPullStageResult,
   IpswStatusResponse,
   RestoreJobState,
   SavedSerialLogFile,
@@ -37,6 +42,7 @@ import {
 } from './data/dfuPorts';
 import { BridgeSetupOverlay } from './components/BridgeSetupOverlay';
 import { ActiveUsbTargetPage } from './components/ActiveUsbTargetPage';
+import { InfoPullerPage } from './components/InfoPullerPage';
 import { DfuRestorePage } from './components/DfuRestorePage';
 import { IpswManagerPage } from './components/IpswManagerPage';
 import { SerialConsolePanel } from './components/SerialConsolePanel';
@@ -144,9 +150,26 @@ export function App() {
   const [activeLogFile, setActiveLogFile] = useState<string | null>(null);
   const [savedSerialLogs, setSavedSerialLogs] = useState<SavedSerialLogFile[]>([]);
 
+  const [infoPullState, setInfoPullState] = useState<InfoPullLiveState>({
+    pullId: null,
+    running: false,
+    stages: [],
+    logs: [],
+    report: null,
+    error: null,
+  });
+  const infoPullTimersRef = useRef<number[]>([]);
+
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const autoScanTriggeredRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      infoPullTimersRef.current.forEach((id) => window.clearTimeout(id));
+      infoPullTimersRef.current = [];
+    };
+  }, []);
 
   const showToast = useCallback(
     (tone: ToastMessage['tone'], text: string) => {
@@ -497,6 +520,23 @@ export function App() {
     });
 
     openSocket('/ws/logs', (msg) => {
+      if (msg.type === 'info_pull_progress') {
+        const pullId = String(msg.pullId ?? '');
+        const line = String(msg.message ?? '');
+        const stages = Array.isArray(msg.stages) ? (msg.stages as InfoPullStageResult[]) : undefined;
+        setInfoPullState((prev) => {
+          const samePull = prev.pullId === pullId && pullId.length > 0;
+          const prevLogs = samePull ? prev.logs : [];
+          return {
+            ...prev,
+            pullId: pullId || prev.pullId,
+            running: msg.done ? false : true,
+            stages: stages ?? prev.stages,
+            logs: line ? [...prevLogs.slice(-250), line] : prevLogs,
+          };
+        });
+        return;
+      }
       if (msg.type === 'job_snapshot' && msg.job) {
         const job = msg.job as RestoreJobState;
         setActiveJob({ ...job, updatedAt: new Date().toISOString() });
@@ -580,6 +620,21 @@ export function App() {
           d.ecid === ecid ? { ...d, serialNumber, serialSource: 'manual' } : d
         )
       );
+      setDbRecords((prev) =>
+        prev.map((r) => (r.ecid === ecid ? { ...r, serialNumber } : r))
+      );
+      setInfoPullState((prev) =>
+        prev.report && prev.report.ecid === ecid
+          ? {
+              ...prev,
+              report: {
+                ...prev.report,
+                serialNumber,
+                serialSource: 'cached',
+              },
+            }
+          : prev
+      );
       showToast('success', `Serial ${serialNumber} cached (Lab Preview).`);
       return;
     }
@@ -597,8 +652,375 @@ export function App() {
       showToast('error', 'Failed to save hardware serial number.');
       return;
     }
+    setInfoPullState((prev) =>
+      prev.report && prev.report.ecid === ecid
+        ? {
+            ...prev,
+            report: {
+              ...prev.report,
+              serialNumber,
+              serialSource: 'cached',
+            },
+          }
+        : prev
+    );
     showToast('success', `Serial ${serialNumber} persisted for ECID ${ecid}.`);
     await Promise.all([fetchDevices(), fetchDbRecords()]);
+  };
+
+  const handleRunInfoPull = async (options: {
+    ecid?: string;
+    probes: Record<InfoPullProbeKey, boolean>;
+    serialPort?: string;
+  }) => {
+    infoPullTimersRef.current.forEach((id) => window.clearTimeout(id));
+    infoPullTimersRef.current = [];
+
+    const initialStages: InfoPullStageResult[] = [
+      {
+        id: 'dfu_recovery',
+        label: 'USB DFU & Recovery',
+        status: options.probes.dfu_recovery ? 'pending' : 'skipped',
+        durationMs: 0,
+        toolsChecked: ['irecovery', 'cfgutil'],
+        fieldsFoundCount: 0,
+        summary: options.probes.dfu_recovery ? 'Queued' : 'Disabled by user',
+      },
+      {
+        id: 'normal_usb',
+        label: 'Normal Mode & USB Bus',
+        status: options.probes.normal_usb ? 'pending' : 'skipped',
+        durationMs: 0,
+        toolsChecked: ['ideviceinfo', 'system_profiler', 'ioreg'],
+        fieldsFoundCount: 0,
+        summary: options.probes.normal_usb ? 'Queued' : 'Disabled by user',
+      },
+      {
+        id: 'serial_uart',
+        label: 'USB-C Serial Console',
+        status: options.probes.serial_uart ? 'pending' : 'skipped',
+        durationMs: 0,
+        toolsChecked: ['uart_buffer', 'pyserial'],
+        fieldsFoundCount: 0,
+        summary: options.probes.serial_uart ? 'Queued' : 'Disabled by user',
+      },
+      {
+        id: 'ecid_cache',
+        label: 'ECID Cache & Archive',
+        status: options.probes.ecid_cache ? 'pending' : 'skipped',
+        durationMs: 0,
+        toolsChecked: ['device_db', 'session_log'],
+        fieldsFoundCount: 0,
+        summary: options.probes.ecid_cache ? 'Queued' : 'Disabled by user',
+      },
+    ];
+
+    if (previewMode && !bridgeOnline) {
+      const target =
+        devices.find((d) => options.ecid && d.ecid === options.ecid) ?? activeDevice ?? PREVIEW_DEVICES[0];
+      const pullId = `preview-${Date.now().toString(36).slice(-6)}`;
+      const startedAt = new Date().toISOString();
+      const isT2 = target.requiredFirmwareKind === 'ibridge' || target.architecture === 'ibridge_t2';
+
+      setInfoPullState({
+        pullId,
+        running: true,
+        stages: initialStages,
+        logs: [`[${startedAt}] [system] Starting 4-stage Hardware Info Pull (${pullId}) in Lab Preview...`],
+        report: null,
+        error: null,
+      });
+
+      const stagesWorking = initialStages.map((s) => ({ ...s }));
+      const accumulatedLogs = [
+        `[${startedAt}] [system] Starting 4-stage Hardware Info Pull (${pullId}) in Lab Preview...`,
+      ];
+
+      const scheduleStep = (delayMs: number, fn: () => void) => {
+        const tid = window.setTimeout(fn, delayMs);
+        infoPullTimersRef.current.push(tid);
+      };
+
+      scheduleStep(300, () => {
+        const ts = new Date().toISOString();
+        if (options.probes.dfu_recovery) {
+          stagesWorking[0] = {
+            ...stagesWorking[0],
+            status: 'running',
+            summary: 'Probing irecovery -q and cfgutil --format JSON list...',
+          };
+          accumulatedLogs.push(`[${ts}] [dfu_recovery] Running irecovery -q and cfgutil --format JSON list...`);
+          setInfoPullState((p) => ({ ...p, stages: stagesWorking.map((s) => ({ ...s })), logs: [...accumulatedLogs] }));
+        }
+      });
+
+      scheduleStep(750, () => {
+        const ts = new Date().toISOString();
+        if (options.probes.dfu_recovery) {
+          stagesWorking[0] = {
+            ...stagesWorking[0],
+            status: 'completed',
+            durationMs: 448,
+            fieldsFoundCount: 9,
+            summary: `Matched ${target.productType} (${target.chipId}) in ${target.mode} mode`,
+          };
+          accumulatedLogs.push(
+            `[${ts}] [dfu_recovery] irecovery -q matched ECID=${target.ecid} CPID=${target.chipId} BDID=${target.boardId} MODE=${target.mode}`
+          );
+        }
+        if (options.probes.normal_usb) {
+          stagesWorking[1] = {
+            ...stagesWorking[1],
+            status: 'running',
+            summary: 'Querying ideviceinfo, system_profiler SPUSBDataType & ioreg...',
+          };
+          accumulatedLogs.push(`[${ts}] [normal_usb] Querying usbmuxd (ideviceinfo) & system_profiler SPUSBDataType...`);
+        }
+        setInfoPullState((p) => ({ ...p, stages: stagesWorking.map((s) => ({ ...s })), logs: [...accumulatedLogs] }));
+      });
+
+      scheduleStep(1250, () => {
+        const ts = new Date().toISOString();
+        if (options.probes.normal_usb) {
+          stagesWorking[1] = {
+            ...stagesWorking[1],
+            status: 'completed',
+            durationMs: 492,
+            fieldsFoundCount: target.mode === 'Normal' ? 6 : 3,
+            summary:
+              target.mode === 'Normal'
+                ? 'Live Normal-mode serial & OS build extracted via ideviceinfo'
+                : 'USB PID 0x1227 descriptor parsed (SecureROM omits USB serial in DFU)',
+          };
+          accumulatedLogs.push(
+            `[${ts}] [normal_usb] system_profiler matched USB descriptor (${target.mode === 'DFU' ? '0x1227' : '0x1281'}) · location ${target.usbLocation}`
+          );
+        }
+        if (options.probes.serial_uart) {
+          stagesWorking[2] = {
+            ...stagesWorking[2],
+            status: 'running',
+            summary: 'Scanning buffered UART frames & checking /dev/cu.debug-console...',
+          };
+          accumulatedLogs.push(`[${ts}] [serial_uart] Scanning buffered UART frames & checking /dev/cu.debug-console...`);
+        }
+        setInfoPullState((p) => ({ ...p, stages: stagesWorking.map((s) => ({ ...s })), logs: [...accumulatedLogs] }));
+      });
+
+      scheduleStep(1700, () => {
+        const ts = new Date().toISOString();
+        if (options.probes.serial_uart) {
+          if (serialActive && target.serialNumber) {
+            stagesWorking[2] = {
+              ...stagesWorking[2],
+              status: 'completed',
+              durationMs: 412,
+              fieldsFoundCount: 2,
+              summary: `Extracted Serial ${target.serialNumber} from active UART stream`,
+            };
+            accumulatedLogs.push(`[${ts}] [serial_uart] Extracted Serial Number ${target.serialNumber} from live UART console.`);
+          } else {
+            stagesWorking[2] = {
+              ...stagesWorking[2],
+              status: 'skipped',
+              durationMs: 390,
+              fieldsFoundCount: 0,
+              summary: 'No active USB-C serial console attached',
+            };
+            accumulatedLogs.push(`[${ts}] [serial_uart] No active /dev/cu.debug-console attached; skipping UART read.`);
+          }
+        }
+        if (options.probes.ecid_cache) {
+          stagesWorking[3] = {
+            ...stagesWorking[3],
+            status: 'running',
+            summary: `Looking up cached ECID record for ${target.ecid}...`,
+          };
+          accumulatedLogs.push(`[${ts}] [ecid_cache] Looking up cached records for ECID ${target.ecid}...`);
+        }
+        setInfoPullState((p) => ({ ...p, stages: stagesWorking.map((s) => ({ ...s })), logs: [...accumulatedLogs] }));
+      });
+
+      scheduleStep(2150, () => {
+        const completedAt = new Date().toISOString();
+        const serialSource: DeviceInfoPullReport['serialSource'] =
+          target.mode === 'Normal' && options.probes.normal_usb && target.serialNumber
+            ? 'live_normal'
+            : serialActive && options.probes.serial_uart && target.serialNumber
+              ? 'live_serial'
+              : options.probes.ecid_cache && target.serialNumber
+                ? 'cached'
+                : 'unavailable';
+        const resolvedSerial = serialSource === 'unavailable' ? '' : target.serialNumber;
+
+        if (options.probes.ecid_cache) {
+          stagesWorking[3] = {
+            ...stagesWorking[3],
+            status: 'completed',
+            durationMs: 380,
+            fieldsFoundCount: resolvedSerial ? 1 : 0,
+            summary:
+              serialSource === 'cached'
+                ? `Auto-filled cached serial (${resolvedSerial}) & archived snapshot`
+                : 'Synced hardware snapshot to ECID session log',
+          };
+          accumulatedLogs.push(
+            `[${completedAt}] [ecid_cache] Matched ECID record (${target.sessionCount} past sessions · SN: ${resolvedSerial || 'none'}).`
+          );
+        }
+
+        const logFile = `ECID_${target.ecid.replace(/^0x/i, '')}_infopull.log`;
+        accumulatedLogs.push(
+          `[${completedAt}] [system] Hardware Info Pull complete for ${target.ecid} (SN: ${resolvedSerial || 'Not Exposed'} · source: ${serialSource}).`
+        );
+
+        const finalReport: DeviceInfoPullReport = {
+          pullId,
+          timestamp: completedAt,
+          startedAt,
+          detected: true,
+          savedLogFile: logFile,
+          ecid: target.ecid,
+          ecidDecimal: target.ecidDecimal,
+          udid: target.udid,
+          serialNumber: resolvedSerial,
+          serialSource,
+          modelName: target.modelName,
+          productType: target.productType,
+          chipFamily: target.chipFamily ?? target.chipId,
+          chipId: target.chipId,
+          boardId: target.boardId,
+          architecture: target.architecture ?? (isT2 ? 'ibridge_t2' : 'apple_silicon'),
+          requiredFirmwareKind: target.requiredFirmwareKind ?? (isT2 ? 'ibridge' : 'universal_mac'),
+          mode: target.mode,
+          usbLocation: target.usbLocation,
+          osVersion: target.mode === 'Normal' ? '15.3.2' : '',
+          buildVersion: target.mode === 'Normal' ? '24D81' : '',
+          bridgeOsVersion: isT2 ? '9.3.0 (22P3051)' : '',
+          activationState: target.mode === 'Normal' ? 'Activated' : '',
+          hardwarePlatform: isT2 ? 't8012' : 't6001',
+          hardwareModel: isT2 ? 'J152fAP' : 'J316cAP',
+          cpuArchitecture: 'arm64',
+          deviceName: target.modelName,
+          modelNumber: isT2 ? 'MVVK2' : 'MK1A3',
+          regionInfo: 'LL/A',
+          bootromRegisters: target.bootromRegisters ?? {},
+          rawSources: [
+            ...(options.probes.dfu_recovery ? ['irecovery -q (preview)', 'cfgutil list (preview)'] : []),
+            ...(options.probes.normal_usb ? ['system_profiler SPUSBDataType (preview)'] : []),
+            ...(options.probes.ecid_cache ? ['device_db'] : []),
+          ],
+          stages: stagesWorking.map((s) => ({ ...s })),
+          logs: [...accumulatedLogs],
+        };
+
+        setInfoPullState({
+          pullId,
+          running: false,
+          stages: finalReport.stages,
+          logs: finalReport.logs,
+          report: finalReport,
+          error: null,
+        });
+
+        setDbRecords((prev) =>
+          prev.map((rec) =>
+            rec.ecid === target.ecid
+              ? {
+                  ...rec,
+                  lastSeen: completedAt,
+                  sessionCount: rec.sessionCount + 1,
+                  activeSessionLogFile: logFile,
+                  history: [
+                    {
+                      id: pullId,
+                      attemptNumber: rec.history.length + 1,
+                      timestamp: completedAt,
+                      completedAt,
+                      action: 'info_pull',
+                      status: 'success',
+                      outcome: 'passed',
+                      summary: `Info Pull (${target.mode}): ${target.modelName} · SN: ${resolvedSerial || 'Not Exposed'} (${serialSource})`,
+                      attemptLogFile: logFile,
+                    },
+                    ...rec.history,
+                  ],
+                }
+              : rec
+          )
+        );
+        showToast(
+          'success',
+          `Info Pull complete — ${target.modelName}${resolvedSerial ? ` · SN ${resolvedSerial}` : ''}.`
+        );
+      });
+      return;
+    }
+
+    // Live local macOS bridge execution
+    setInfoPullState((prev) => ({
+      pullId: null,
+      running: true,
+      stages: initialStages,
+      logs: [`[${new Date().toISOString()}] [system] Dispatching 4-stage Hardware Info Pull to local macOS bridge...`],
+      report: prev.report,
+      error: null,
+    }));
+
+    const res = await safeBridgeFetch(
+      '/api/device/pull-info',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ecid: options.ecid || null,
+          probes: options.probes,
+          serialPort: options.serialPort || null,
+        }),
+      },
+      { actionLabel: 'Pull Device Info' }
+    );
+
+    if (!res) {
+      setInfoPullState((prev) => ({
+        ...prev,
+        running: false,
+        error: 'Local macOS bridge is unreachable. Launch ./setup_and_run.sh or enter Interactive Lab Preview.',
+      }));
+      return;
+    }
+
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      const msg = err.detail ?? `Hardware Info Pull failed (HTTP ${res.status}).`;
+      setInfoPullState((prev) => ({ ...prev, running: false, error: msg }));
+      showToast('error', msg);
+      return;
+    }
+
+    const report = (await res.json()) as DeviceInfoPullReport;
+    setInfoPullState({
+      pullId: report.pullId,
+      running: false,
+      stages: report.stages ?? [],
+      logs: report.logs ?? [],
+      report,
+      error: null,
+    });
+
+    if (report.detected) {
+      showToast(
+        'success',
+        `Pulled ${report.modelName} (${report.ecid})${report.serialNumber ? ` · SN ${report.serialNumber}` : ''}.`
+      );
+      await Promise.all([fetchDevices(), fetchDbRecords()]);
+    } else {
+      showToast('info', 'Diagnostic pull finished — no Apple device detected on USB-C.');
+    }
+  };
+
+  const handleClearPullConsole = () => {
+    setInfoPullState((prev) => ({ ...prev, logs: [], error: null }));
   };
 
   const handleSaveNotes = async (ecid: string, repairNotes: string) => {
@@ -1303,6 +1725,16 @@ export function App() {
       meta: activeDevice ? activeDevice.mode : undefined,
     },
     {
+      id: 'info-puller',
+      label: 'Info Puller',
+      icon: SearchCheck,
+      meta: infoPullState.running
+        ? 'PULL'
+        : infoPullState.report?.detected
+          ? 'OK'
+          : undefined,
+    },
+    {
       id: 'dfu-restore',
       label: 'DFU & Firmware Restore',
       icon: Zap,
@@ -1586,6 +2018,22 @@ export function App() {
               onRefreshDevices={fetchDevices}
               activeJob={activeJob}
               apiBaseUrl={API_BASE}
+            />
+          )}
+
+          {activePage === 'info-puller' && (
+            <InfoPullerPage
+              health={health}
+              activeDevice={activeDevice}
+              devices={devices}
+              availablePorts={availablePorts}
+              onSelectDevice={setSelectedEcid}
+              pullState={infoPullState}
+              onRunInfoPull={handleRunInfoPull}
+              onClearPullConsole={handleClearPullConsole}
+              onSaveSerial={handleSaveSerial}
+              onNavigate={setActivePage}
+              previewMode={previewMode}
             />
           )}
 

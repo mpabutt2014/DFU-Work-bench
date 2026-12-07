@@ -1,0 +1,970 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Clipboard,
+  Cpu,
+  Download,
+  FileJson,
+  History,
+  MinusCircle,
+  Pencil,
+  Play,
+  RefreshCw,
+  SearchCheck,
+  Terminal,
+  Trash2,
+  X,
+  XCircle,
+  Zap,
+} from 'lucide-react';
+import type {
+  BridgeHealth,
+  ConnectedDevice,
+  DeviceInfoPullReport,
+  InfoPullLiveState,
+  InfoPullProbeKey,
+  InfoPullSerialSource,
+  InfoPullStageResult,
+  WorkbenchPage,
+} from '../types';
+import { formatDateShort } from '../data/dfuPorts';
+
+interface InfoPullerPageProps {
+  health: BridgeHealth | null;
+  activeDevice: ConnectedDevice | null;
+  devices: ConnectedDevice[];
+  availablePorts: string[];
+  onSelectDevice: (ecid: string) => void;
+  pullState: InfoPullLiveState;
+  onRunInfoPull: (options: {
+    ecid?: string;
+    probes: Record<InfoPullProbeKey, boolean>;
+    serialPort?: string;
+  }) => Promise<void>;
+  onClearPullConsole: () => void;
+  onSaveSerial: (ecid: string, serial: string) => Promise<void>;
+  onNavigate: (page: WorkbenchPage) => void;
+  previewMode?: boolean;
+}
+
+interface ProbeToggleDef {
+  id: InfoPullProbeKey;
+  label: string;
+  tools: string;
+  description: string;
+}
+
+const PROBE_DEFS: ProbeToggleDef[] = [
+  {
+    id: 'dfu_recovery',
+    label: 'USB DFU & Recovery',
+    tools: 'irecovery · cfgutil',
+    description: 'Reads SecureROM ECID, CPID, BDID, BootROM registers, and Recovery serial tags.',
+  },
+  {
+    id: 'normal_usb',
+    label: 'Normal Mode & USB Bus',
+    tools: 'ideviceinfo · system_profiler · ioreg',
+    description: 'Pulls live serial number, OS/BridgeOS build, activation state, and USB descriptors.',
+  },
+  {
+    id: 'serial_uart',
+    label: 'USB-C Serial Console',
+    tools: 'UART buffer · /dev/cu.*',
+    description: 'Scans active UART frames or attached debug console for SrNm and board telemetry.',
+  },
+  {
+    id: 'ecid_cache',
+    label: 'ECID Cache & Archive',
+    tools: 'device_db · session log',
+    description: 'Auto-fills previously cached serial numbers by ECID and saves this pull snapshot.',
+  },
+];
+
+function formatSerialSourceLabel(source: InfoPullSerialSource): {
+  label: string;
+  tone: 'emerald' | 'blue' | 'amber' | 'muted';
+} {
+  switch (source) {
+    case 'live_normal':
+      return { label: 'Live Normal (ideviceinfo)', tone: 'emerald' };
+    case 'live_recovery':
+      return { label: 'Live Recovery (cfgutil / irecovery)', tone: 'emerald' };
+    case 'live_serial':
+      return { label: 'Live Serial UART (syscfg)', tone: 'blue' };
+    case 'cached':
+      return { label: 'Auto-Filled from ECID Database', tone: 'amber' };
+    default:
+      return { label: 'Not Exposed in DFU Mode', tone: 'muted' };
+  }
+}
+
+function getStageStatusMeta(status: InfoPullStageResult['status']): {
+  label: string;
+  textClass: string;
+  borderClass: string;
+} {
+  switch (status) {
+    case 'running':
+      return {
+        label: 'Running',
+        textClass: 'text-blue-400',
+        borderClass: 'border-blue-500/60 bg-blue-500/5',
+      };
+    case 'completed':
+      return {
+        label: 'Complete',
+        textClass: 'text-emerald-400',
+        borderClass: 'border-emerald-500/40 bg-emerald-500/5',
+      };
+    case 'skipped':
+      return {
+        label: 'Skipped',
+        textClass: 'text-slate-400',
+        borderClass: 'border-slate-800 bg-[#090D14]',
+      };
+    case 'error':
+      return {
+        label: 'Error',
+        textClass: 'text-red-400',
+        borderClass: 'border-red-500/50 bg-red-500/5',
+      };
+    default:
+      return {
+        label: 'Ready',
+        textClass: 'text-slate-500',
+        borderClass: 'border-slate-800 bg-[#090D14]',
+      };
+  }
+}
+
+function getUsbPidDescriptor(mode: string): string {
+  if (mode === 'DFU') return '05AC:1227 (Apple Mobile Device DFU)';
+  if (mode === 'Recovery') return '05AC:1281 (Apple Recovery / iBoot)';
+  if (mode === 'RestoreOS') return '05AC:1881 (Apple RestoreOS)';
+  if (mode === 'Normal') return '05AC:NORM (Normal Mode / usbmuxd)';
+  return '—';
+}
+
+export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
+  health,
+  activeDevice,
+  devices,
+  availablePorts,
+  onSelectDevice,
+  pullState,
+  onRunInfoPull,
+  onClearPullConsole,
+  onSaveSerial,
+  onNavigate,
+  previewMode = false,
+}) => {
+  const [probes, setProbes] = useState<Record<InfoPullProbeKey, boolean>>({
+    dfu_recovery: true,
+    normal_usb: true,
+    serial_uart: true,
+    ecid_cache: true,
+  });
+  const [selectedPort, setSelectedPort] = useState<string>('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [editingSerial, setEditingSerial] = useState(false);
+  const [serialDraft, setSerialDraft] = useState('');
+  const [savingSerial, setSavingSerial] = useState(false);
+
+  const consoleEndRef = useRef<HTMLDivElement | null>(null);
+
+  const report = pullState.report;
+  const enabledProbeCount = Object.values(probes).filter(Boolean).length;
+
+  useEffect(() => {
+    if (pullState.logs.length > 0 && consoleEndRef.current) {
+      consoleEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [pullState.logs.length]);
+
+  useEffect(() => {
+    const currentSn = report?.serialNumber || activeDevice?.serialNumber || '';
+    setSerialDraft(currentSn);
+    setEditingSerial(false);
+  }, [report?.ecid, report?.serialNumber, activeDevice?.ecid]);
+
+  const toggleProbe = (id: InfoPullProbeKey) => {
+    setProbes((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleRunPull = async () => {
+    if (enabledProbeCount === 0 || pullState.running) return;
+    await onRunInfoPull({
+      ecid: activeDevice?.ecid,
+      probes,
+      serialPort: selectedPort || undefined,
+    });
+  };
+
+  const copyValue = async (key: string, value: string) => {
+    if (!value || value === '—') return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1600);
+    } catch {
+      // Clipboard blocked in iframe
+    }
+  };
+
+  const handleSaveSerialInline = async () => {
+    const targetEcid = report?.ecid || activeDevice?.ecid;
+    if (!targetEcid || !serialDraft.trim()) return;
+    setSavingSerial(true);
+    try {
+      await onSaveSerial(targetEcid, serialDraft.trim().toUpperCase());
+      setEditingSerial(false);
+    } finally {
+      setSavingSerial(false);
+    }
+  };
+
+  const telemetrySections = useMemo(() => {
+    if (!report || !report.detected) return [];
+    const snMeta = formatSerialSourceLabel(report.serialSource);
+    const regs = report.bootromRegisters || {};
+    const isT2 = report.requiredFirmwareKind === 'ibridge' || report.architecture === 'ibridge_t2';
+
+    interface TelemetryRow {
+      key: string;
+      label: string;
+      value: string;
+      secondary?: string;
+      source: string;
+      copyable?: boolean;
+      editableSerial?: boolean;
+      accent?: 'emerald' | 'blue' | 'amber' | 'default';
+    }
+
+    const identityRows: TelemetryRow[] = [
+      {
+        key: 'serial',
+        label: 'Hardware Serial Number',
+        value: report.serialNumber || 'Not exposed in DFU — click Edit to cache',
+        secondary: `Source: ${snMeta.label}`,
+        source: report.serialSource,
+        copyable: Boolean(report.serialNumber),
+        editableSerial: true,
+        accent:
+          snMeta.tone === 'emerald'
+            ? ('emerald' as const)
+            : snMeta.tone === 'blue'
+              ? ('blue' as const)
+              : snMeta.tone === 'amber'
+                ? ('amber' as const)
+                : ('default' as const),
+      },
+      {
+        key: 'model',
+        label: 'Mac Model & Identifier',
+        value: report.modelName || 'Apple MacBook',
+        secondary: `ProductType: ${report.productType || 'Unknown'}${report.modelNumber ? ` · Model #: ${report.modelNumber}${report.regionInfo ? ` (${report.regionInfo})` : ''}` : ''}`,
+        source: 'ProductType / Apple Model Map',
+        copyable: true,
+      },
+      {
+        key: 'ecid',
+        label: 'ECID (Exclusive Chip ID)',
+        value: report.ecid,
+        secondary: `Decimal: ${report.ecidDecimal}`,
+        source: 'SecureROM ECID',
+        copyable: true,
+        accent: 'amber' as const,
+      },
+      {
+        key: 'udid',
+        label: 'Hardware UDID',
+        value: report.udid || '—',
+        secondary: report.deviceName ? `Device Name: ${report.deviceName}` : undefined,
+        source: 'usbmuxd / cfgutil',
+        copyable: Boolean(report.udid),
+      },
+    ];
+
+    const siliconRows: TelemetryRow[] = [
+      {
+        key: 'chipset',
+        label: 'Chipset / Silicon Version',
+        value: report.chipFamily || report.chipId || '—',
+        secondary: `Chip ID (CPID): ${report.chipId || '—'}${regs.cprv ? ` · Chip Rev (CPRV): ${regs.cprv}` : ''}${report.cpuArchitecture ? ` · CPU: ${report.cpuArchitecture}` : ''}`,
+        source: 'SecureROM CPID / CPRV',
+        copyable: Boolean(report.chipFamily || report.chipId),
+        accent: isT2 ? ('amber' as const) : ('blue' as const),
+      },
+      {
+        key: 'board',
+        label: 'Board ID (BDID) & Platform',
+        value: report.boardId || '—',
+        secondary: [
+          report.hardwarePlatform ? `Platform: ${report.hardwarePlatform}` : null,
+          report.hardwareModel ? `Model: ${report.hardwareModel}` : null,
+          report.usbLocation ? `USB Path: ${report.usbLocation}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ') || undefined,
+        source: 'SecureROM BDID / IORegistry',
+        copyable: Boolean(report.boardId),
+      },
+      {
+        key: 'mode',
+        label: 'Detected Boot Mode & USB PID',
+        value: `${report.mode} Mode`,
+        secondary: getUsbPidDescriptor(report.mode),
+        source: 'USB Bus Enumeration',
+        accent:
+          report.mode === 'DFU'
+            ? ('amber' as const)
+            : report.mode === 'Normal'
+              ? ('emerald' as const)
+              : ('blue' as const),
+      },
+      {
+        key: 'fw_class',
+        label: 'Required Firmware Architecture',
+        value: isT2 ? 'iBridgeOS (Intel T2 Security Chip)' : 'UniversalMac (Apple Silicon)',
+        secondary: report.rawSources.length > 0 ? `Probes matched: ${report.rawSources.join(', ')}` : undefined,
+        source: 'Architecture Classifier',
+      },
+    ];
+
+    const osRows: TelemetryRow[] = [
+      {
+        key: 'os_version',
+        label: 'macOS / Firmware Version',
+        value: report.osVersion || '—',
+        secondary: report.buildVersion ? `Build ID: ${report.buildVersion}` : 'Available in Normal or Recovery mode',
+        source: 'ideviceinfo / cfgutil',
+        copyable: Boolean(report.osVersion),
+      },
+      {
+        key: 'bridge_os',
+        label: 'BridgeOS Version',
+        value: report.bridgeOsVersion || '—',
+        secondary: isT2 ? 'T2 iBridge firmware version (ioreg / UART)' : 'Not applicable on Apple Silicon',
+        source: 'ioreg / UART',
+        copyable: Boolean(report.bridgeOsVersion),
+      },
+      {
+        key: 'activation',
+        label: 'Activation State',
+        value: report.activationState || '—',
+        secondary: report.activationState ? 'Reported by lockdownd / cfgutil' : 'Only readable when booted into Normal OS',
+        source: 'ideviceinfo / cfgutil',
+      },
+    ];
+
+    const bootromRows: TelemetryRow[] = [
+      {
+        key: 'srtg',
+        label: 'SecureROM Tag (SRTG)',
+        value: regs.srtg || '—',
+        secondary: regs.ibfl ? `iBoot Flags (IBFL): ${regs.ibfl}` : undefined,
+        source: 'irecovery -q / USB Serial',
+        copyable: Boolean(regs.srtg),
+      },
+      {
+        key: 'fuses',
+        label: 'Silicon Fuses (CPFM / SCEP / SDOM)',
+        value: regs.cpfm ? `CPFM ${regs.cpfm}` : regs.prod || '—',
+        secondary:
+          regs.scep || regs.sdom
+            ? `Security Epoch (SCEP): ${regs.scep || '—'} · Security Domain (SDOM): ${regs.sdom || '—'}`
+            : undefined,
+        source: 'SecureROM Fuse Registers',
+      },
+      ...(regs.nonc || regs.pwnd
+        ? [
+            {
+              key: 'nonce',
+              label: 'APNonce / BootROM Status',
+              value: regs.nonc || regs.pwnd || '—',
+              secondary: regs.nonc && regs.pwnd ? `PWND: ${regs.pwnd}` : undefined,
+              source: 'irecovery -q (NONC)',
+              copyable: true,
+            },
+          ]
+        : []),
+    ];
+
+    return [
+      { id: 'identity', title: 'Device Identity & Serial', rows: identityRows },
+      { id: 'silicon', title: 'Silicon, Board & USB Bus', rows: siliconRows },
+      { id: 'os', title: 'Operating System & Firmware', rows: osRows },
+      { id: 'bootrom', title: 'SecureROM & BootROM Registers', rows: bootromRows },
+    ];
+  }, [report]);
+
+  const handleCopyFullReport = async () => {
+    if (!report || !report.detected) return;
+    const lines: string[] = [
+      `AppleDFU Workbench — Hardware Info Pull Report`,
+      `Pull ID: ${report.pullId}`,
+      `Timestamp: ${report.timestamp}`,
+      ``,
+    ];
+    for (const sec of telemetrySections) {
+      lines.push(`[${sec.title}]`);
+      for (const row of sec.rows) {
+        lines.push(`  ${row.label}: ${row.value}${row.secondary ? ` (${row.secondary})` : ''}`);
+      }
+      lines.push(``);
+    }
+    await copyValue('full-report', lines.join('\n'));
+  };
+
+  const handleDownloadJson = () => {
+    if (!report) return;
+    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeEcid = (report.ecid || 'no-device').replace(/[^A-Za-z0-9_-]/g, '');
+    a.download = `info-pull_${safeEcid}_${report.pullId}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCopyConsole = async () => {
+    if (pullState.logs.length === 0) return;
+    await copyValue('console', pullState.logs.join('\n'));
+  };
+
+  const displayStages: InfoPullStageResult[] = useMemo(() => {
+    if (pullState.stages.length > 0) return pullState.stages;
+    return PROBE_DEFS.map((def) => ({
+      id: def.id,
+      label: def.label,
+      status: probes[def.id] ? 'pending' : 'skipped',
+      durationMs: 0,
+      toolsChecked: def.tools.split(' · '),
+      fieldsFoundCount: 0,
+      summary: probes[def.id] ? 'Ready to run' : 'Disabled',
+    }));
+  }, [pullState.stages, probes]);
+
+  const snSourceMeta = report ? formatSerialSourceLabel(report.serialSource) : null;
+
+  return (
+    <div className="space-y-6">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
+        <div className="max-w-2xl">
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
+            Hardware Info Puller
+          </h1>
+          <p className="mt-1 text-sm text-slate-400">
+            Run a one-click 4-stage diagnostic sequence across DFU/Recovery, Normal mode, USB-C Serial UART, and your local ECID cache to extract serial numbers and SecureROM telemetry.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {devices.length > 1 && (
+            <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0D121A] p-1">
+              {devices.map((dev) => (
+                <button
+                  key={dev.ecid}
+                  type="button"
+                  onClick={() => onSelectDevice(dev.ecid)}
+                  className={`rounded px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    dev.ecid === activeDevice?.ecid
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                  }`}
+                >
+                  {dev.requiredFirmwareKind === 'ibridge' ? 'T2' : 'M-Series'} · {dev.productType}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            disabled={pullState.running || enabledProbeCount === 0}
+            onClick={() => void handleRunPull()}
+            className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-500 disabled:opacity-45 whitespace-nowrap shrink-0"
+          >
+            {pullState.running ? (
+              <RefreshCw className="h-4 w-4 animate-spin" />
+            ) : (
+              <Play className="h-4 w-4 fill-current" />
+            )}
+            <span>{pullState.running ? 'Running Diagnostic Pull...' : 'Pull Device Info'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Probe Configuration & Target Bar */}
+      <section className="rounded-lg border border-slate-800 bg-[#0D121A] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <SearchCheck className="h-4 w-4 text-blue-400 shrink-0" />
+            <span className="font-semibold text-slate-100">Diagnostic Probe Sequence</span>
+            <span className="text-slate-700">·</span>
+            <span className="font-mono tabular-nums text-slate-400">
+              {enabledProbeCount} / 4 stages active
+            </span>
+            {activeDevice && (
+              <>
+                <span className="text-slate-700">·</span>
+                <span className="font-mono text-slate-300">
+                  Target: {activeDevice.modelName} ({activeDevice.ecid})
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            {availablePorts.length > 0 && (
+              <label className="flex items-center gap-2 text-slate-400">
+                <span className="whitespace-nowrap">Serial Port:</span>
+                <select
+                  value={selectedPort}
+                  onChange={(e) => setSelectedPort(e.target.value)}
+                  disabled={pullState.running || !probes.serial_uart}
+                  className="rounded border border-slate-700 bg-[#070A0F] px-2.5 py-1 font-mono text-xs text-slate-200 focus:border-blue-500 focus:outline-none disabled:opacity-40"
+                >
+                  <option value="">Auto-detect ({availablePorts[0]})</option>
+                  {availablePorts.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <span className="font-mono text-[11px] text-slate-500">
+              {previewMode
+                ? 'Lab Preview Simulator'
+                : health
+                  ? `Bridge v${health.version} · ${health.arch}`
+                  : 'Local Bridge'}
+            </span>
+          </div>
+        </div>
+
+        {/* 4 Toggleable Probe Stage Controls */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {PROBE_DEFS.map((def, idx) => {
+            const checked = probes[def.id];
+            const stage = displayStages.find((s) => s.id === def.id);
+            const meta = getStageStatusMeta(stage?.status ?? (checked ? 'pending' : 'skipped'));
+
+            return (
+              <div
+                key={def.id}
+                className={`rounded-md border p-3.5 transition-colors flex flex-col justify-between gap-2.5 ${meta.borderClass}`}
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 cursor-pointer min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={pullState.running}
+                        onChange={() => toggleProbe(def.id)}
+                        className="rounded border-slate-600 bg-[#070A0F] text-blue-600 focus:ring-blue-500"
+                      />
+                      <span className="text-xs font-semibold text-slate-100 truncate">
+                        0{idx + 1}. {def.label}
+                      </span>
+                    </label>
+
+                    <span className={`inline-flex items-center gap-1 font-mono text-[11px] font-medium whitespace-nowrap shrink-0 ${meta.textClass}`}>
+                      {stage?.status === 'running' && <RefreshCw className="h-3 w-3 animate-spin" />}
+                      {stage?.status === 'completed' && <CheckCircle2 className="h-3 w-3" />}
+                      {stage?.status === 'skipped' && <MinusCircle className="h-3 w-3" />}
+                      {stage?.status === 'error' && <XCircle className="h-3 w-3" />}
+                      <span>{meta.label}</span>
+                    </span>
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed text-slate-400">
+                    {stage && stage.status !== 'pending' && stage.summary
+                      ? stage.summary
+                      : def.description}
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 border-t border-slate-800/70 pt-2 font-mono text-[10px] text-slate-500 tabular-nums">
+                  <span className="truncate">{def.tools}</span>
+                  <span className="whitespace-nowrap shrink-0">
+                    {stage && stage.durationMs > 0 ? `${stage.durationMs} ms` : '—'}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {pullState.error && (
+          <div className="flex items-start gap-2.5 rounded-md border border-red-500/40 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
+            <AlertTriangle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
+            <span>{pullState.error}</span>
+          </div>
+        )}
+      </section>
+
+      {/* Live Probe Execution Console */}
+      <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <Terminal className="h-4 w-4 text-blue-400 shrink-0" />
+            <h2 className="font-semibold text-slate-100">Live Probe Execution Console</h2>
+            <span className="text-slate-700">·</span>
+            <span className="font-mono tabular-nums text-slate-400">
+              {pullState.logs.length} lines
+            </span>
+            {pullState.pullId && (
+              <>
+                <span className="text-slate-700">·</span>
+                <span className="font-mono text-slate-500">{pullState.pullId}</span>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={pullState.logs.length === 0}
+              onClick={() => void handleCopyConsole()}
+              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-[#111822] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-600 disabled:opacity-40 whitespace-nowrap shrink-0"
+            >
+              {copiedKey === 'console' ? (
+                <>
+                  <Check className="h-3 w-3 text-emerald-400" />
+                  <span className="text-emerald-400">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Clipboard className="h-3 w-3 text-slate-400" />
+                  <span>Copy Log</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              disabled={pullState.logs.length === 0 || pullState.running}
+              onClick={onClearPullConsole}
+              className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#090D14] px-2.5 py-1 text-[11px] font-medium text-slate-400 hover:border-slate-700 hover:text-slate-200 disabled:opacity-40 whitespace-nowrap shrink-0"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>Clear</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="max-h-52 min-h-[120px] overflow-auto bg-[#070A0F] p-4 font-mono text-[11px] leading-relaxed space-y-1">
+          {pullState.logs.length === 0 ? (
+            <div className="text-slate-500">
+              Ready. Connect a MacBook in DFU, Recovery, Normal, or Serial Debug mode and click{' '}
+              <span className="text-slate-300 font-semibold">Pull Device Info</span> to execute the diagnostic probe script.
+            </div>
+          ) : (
+            pullState.logs.map((line, idx) => {
+              const isSuccess = /matched|extracted|auto-filled|complete|read serial/i.test(line);
+              const isWarn = /warning|skipped|no dfu|no target|not found|error|failed/i.test(line);
+              return (
+                <div
+                  key={`${pullState.pullId ?? 'log'}-${idx}`}
+                  className={
+                    isSuccess
+                      ? 'text-emerald-300'
+                      : isWarn
+                        ? 'text-amber-300/90'
+                        : 'text-slate-300'
+                  }
+                >
+                  {line}
+                </div>
+              );
+            })
+          )}
+          <div ref={consoleEndRef} />
+        </div>
+      </section>
+
+      {/* Hardware Identity Summary Strip & Full Telemetry Table */}
+      {report && report.detected ? (
+        <>
+          {/* Compact 5-Column Identity Summary Strip */}
+          <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
+            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-slate-400">Serial Number</div>
+              <div
+                className={`font-mono text-base font-semibold tabular-nums truncate ${
+                  report.serialNumber ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                {report.serialNumber || 'Not Exposed'}
+              </div>
+              <div className="font-mono text-[11px] text-slate-500 truncate">
+                {snSourceMeta?.label}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-slate-400">Mac Model</div>
+              <div className="text-sm font-semibold text-slate-100 truncate">
+                {report.modelName}
+              </div>
+              <div className="font-mono text-[11px] text-slate-500 truncate">
+                {report.productType || 'Unknown'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-slate-400">Chipset / Silicon</div>
+              <div className="text-sm font-semibold text-blue-300 truncate">
+                {report.chipFamily || report.chipId || '—'}
+              </div>
+              <div className="font-mono text-[11px] text-slate-500 tabular-nums truncate">
+                CPID {report.chipId || '—'} · BDID {report.boardId || '—'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-slate-400">ECID (Hex)</div>
+              <div className="font-mono text-sm font-semibold text-amber-300 tabular-nums truncate">
+                {report.ecid}
+              </div>
+              <div className="font-mono text-[11px] text-slate-500 tabular-nums truncate">
+                Dec {report.ecidDecimal}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-slate-400">Boot Mode &amp; Archive</div>
+              <div className="text-sm font-semibold text-slate-100 truncate">
+                {report.mode} Mode
+              </div>
+              <div className="font-mono text-[11px] text-emerald-400/90 truncate">
+                {report.savedLogFile ? `Saved · ${report.savedLogFile}` : `Synced · ${formatDateShort(report.timestamp)}`}
+              </div>
+            </div>
+          </section>
+
+          {/* Extracted Hardware Telemetry Table */}
+          <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Cpu className="h-4 w-4 text-blue-400 shrink-0" />
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Extracted Hardware Telemetry Report
+                </h2>
+                <span className="font-mono text-xs text-slate-500">
+                  · {formatDateShort(report.timestamp)}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFullReport()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                >
+                  {copiedKey === 'full-report' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      <span className="text-emerald-400">Copied Report</span>
+                    </>
+                  ) : (
+                    <>
+                      <Clipboard className="h-3.5 w-3.5 text-slate-400" />
+                      <span>Copy Full Report</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDownloadJson}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                >
+                  <FileJson className="h-3.5 w-3.5 text-blue-400" />
+                  <span>Export JSON</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onNavigate('dfu-restore')}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#090D14] px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-700 whitespace-nowrap shrink-0"
+                >
+                  <Zap className="h-3.5 w-3.5 text-amber-400" />
+                  <span>DFU Restore</span>
+                  <ArrowRight className="h-3 w-3 text-slate-500" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onNavigate('ecid-sessions')}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#090D14] px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-700 whitespace-nowrap shrink-0"
+                >
+                  <History className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>ECID Sessions</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-800 bg-[#090D14] text-[11px] font-medium text-slate-400">
+                  <tr>
+                    <th className="px-5 py-2.5 w-[250px]">Hardware Parameter</th>
+                    <th className="px-4 py-2.5">Extracted Value</th>
+                    <th className="px-4 py-2.5 hidden md:table-cell">Probe Source</th>
+                    <th className="px-5 py-2.5 text-right w-[130px]">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {telemetrySections.map((section) => (
+                    <React.Fragment key={section.id}>
+                      <tr className="bg-[#090D14]/80">
+                        <td
+                          colSpan={4}
+                          className="px-5 py-2 text-[11px] font-semibold tracking-wide text-slate-400"
+                        >
+                          {section.title}
+                        </td>
+                      </tr>
+                      {section.rows.map((row) => {
+                        const valColor =
+                          row.accent === 'emerald'
+                            ? 'text-emerald-300'
+                            : row.accent === 'amber'
+                              ? 'text-amber-300'
+                              : row.accent === 'blue'
+                                ? 'text-blue-300'
+                                : 'text-slate-100';
+
+                        return (
+                          <tr key={row.key} className="hover:bg-slate-900/40 transition-colors">
+                            <td className="px-5 py-3 font-medium text-slate-300 align-top whitespace-nowrap">
+                              {row.label}
+                            </td>
+                            <td className="px-4 py-3 align-top">
+                              {row.editableSerial && editingSerial ? (
+                                <div className="flex flex-wrap items-center gap-2 max-w-md">
+                                  <input
+                                    type="text"
+                                    value={serialDraft}
+                                    onChange={(e) => setSerialDraft(e.target.value)}
+                                    placeholder="Enter 10–12 char Apple Serial"
+                                    className="flex-1 min-w-[180px] rounded border border-slate-700 bg-[#070A0F] px-2.5 py-1 font-mono text-xs text-slate-100 uppercase focus:border-blue-500 focus:outline-none"
+                                    autoFocus
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={savingSerial}
+                                    onClick={() => void handleSaveSerialInline()}
+                                    className="rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap"
+                                  >
+                                    {savingSerial ? 'Saving...' : 'Save'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingSerial(false);
+                                      setSerialDraft(report.serialNumber);
+                                    }}
+                                    className="rounded border border-slate-700 p-1 text-slate-400 hover:text-slate-200"
+                                    aria-label="Cancel serial edit"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className={`font-mono text-xs font-semibold tabular-nums break-all ${valColor}`}>
+                                    {row.value}
+                                  </div>
+                                  {row.secondary && (
+                                    <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums break-all">
+                                      {row.secondary}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 font-mono text-[11px] text-slate-500 align-top hidden md:table-cell whitespace-nowrap">
+                              {row.source}
+                            </td>
+                            <td className="px-5 py-3 text-right align-top whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                {row.editableSerial && !editingSerial && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingSerial(true)}
+                                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111822] px-2 py-1 text-[11px] text-slate-200 hover:border-slate-600 whitespace-nowrap"
+                                    title="Edit and cache Serial Number for this ECID"
+                                  >
+                                    <Pencil className="h-3 w-3 text-blue-400" />
+                                    <span>Edit</span>
+                                  </button>
+                                )}
+                                {row.copyable && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void copyValue(row.key, row.value)}
+                                    className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#090D14] px-2 py-1 text-[11px] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                                    title={`Copy ${row.label}`}
+                                  >
+                                    {copiedKey === row.key ? (
+                                      <Check className="h-3 w-3 text-emerald-400" />
+                                    ) : (
+                                      <Clipboard className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </React.Fragment>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      ) : (
+        <section className="rounded-lg border border-slate-800 bg-[#0D121A] p-8 text-center space-y-3">
+          <Cpu className="mx-auto h-7 w-7 text-slate-600" />
+          <div className="text-sm font-semibold text-slate-200">
+            {report && !report.detected
+              ? 'No Apple Target Detected During Last Pull'
+              : 'No Hardware Info Pull Run Yet'}
+          </div>
+          <p className="text-xs text-slate-400 max-w-xl mx-auto leading-relaxed">
+            {report && !report.detected
+              ? 'None of the enabled probes detected a connected MacBook on USB-C or Serial UART. Verify the target is plugged into its designated DFU port with a USB-C data cable, then click Pull Device Info again.'
+              : 'Click Pull Device Info above to run the 4-stage diagnostic probe sequence. Serial numbers are pulled live in Normal, Recovery, or Serial UART mode—and automatically filled from your local ECID cache when the Mac is in DFU mode.'}
+          </p>
+          {!pullState.running && (
+            <div className="pt-1 flex items-center justify-center gap-2.5">
+              <button
+                type="button"
+                disabled={enabledProbeCount === 0}
+                onClick={() => void handleRunPull()}
+                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45 whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Pull Device Info Now</span>
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+};
