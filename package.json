@@ -10,7 +10,10 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "tauri:dev": "npx @tauri-apps/cli dev",
-    "tauri:build": "npx @tauri-apps/cli build"
+    "tauri:build": "npx @tauri-apps/cli build",
+    "build:macos": "bash ./build_macos_apps.sh",
+    "build:xcode": "bash ./build_macos_apps.sh --xcode-only",
+    "build:vscode": "bash ./build_macos_apps.sh --vscode-only"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

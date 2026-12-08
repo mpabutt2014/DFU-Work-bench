@@ -65,6 +65,11 @@ ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:4173",
     "http://localhost:4173",
+    "http://127.0.0.1:8765",
+    "http://localhost:8765",
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
 ]
 
 ALLOWED_FIRMWARE_HOSTS = {
@@ -5035,3 +5040,45 @@ async def ws_serial(ws: WebSocket) -> None:
         hub.disconnect("serial", ws)
     except Exception:
         hub.disconnect("serial", ws)
+
+
+# ------------------------------------------------------------------------------
+# Optional Static Frontend Serving (Used by Native Xcode macOS .app Wrapper)
+# ------------------------------------------------------------------------------
+DIST_DIR = Path(os.environ.get("APPLEDFU_DIST_DIR", str(ROOT_DIR / "dist"))).resolve()
+
+
+@app.get("/", include_in_schema=False)
+async def serve_spa_root() -> FileResponse:
+    index_file = DIST_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(path=str(index_file), media_type="text/html")
+    raise HTTPException(status_code=404, detail="Frontend bundle (dist/index.html) not found. Run npm run build.")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_spa_assets(full_path: str) -> FileResponse:
+    if full_path.startswith("api/") or full_path.startswith("ws/"):
+        raise HTTPException(status_code=404, detail="Not found")
+    if not DIST_DIR.is_dir():
+        raise HTTPException(status_code=404, detail="Frontend bundle not found.")
+    candidate = (DIST_DIR / full_path).resolve()
+    try:
+        candidate.relative_to(DIST_DIR)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid asset path.")
+    if candidate.is_file():
+        return FileResponse(path=str(candidate))
+    index_file = DIST_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(path=str(index_file), media_type="text/html")
+    raise HTTPException(status_code=404, detail="Not found")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.environ.get("APPLEDFU_HOST", "127.0.0.1")
+    port = int(os.environ.get("APPLEDFU_PORT", "8765"))
+    uvicorn.run(app, host=host, port=port, log_level="info")
+

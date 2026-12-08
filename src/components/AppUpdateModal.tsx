@@ -11,6 +11,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Terminal,
   X,
 } from 'lucide-react';
 import type { AppUpdateStatus } from '../types';
@@ -74,6 +75,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
     }
   });
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedBuildCmd, setCopiedBuildCmd] = useState(false);
 
   const [updateState, setUpdateState] = useState<AppUpdateStatus>(() => ({
     currentVersion: APP_VERSION,
@@ -198,6 +200,17 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
       await navigator.clipboard.writeText(cmd);
       setCopiedCmd(true);
       window.setTimeout(() => setCopiedCmd(false), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const handleCopyLocalBuildCmd = async () => {
+    const cmd = 'chmod +x build_macos_apps.sh Build_MacOS_Apps.command && ./build_macos_apps.sh';
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedBuildCmd(true);
+      window.setTimeout(() => setCopiedBuildCmd(false), 1800);
     } catch {
       // Clipboard blocked
     }
@@ -384,6 +397,46 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
                 className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
               >
                 {copiedCmd ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    <span className="text-emerald-400">Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Clipboard className="h-3 w-3" />
+                    <span>Copy</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* One-Command Local macOS Builder (Xcode + VS Code) */}
+          <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
+                <Terminal className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Auto-Build .app &amp; .dmg Locally (Xcode + VS Code)</span>
+              </div>
+              <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
+                Outputs ./dist-macos/
+              </span>
+            </div>
+
+            <p className="text-[11px] text-[var(--wb-text-muted)] leading-relaxed">
+              Run once in Mac Terminal (or double-click `Build_MacOS_Apps.command` in Finder) to detect your installed Xcode &amp; VS Code toolchains and automatically build `.app` and `.dmg` installers from both builders:
+            </p>
+
+            <div className="flex items-center justify-between gap-2 rounded border border-[var(--wb-border)] bg-[var(--wb-terminal)] px-3 py-2 font-mono text-[11px] text-slate-200">
+              <code className="truncate">
+                chmod +x build_macos_apps.sh Build_MacOS_Apps.command &amp;&amp; ./build_macos_apps.sh
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopyLocalBuildCmd()}
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+              >
+                {copiedBuildCmd ? (
                   <>
                     <Check className="h-3 w-3 text-emerald-400" />
                     <span className="text-emerald-400">Copied</span>

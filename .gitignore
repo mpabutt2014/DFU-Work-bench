@@ -1,6 +1,9 @@
 node_modules/
 build/
 dist/
+dist-macos/
+src-tauri/target/
+venv/
 coverage/
 .DS_Store
 *.log

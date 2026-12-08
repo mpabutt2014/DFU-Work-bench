@@ -59,6 +59,8 @@ const CONFIGURED_BRIDGE_URL = (import.meta.env.VITE_BRIDGE_URL as string | undef
 
 function isLocalhostHost(): boolean {
   if (typeof window === 'undefined') return false;
+  const proto = window.location.protocol;
+  if (proto !== 'http:' && proto !== 'https:') return false;
   const h = window.location.hostname;
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }

@@ -1,0 +1,44 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build macOS .app & .dmg (Xcode + VS Code)",
+      "type": "shell",
+      "command": "chmod +x ./build_macos_apps.sh && ./build_macos_apps.sh",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Build macOS .app & .dmg (Xcode Only)",
+      "type": "shell",
+      "command": "chmod +x ./build_macos_apps.sh && ./build_macos_apps.sh --xcode-only",
+      "group": "build",
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Build macOS .app & .dmg (VS Code / Tauri Only)",
+      "type": "shell",
+      "command": "chmod +x ./build_macos_apps.sh && ./build_macos_apps.sh --vscode-only",
+      "group": "build",
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": []
+    }
+  ]
+}

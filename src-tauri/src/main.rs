@@ -44,6 +44,10 @@ fn resolve_python_binary(script_path: &Path) -> PathBuf {
             if root_venv.is_file() {
                 return root_venv;
             }
+            let setup_venv = project_root.join("venv").join("bin").join("python");
+            if setup_venv.is_file() {
+                return setup_venv;
+            }
         }
     }
 
