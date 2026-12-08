@@ -58,6 +58,7 @@ DEVICE_DB_FILE = DEVICE_DB_DIR / "devices.json"
 SETTINGS_FILE = DEVICE_DB_DIR / "settings.json"
 IPSW_META_FILE = IPSW_CACHE_DIR / ".cache_index.json"
 SERIAL_LOGS_DIR = DATA_DIR / "serial_logs"
+UPDATES_DIR = DATA_DIR / "updates"
 VERSION_FILE = ROOT_DIR / "version.json"
 BOOTSTRAP_SCRIPT = Path(__file__).resolve().parent / "bootstrap_runtime.sh"
 PRIVILEGED_MACVDM_DIR = Path("/usr/local/libexec/appledfu")
@@ -80,7 +81,7 @@ def _load_app_version() -> str:
 
 APP_VERSION = _load_app_version()
 
-for _dir in (TOOLS_DIR, IPSW_CACHE_DIR, DEVICE_DB_DIR, ECID_SESSIONS_DIR, SERIAL_LOGS_DIR):
+for _dir in (TOOLS_DIR, IPSW_CACHE_DIR, DEVICE_DB_DIR, ECID_SESSIONS_DIR, SERIAL_LOGS_DIR, UPDATES_DIR):
     _dir.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_ORIGINS = [
@@ -126,8 +127,40 @@ TAG_PATTERNS: dict[str, re.Pattern[str]] = {
 IS_MACOS = platform.system() == "Darwin"
 HOME_DIR = Path.home()
 
-# Standard macOS firmware cache directories used by Apple Configurator, Finder, and user drives
-DEFAULT_MACOS_IPSW_SOURCES: list[dict[str, str]] = [
+# Standard macOS firmware cache directories used by Apple Configurator, Finder, and user drives.
+# Sources marked requiresFullDiskAccess=True are TCC-protected on macOS Sonoma/Sequoia and are ONLY
+# scanned automatically when Full Disk Access is already granted (preventing repeated OS folder popups).
+DEFAULT_MACOS_IPSW_SOURCES: list[dict[str, Any]] = [
+    {
+        "id": "finder_mac",
+        "label": "Finder — Mac Software Updates",
+        "path": str(HOME_DIR / "Library/iTunes/Mac Software Updates"),
+        "requiresFullDiskAccess": False,
+    },
+    {
+        "id": "finder_iphone",
+        "label": "Finder — iPhone Software Updates",
+        "path": str(HOME_DIR / "Library/iTunes/iPhone Software Updates"),
+        "requiresFullDiskAccess": False,
+    },
+    {
+        "id": "finder_ipad",
+        "label": "Finder — iPad Software Updates",
+        "path": str(HOME_DIR / "Library/iTunes/iPad Software Updates"),
+        "requiresFullDiskAccess": False,
+    },
+    {
+        "id": "mobilesync_updates",
+        "label": "macOS MobileSync Software Updates",
+        "path": str(HOME_DIR / "Library/Application Support/MobileSync/Software Updates"),
+        "requiresFullDiskAccess": False,
+    },
+    {
+        "id": "users_shared",
+        "label": "macOS Shared Folder",
+        "path": "/Users/Shared",
+        "requiresFullDiskAccess": False,
+    },
     {
         "id": "apple_configurator",
         "label": "Apple Configurator Firmware Cache",
@@ -135,6 +168,7 @@ DEFAULT_MACOS_IPSW_SOURCES: list[dict[str, str]] = [
             HOME_DIR
             / "Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware"
         ),
+        "requiresFullDiskAccess": True,
     },
     {
         "id": "apple_configurator_2",
@@ -143,46 +177,25 @@ DEFAULT_MACOS_IPSW_SOURCES: list[dict[str, str]] = [
             HOME_DIR
             / "Library/Containers/com.apple.configurator.ui/Data/Library/Caches/Firmware"
         ),
-    },
-    {
-        "id": "finder_mac",
-        "label": "Finder — Mac Software Updates",
-        "path": str(HOME_DIR / "Library/iTunes/Mac Software Updates"),
-    },
-    {
-        "id": "finder_iphone",
-        "label": "Finder — iPhone Software Updates",
-        "path": str(HOME_DIR / "Library/iTunes/iPhone Software Updates"),
-    },
-    {
-        "id": "finder_ipad",
-        "label": "Finder — iPad Software Updates",
-        "path": str(HOME_DIR / "Library/iTunes/iPad Software Updates"),
-    },
-    {
-        "id": "mobilesync_updates",
-        "label": "macOS MobileSync Software Updates",
-        "path": str(HOME_DIR / "Library/Application Support/MobileSync/Software Updates"),
+        "requiresFullDiskAccess": True,
     },
     {
         "id": "user_downloads",
         "label": "User Downloads Folder",
         "path": str(HOME_DIR / "Downloads"),
+        "requiresFullDiskAccess": True,
     },
     {
         "id": "user_desktop",
         "label": "User Desktop Folder",
         "path": str(HOME_DIR / "Desktop"),
+        "requiresFullDiskAccess": True,
     },
     {
         "id": "user_documents",
         "label": "User Documents Folder",
         "path": str(HOME_DIR / "Documents"),
-    },
-    {
-        "id": "users_shared",
-        "label": "macOS Shared Folder",
-        "path": "/Users/Shared",
+        "requiresFullDiskAccess": True,
     },
 ]
 
@@ -235,12 +248,14 @@ class IpswAutoResolveRequest(BaseModel):
 class IpswPullSystemRequest(BaseModel):
     sourcePaths: Optional[list[str]] = None
     mode: Literal["copy", "link"] = "link"
+    deepMacScan: bool = True
 
 
 class ScanSettingsRequest(BaseModel):
     customFolders: Optional[list[str]] = None
     autoPullSystemIpsw: Optional[bool] = None
     autoDownloadMissingIpsw: Optional[bool] = None
+    autoUpdateFirmware: Optional[bool] = None
     ecidLogMode: Optional[Literal["append", "new_file"]] = None
 
 
@@ -249,6 +264,7 @@ class RestoreRequest(BaseModel):
     ipswFilename: Optional[str] = None
     mode: Literal["revive", "restore"]
     confirmErase: Optional[str] = None
+    autoSelectLatest: bool = True
 
 
 class SerialStartRequest(BaseModel):
@@ -646,6 +662,7 @@ def load_settings() -> dict[str, Any]:
         "customFolders": raw.get("customFolders") if isinstance(raw.get("customFolders"), list) else [],
         "autoPullSystemIpsw": bool(raw.get("autoPullSystemIpsw", True)),
         "autoDownloadMissingIpsw": bool(raw.get("autoDownloadMissingIpsw", True)),
+        "autoUpdateFirmware": bool(raw.get("autoUpdateFirmware", True)),
         "ecidLogMode": raw.get("ecidLogMode") if raw.get("ecidLogMode") in ("append", "new_file") else "append",
     }
 
@@ -1344,6 +1361,7 @@ APPLE_SILICON_PREFIXES = (
     "Mac14,",
     "Mac15,",
     "Mac16,",
+    "Mac17,",
     "MacBookAir10,",
     "MacBookPro17,",
     "MacBookPro18,",
@@ -1877,7 +1895,7 @@ def load_ipsw_cache_list(force: bool = False) -> list[dict[str, Any]]:
     return list(entries)
 
 
-def get_configured_scan_sources() -> list[dict[str, str]]:
+def get_configured_scan_sources() -> list[dict[str, Any]]:
     settings = load_settings()
     sources = list(DEFAULT_MACOS_IPSW_SOURCES)
     seen_paths = {s["path"] for s in sources}
@@ -1889,6 +1907,8 @@ def get_configured_scan_sources() -> list[dict[str, str]]:
                     "id": f"custom_{idx}",
                     "label": f"Custom Folder ({Path(expanded).name or expanded})",
                     "path": expanded,
+                    "requiresFullDiskAccess": False,
+                    "userCustom": True,
                 }
             )
             seen_paths.add(expanded)
@@ -1907,9 +1927,47 @@ SKIP_WALK_DIRS = {
     "Photos Library.photoslibrary",
 }
 
+# Top-level home folders protected by macOS TCC (entering these without Full Disk Access
+# triggers repeated "would like to access files in your Downloads/Desktop/Documents folder" popups).
+TCC_PROTECTED_HOME_DIRS = {
+    "Downloads",
+    "Desktop",
+    "Documents",
+    "Pictures",
+    "Movies",
+    "Music",
+    "Public",
+    "Applications",
+    "Library",
+}
 
-def _spotlight_find_ipsws() -> list[Path]:
-    """Use macOS Spotlight (mdfind) to discover .ipsw files anywhere on the MacBook instantly."""
+
+def _is_tcc_protected_path(path_obj: Path) -> bool:
+    """Pure string/path check (ZERO filesystem calls) to test if a path sits inside a macOS TCC-protected folder."""
+    if not IS_MACOS:
+        return False
+    raw = os.path.normpath(os.path.expanduser(str(path_obj)))
+    home_norm = os.path.normpath(str(HOME_DIR))
+    if raw == "/Volumes" or raw.startswith("/Volumes/"):
+        return True
+    if raw.startswith(home_norm + os.sep):
+        rel = raw[len(home_norm) + 1 :]
+        parts = rel.split(os.sep)
+        if not parts:
+            return False
+        top = parts[0]
+        if top in ("Downloads", "Desktop", "Documents", "Pictures", "Movies", "Music"):
+            return True
+        if top == "Library" and len(parts) >= 2:
+            if parts[1] in ("Containers", "Group Containers", "Calendars", "Contacts", "Mail", "Messages", "Safari"):
+                return True
+            if parts[1] == "Application Support" and len(parts) >= 3 and parts[2] == "com.apple.TCC":
+                return True
+    return False
+
+
+def _spotlight_find_ipsws(allow_protected: bool = False) -> list[Path]:
+    """Use macOS Spotlight (mdfind) to discover .ipsw files instantly without triggering TCC folder prompts."""
     if not IS_MACOS:
         return []
     mdfind_bin = shutil.which("mdfind") or "/usr/bin/mdfind"
@@ -1927,16 +1985,22 @@ def _spotlight_find_ipsws() -> list[Path]:
             return []
         found: list[Path] = []
         for raw_line in proc.stdout.splitlines():
-            p = Path(raw_line.strip())
-            if p.suffix.lower() == ".ipsw" and p.is_file():
+            trimmed = raw_line.strip()
+            if not trimmed or not trimmed.lower().endswith(".ipsw"):
+                continue
+            p = Path(trimmed)
+            # Filter BEFORE calling is_file()/stat() so macOS never triggers a Downloads/Desktop/Documents popup
+            if not allow_protected and _is_tcc_protected_path(p):
+                continue
+            if p.is_file():
                 found.append(p)
         return found
     except Exception:
         return []
 
 
-def _bounded_home_ipsw_walk(max_depth: int = 4) -> list[Path]:
-    """Safe bounded recursive scan across user home directory for unindexed .ipsw files."""
+def _bounded_home_ipsw_walk(max_depth: int = 4, allow_protected: bool = False) -> list[Path]:
+    """Safe bounded recursive scan across non-TCC user folders for unindexed .ipsw files."""
     found: list[Path] = []
     cache_resolved = str(IPSW_CACHE_DIR.resolve())
     home_str = str(HOME_DIR.resolve())
@@ -1953,6 +2017,7 @@ def _bounded_home_ipsw_walk(max_depth: int = 4) -> list[Path]:
                     d for d in dirs
                     if d not in SKIP_WALK_DIRS
                     and not (rel_depth == 0 and d == "Library")
+                    and not (rel_depth == 0 and not allow_protected and d in TCC_PROTECTED_HOME_DIRS)
                     and not d.startswith(".")
                 ]
             for fn in files:
@@ -1963,7 +2028,7 @@ def _bounded_home_ipsw_walk(max_depth: int = 4) -> list[Path]:
     return found
 
 
-def scan_macos_system_ipsws(deep_mac_scan: bool = True) -> dict[str, Any]:
+def scan_macos_system_ipsws(deep_mac_scan: bool = True, include_protected: bool = False) -> dict[str, Any]:
     sources = get_configured_scan_sources()
     existing_cached = {p.name: p.stat().st_size for p in IPSW_CACHE_DIR.glob("*.ipsw")}
     cache_dir_prefix = str(IPSW_CACHE_DIR.resolve()) + os.sep
@@ -1971,8 +2036,15 @@ def scan_macos_system_ipsws(deep_mac_scan: bool = True) -> dict[str, Any]:
     discovered_files: list[dict[str, Any]] = []
     seen_realpaths: set[str] = set()
 
+    # Check Full Disk Access silently (ZERO macOS popups). Only scan TCC-protected locations
+    # (Downloads, Desktop, Documents, Apple Configurator containers) when FDA is active or explicitly requested.
+    has_fda, _ = _check_full_disk_access()
+    allow_protected = bool(has_fda or include_protected or not IS_MACOS)
+
     def _register_ipsw(fp: Path, source_id: str, source_label: str) -> bool:
         try:
+            if not allow_protected and _is_tcc_protected_path(fp):
+                return False
             if not fp.is_file():
                 return False
             real = str(fp.resolve())
@@ -1980,7 +2052,11 @@ def scan_macos_system_ipsws(deep_mac_scan: bool = True) -> dict[str, Any]:
                 return False
             seen_realpaths.add(real)
             meta = inspect_ipsw_archive(fp, source_label=source_label)
-            meta["alreadyInCache"] = fp.name in existing_cached and existing_cached[fp.name] == meta["sizeBytes"]
+            sanitized_name = re.sub(r"[^A-Za-z0-9._-]", "_", fp.name)
+            meta["alreadyInCache"] = (
+                (fp.name in existing_cached and existing_cached[fp.name] == meta["sizeBytes"])
+                or (sanitized_name in existing_cached and existing_cached[sanitized_name] == meta["sizeBytes"])
+            )
             meta["sourceId"] = source_id
             meta["sourcePath"] = real
             discovered_files.append(meta)
@@ -1990,6 +2066,26 @@ def scan_macos_system_ipsws(deep_mac_scan: bool = True) -> dict[str, Any]:
 
     for src in sources:
         folder = Path(src["path"]).expanduser()
+        requires_fda = bool(src.get("requiresFullDiskAccess")) or (
+            not src.get("userCustom") and _is_tcc_protected_path(folder)
+        )
+
+        # Avoid calling folder.exists() / os.listdir() on TCC-protected folders when FDA is off
+        # so macOS NEVER pops up repeated "would like to access files in your Downloads folder" prompts.
+        if requires_fda and not allow_protected:
+            folders_report.append(
+                {
+                    "id": src["id"],
+                    "label": src["label"],
+                    "path": str(folder),
+                    "exists": True,
+                    "readable": False,
+                    "foundCount": 0,
+                    "error": "Skipped (enable optional Full Disk Access once to scan without macOS popups)",
+                }
+            )
+            continue
+
         exists = folder.exists() and folder.is_dir()
         readable = False
         found_count = 0
@@ -2004,7 +2100,7 @@ def scan_macos_system_ipsws(deep_mac_scan: bool = True) -> dict[str, Any]:
                     if _register_ipsw(fp, src["id"], src["label"]):
                         found_count += 1
             except PermissionError:
-                error_msg = "macOS permission required (grant Terminal/Python Full Disk Access in System Settings -> Privacy & Security)"
+                error_msg = "macOS permission required (optional Full Disk Access in System Settings -> Privacy & Security)"
             except Exception as exc:
                 error_msg = str(exc)
 
@@ -2022,10 +2118,10 @@ def scan_macos_system_ipsws(deep_mac_scan: bool = True) -> dict[str, Any]:
 
     spotlight_found = 0
     if deep_mac_scan:
-        for fp in _spotlight_find_ipsws():
+        for fp in _spotlight_find_ipsws(allow_protected=allow_protected):
             if _register_ipsw(fp, "macos_spotlight", f"MacBook Spotlight ({fp.parent.name})"):
                 spotlight_found += 1
-        for fp in _bounded_home_ipsw_walk(max_depth=4):
+        for fp in _bounded_home_ipsw_walk(max_depth=4, allow_protected=allow_protected):
             if _register_ipsw(fp, "macos_drive_walk", f"MacBook Drive ({fp.parent.name})"):
                 spotlight_found += 1
         folders_report.insert(
@@ -2033,7 +2129,11 @@ def scan_macos_system_ipsws(deep_mac_scan: bool = True) -> dict[str, Any]:
             {
                 "id": "macos_spotlight",
                 "label": "Whole-MacBook Spotlight & Drive Analyzer",
-                "path": "All mounted macOS volumes (iBridgeOS & UniversalMac)",
+                "path": (
+                    "All mounted macOS volumes (iBridgeOS & UniversalMac)"
+                    if allow_protected
+                    else "Zero-popup Finder, MobileSync & non-protected MacBook folders"
+                ),
                 "exists": True,
                 "readable": True,
                 "foundCount": spotlight_found,
@@ -2053,6 +2153,7 @@ def scan_macos_system_ipsws(deep_mac_scan: bool = True) -> dict[str, Any]:
             "ibridgeCount": len(ibridge_found),
             "universalMacCount": len(universal_found),
             "spotlightExtraCount": spotlight_found,
+            "fullDiskAccessActive": has_fda,
         },
         "settings": load_settings(),
         "timestamp": utc_now_iso(),
@@ -2270,7 +2371,24 @@ state: dict[str, Any] = {
     "devices": [],
     "demo_devices": json.loads(json.dumps(DEMO_DEVICES_TEMPLATE)),
     "active_job": None,
+    "active_job_task": None,
     "active_proc": None,
+    "active_downloads": {},
+    "remote_catalog_cache": {},
+    "firmware_auto": {
+        "phase": "idle",
+        "message": "Monitoring local macOS folders & Apple signed firmware servers.",
+        "targetEcid": None,
+        "targetIdentifier": None,
+        "targetChipFamily": None,
+        "firmwareKind": None,
+        "selectedFilename": None,
+        "activeDownloadJobId": None,
+        "downloadProgress": 0,
+        "remoteLatest": None,
+        "updateAvailable": False,
+        "lastCheckedAt": None,
+    },
     "serial_active": False,
     "serial_port": None,
     "serial_mode": None,
@@ -2426,6 +2544,40 @@ async def emit_serial_frame(source: str, line: str, log_handle: Any = None) -> N
 
 
 _last_auto_pull_ts: dict[str, float] = {}
+_auto_ensure_inflight: set[str] = set()
+
+
+async def _update_firmware_auto_state(**kwargs: Any) -> dict[str, Any]:
+    fa = state["firmware_auto"]
+    for k, v in kwargs.items():
+        fa[k] = v
+    fa["lastCheckedAt"] = utc_now_iso()
+    snapshot = dict(fa)
+    await hub.broadcast("telemetry", {"type": "firmware_auto_update", "firmwareAuto": snapshot})
+    return snapshot
+
+
+def _find_active_download_for_kind(fw_kind: Optional[str], filename: Optional[str] = None) -> Optional[dict[str, Any]]:
+    active_downloads: dict[str, dict[str, Any]] = state.get("active_downloads", {})
+    for info in active_downloads.values():
+        if info.get("status") != "running":
+            continue
+        if filename and info.get("filename") == filename:
+            return info
+        if fw_kind and info.get("firmwareKind") == fw_kind:
+            return info
+    return None
+
+
+def _compare_version_tuples(ver_a: str, ver_b: str) -> int:
+    def _to_tuple(v: str) -> tuple[int, ...]:
+        nums = [int(x) for x in re.findall(r"\d+", str(v or "0"))[:4]]
+        while len(nums) < 4:
+            nums.append(0)
+        return tuple(nums)
+
+    ta, tb = _to_tuple(ver_a), _to_tuple(ver_b)
+    return 1 if ta > tb else (-1 if ta < tb else 0)
 
 
 def _enrich_device_with_firmware_match(dev: dict[str, Any], cached_files: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2459,27 +2611,194 @@ def _enrich_device_with_firmware_match(dev: dict[str, Any], cached_files: list[d
     return dev
 
 
-async def _maybe_background_pull_for_device(dev: dict[str, Any]) -> None:
-    """When a DFU device connects and its iBridge/UniversalMac IPSW is not cached yet, scan the MacBook once."""
-    if dev.get("recommendedIpsw") or state["demo_mode"]:
-        return
+async def _auto_ensure_firmware_for_device(
+    dev: dict[str, Any],
+    *,
+    immediate: bool = False,
+    allow_remote_download: bool = True,
+) -> dict[str, Any]:
+    """
+    Fully autonomous firmware pipeline for any connected or post-DFU target:
+    1. Detect architecture/CPU & check local ./ipsw_cache.
+    2. If missing locally, automatically scan Finder & Apple Configurator folders and link into cache.
+    3. Query signed Apple servers for the latest authentic signed IPSW.
+    4. If missing locally (or a newer signed Apple build exists & autoUpdateFirmware is enabled),
+       automatically start downloading from Apple CDN in the background without prompting the user.
+    """
     settings = load_settings()
-    if not settings.get("autoPullSystemIpsw", True):
-        return
     fw_kind = str(dev.get("requiredFirmwareKind") or "universal_mac")
-    now_mono = time.monotonic()
-    if now_mono - _last_auto_pull_ts.get(fw_kind, 0.0) < 30.0:
-        return
-    _last_auto_pull_ts[fw_kind] = now_mono
+    ecid = str(dev.get("ecid") or "")
+    ptype = str(dev.get("productType") or dev.get("fallbackApiIdentifier") or "MacBookAir10,1")
+    if ptype in ("Unknown", "Apple Silicon / T2 Target", ""):
+        ptype = str(dev.get("fallbackApiIdentifier") or ("iBridge2,1" if fw_kind == "ibridge" else "MacBookAir10,1"))
+    chip_family = str(dev.get("chipFamily") or fw_kind)
+    dedup_key = f"{ecid}:{fw_kind}"
 
-    async def _bg_pull() -> None:
-        try:
+    if dedup_key in _auto_ensure_inflight:
+        return dict(state["firmware_auto"])
+
+    now_mono = time.monotonic()
+    cooldown = 5.0 if immediate else 45.0
+    if not immediate and (now_mono - _last_auto_pull_ts.get(dedup_key, 0.0)) < cooldown:
+        return dict(state["firmware_auto"])
+    _last_auto_pull_ts[dedup_key] = now_mono
+
+    _auto_ensure_inflight.add(dedup_key)
+    try:
+        # Check if a download for this firmwareKind is already running
+        running_dl = _find_active_download_for_kind(fw_kind)
+        if running_dl:
+            return await _update_firmware_auto_state(
+                phase="downloading",
+                message=f"Background download in progress for {chip_family}: {running_dl['filename']} ({running_dl.get('progressPercent', 0)}%).",
+                targetEcid=ecid,
+                targetIdentifier=ptype,
+                targetChipFamily=chip_family,
+                firmwareKind=fw_kind,
+                selectedFilename=running_dl.get("filename"),
+                activeDownloadJobId=running_dl.get("jobId"),
+                downloadProgress=int(running_dl.get("progressPercent", 0)),
+            )
+
+        cached = load_ipsw_cache_list(force=immediate)
+        best = select_best_ipsw_for_device(cached, dev)
+
+        # Step 1: If missing in local cache, automatically pull from Finder / Apple Configurator / Downloads
+        if not best and settings.get("autoPullSystemIpsw", True):
+            await _update_firmware_auto_state(
+                phase="scanning_local",
+                message=f"Searching Finder & Apple Configurator caches for {chip_family} ({fw_kind})...",
+                targetEcid=ecid,
+                targetIdentifier=ptype,
+                targetChipFamily=chip_family,
+                firmwareKind=fw_kind,
+                selectedFilename=None,
+                activeDownloadJobId=None,
+                downloadProgress=0,
+            )
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
-        except Exception:
-            pass
+            cached = load_ipsw_cache_list(force=True)
+            best = select_best_ipsw_for_device(cached, dev)
+            if best:
+                _enrich_device_with_firmware_match(dev, cached)
 
-    asyncio.create_task(_bg_pull())
+        # Step 2: Query signed Apple servers (cached with TTL) to check latest authentic signed build
+        await _update_firmware_auto_state(
+            phase="checking_apple",
+            message=f"Checking signed Apple servers for latest {chip_family} firmware ({ptype})...",
+            targetEcid=ecid,
+            targetIdentifier=ptype,
+            targetChipFamily=chip_family,
+            firmwareKind=fw_kind,
+            selectedFilename=best["filename"] if best else None,
+            activeDownloadJobId=None,
+            downloadProgress=0,
+        )
+        api_id = "iBridge2,14" if fw_kind == "ibridge" and not ptype.startswith("iBridge") else ptype
+        remote_latest, remote_err = await fetch_apple_latest_firmware(
+            api_id,
+            firmware_kind=fw_kind,
+            force_refresh=immediate,
+        )
+
+        update_available = False
+        if remote_latest:
+            if not best:
+                update_available = True
+            else:
+                same_build = (best.get("buildId") or "").strip().lower() == (remote_latest.get("buildId") or "").strip().lower()
+                newer_ver = _compare_version_tuples(remote_latest.get("version", ""), best.get("version", "")) > 0
+                update_available = (not same_build) and (newer_ver or best.get("buildId") in ("Unknown", ""))
+
+        should_download = (
+            allow_remote_download
+            and not state["demo_mode"]
+            and remote_latest is not None
+            and (
+                (not best and settings.get("autoDownloadMissingIpsw", True))
+                or (best is not None and update_available and settings.get("autoUpdateFirmware", True))
+            )
+        )
+
+        if should_download and remote_latest is not None:
+            job_id, filename = start_ipsw_download_task(
+                identifier=remote_latest["identifier"],
+                url=remote_latest["url"],
+                version=remote_latest["version"],
+                build_id=remote_latest["buildId"],
+                sha1_expected=remote_latest.get("sha1"),
+                purge_old_builds=True,
+                firmware_kind_hint=fw_kind,
+                background=True,
+            )
+            reason_prefix = (
+                f"Newer signed Apple build v{remote_latest['version']} ({remote_latest['buildId']}) found."
+                if best
+                else f"No local {fw_kind} IPSW found."
+            )
+            return await _update_firmware_auto_state(
+                phase="downloading",
+                message=f"{reason_prefix} Auto-downloading {filename} from Apple CDN in background...",
+                targetEcid=ecid,
+                targetIdentifier=ptype,
+                targetChipFamily=chip_family,
+                firmwareKind=fw_kind,
+                selectedFilename=best["filename"] if best else filename,
+                activeDownloadJobId=job_id,
+                downloadProgress=2,
+                remoteLatest=remote_latest,
+                updateAvailable=True,
+            )
+
+        if best:
+            msg = (
+                f"Auto-selected {best['filename']} (v{best.get('version', '?')} · {best.get('buildId', '?')}) for {chip_family}."
+                if not update_available
+                else f"Using cached {best['filename']} (Apple signed v{remote_latest['version']} available)."
+            )
+            return await _update_firmware_auto_state(
+                phase="ready",
+                message=msg,
+                targetEcid=ecid,
+                targetIdentifier=ptype,
+                targetChipFamily=chip_family,
+                firmwareKind=fw_kind,
+                selectedFilename=best["filename"],
+                activeDownloadJobId=None,
+                downloadProgress=100,
+                remoteLatest=remote_latest,
+                updateAvailable=update_available,
+            )
+
+        return await _update_firmware_auto_state(
+            phase="error" if remote_err else "idle",
+            message=remote_err or f"No local or signed Apple firmware resolved yet for {ptype}.",
+            targetEcid=ecid,
+            targetIdentifier=ptype,
+            targetChipFamily=chip_family,
+            firmwareKind=fw_kind,
+            selectedFilename=None,
+            activeDownloadJobId=None,
+            downloadProgress=0,
+            remoteLatest=remote_latest,
+            updateAvailable=update_available,
+        )
+    finally:
+        _auto_ensure_inflight.discard(dedup_key)
+
+
+async def _maybe_background_pull_for_device(dev: dict[str, Any]) -> None:
+    """Trigger autonomous local-search + signed Apple server sync whenever a device connects."""
+    fw_kind = str(dev.get("requiredFirmwareKind") or "universal_mac")
+    ecid = str(dev.get("ecid") or "")
+    dedup_key = f"{ecid}:{fw_kind}"
+    if dedup_key in _auto_ensure_inflight:
+        return
+    now_mono = time.monotonic()
+    if now_mono - _last_auto_pull_ts.get(dedup_key, 0.0) < 45.0:
+        return
+    asyncio.create_task(_auto_ensure_firmware_for_device(dict(dev), immediate=False))
 
 
 async def get_current_devices() -> list[dict[str, Any]]:
@@ -2536,6 +2855,7 @@ async def telemetry_poller_loop() -> None:
                     "timestamp": utc_now_iso(),
                     "demoMode": state["demo_mode"],
                     "devices": devices,
+                    "firmwareAuto": dict(state["firmware_auto"]),
                     "serialActive": state["serial_active"],
                     "serialPort": state["serial_port"],
                     "serialLogFile": state["serial_log_file"],
@@ -2552,6 +2872,13 @@ async def auto_pull_on_startup() -> None:
         if settings.get("autoPullSystemIpsw", True):
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
+        # Warm signed Apple catalog metadata for both UniversalMac and T2 iBridgeOS in background
+        if not state["demo_mode"]:
+            await asyncio.gather(
+                fetch_apple_latest_firmware("MacBookAir10,1", firmware_kind="universal_mac"),
+                fetch_apple_latest_firmware("iBridge2,14", firmware_kind="ibridge"),
+                return_exceptions=True,
+            )
     except Exception:
         pass
 
@@ -2726,11 +3053,11 @@ async def download_github_dmg_in_app(req: DmgDownloadRequest) -> dict[str, Any]:
     if not raw_name.lower().endswith(".dmg") or not SAFE_FILENAME_RE.match(raw_name):
         raw_name = f"AppleDFU-Workbench-update-{int(time.time())}.dmg"
 
-    downloads_dir = HOME_DIR / "Downloads"
-    downloads_dir.mkdir(parents=True, exist_ok=True)
-    target_path = (downloads_dir / raw_name).resolve()
+    # Store downloaded app updates inside Application Support (zero macOS Downloads TCC popups)
+    UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = (UPDATES_DIR / raw_name).resolve()
     try:
-        target_path.relative_to(downloads_dir.resolve())
+        target_path.relative_to(UPDATES_DIR.resolve())
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid download filename.")
 
@@ -2788,28 +3115,38 @@ class OpenSettingsRequest(BaseModel):
 
 
 def _check_full_disk_access() -> tuple[bool, str]:
+    """
+    100% silent, non-prompting macOS Full Disk Access check.
+    Reads the system-wide TCC database file in read-only mode (/Library/Application Support/com.apple.TCC/TCC.db).
+    Unlike ~/Downloads or Apple Configurator containers, this probe NEVER pops up an interactive macOS
+    permission dialog — it silently succeeds if Full Disk Access is enabled, or raises PermissionError otherwise.
+    """
     if not IS_MACOS:
         return True, "Simulated Lab mode (Full Disk Access applies to macOS hosts)."
-    probe_dirs = [
-        HOME_DIR / "Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware",
-        HOME_DIR / "Library/Containers/com.apple.configurator.ui/Data/Library/Caches/Firmware",
-        HOME_DIR / "Library/Application Support/com.apple.TCC",
+    silent_fda_probes = [
+        Path("/Library/Application Support/com.apple.TCC/TCC.db"),
+        HOME_DIR / "Library/Safari/CloudTabs.db",
     ]
-    saw_existing = False
-    for p in probe_dirs:
-        if not p.exists():
-            continue
-        saw_existing = True
+    for probe in silent_fda_probes:
         try:
-            os.listdir(p)
-            return True, f"Readable: {p.name}"
+            with probe.open("rb"):
+                return (
+                    True,
+                    "Full Disk Access active — Apple Configurator, Finder, and Downloads firmware caches scan silently without popups.",
+                )
         except PermissionError:
-            return False, f"macOS privacy protection blocked reading {p}. Enable Full Disk Access once in System Settings."
+            return (
+                False,
+                "Optional: Enable Full Disk Access once in System Settings if you also want to auto-pull IPSWs from Apple Configurator or Downloads without macOS folder popups. (The app already auto-downloads signed Apple IPSWs silently without this.)",
+            )
+        except FileNotFoundError:
+            continue
         except OSError:
             continue
-    if not saw_existing:
-        return True, "No restricted Apple Configurator cache folders present yet."
-    return False, "Enable Full Disk Access once in macOS System Settings to scan Apple Configurator firmware caches."
+    return (
+        False,
+        "Optional: Enable Full Disk Access once in System Settings to scan Apple Configurator and Downloads caches silently.",
+    )
 
 
 async def _check_vdm_permanent_auth() -> tuple[str, str]:
@@ -2921,33 +3258,25 @@ async def diagnose_all_permissions() -> dict[str, Any]:
         }
     )
 
-    # 4. Local App Support Storage, Downloads & External Drives
+    # 4. Local App Support Storage, IPSW Cache & In-App Updates (100% exempt from macOS Downloads/Desktop TCC popups)
     storage_ok = True
     storage_notes: list[str] = []
     try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        for required_dir in (DATA_DIR, IPSW_CACHE_DIR, UPDATES_DIR):
+            required_dir.mkdir(parents=True, exist_ok=True)
         probe_file = DATA_DIR / ".perm_probe"
         probe_file.write_text("ok", encoding="utf-8")
         probe_file.unlink(missing_ok=True)
-        storage_notes.append("App Support writable")
+        storage_notes.append("App Support, IPSW cache & in-app updates writable (zero macOS folder popups)")
     except OSError as exc:
         storage_ok = False
         storage_notes.append(f"App Support error: {exc}")
 
-    try:
-        downloads_dir = HOME_DIR / "Downloads"
-        downloads_dir.mkdir(parents=True, exist_ok=True)
-        os.listdir(downloads_dir)
-        storage_notes.append("Downloads accessible")
-    except OSError:
-        storage_ok = False
-        storage_notes.append("Downloads folder requires macOS approval")
-
     items.append(
         {
             "id": "app_storage_downloads",
-            "title": "App Storage, ECID Database & Downloads Access",
-            "scope": "Persistent ECID Repair Logs, IPSW Cache & In-App .dmg Updates",
+            "title": "App Storage, ECID Database & In-App Updates",
+            "scope": "Persistent ECID Repair Logs, IPSW Cache & In-App .dmg Updates (Application Support)",
             "required": True,
             "status": "granted" if storage_ok else "needs_approval",
             "canAutoGrant": True,
@@ -3071,11 +3400,10 @@ async def api_grant_all_permissions() -> dict[str, Any]:
             if line.strip():
                 logs.append(line.strip())
 
-    # 2. Trigger one-time macOS folder approvals (Downloads & Removable Volumes) in the same pass
-    for folder in (HOME_DIR / "Downloads", Path("/Volumes")):
+    # 2. Ensure app-private Application Support directories are initialized (zero TCC folder prompts)
+    for app_dir in (DATA_DIR, IPSW_CACHE_DIR, UPDATES_DIR, SERIAL_LOGS_DIR):
         try:
-            if folder.exists():
-                os.listdir(folder)
+            app_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
 
@@ -3171,6 +3499,7 @@ async def toggle_demo(req: DemoToggleRequest) -> dict[str, Any]:
 
 
 @app.post("/api/settings")
+@app.put("/api/settings")
 async def update_settings(req: ScanSettingsRequest) -> dict[str, Any]:
     current = load_settings()
     if req.customFolders is not None:
@@ -3188,6 +3517,8 @@ async def update_settings(req: ScanSettingsRequest) -> dict[str, Any]:
         current["autoPullSystemIpsw"] = req.autoPullSystemIpsw
     if req.autoDownloadMissingIpsw is not None:
         current["autoDownloadMissingIpsw"] = req.autoDownloadMissingIpsw
+    if req.autoUpdateFirmware is not None:
+        current["autoUpdateFirmware"] = req.autoUpdateFirmware
     if req.ecidLogMode is not None:
         current["ecidLogMode"] = req.ecidLogMode
     save_settings(current)
@@ -3203,11 +3534,13 @@ async def list_devices() -> dict[str, Any]:
     return {
         "demoMode": state["demo_mode"],
         "devices": devices,
+        "firmwareAuto": dict(state["firmware_auto"]),
         "timestamp": utc_now_iso(),
     }
 
 
 @app.get("/api/device-db")
+@app.get("/api/devices/db")
 async def get_device_db() -> dict[str, Any]:
     items = await device_db.get_all()
     return {"records": items, "count": len(items)}
@@ -3222,6 +3555,28 @@ async def update_device_db_record(ecid: str, req: DeviceUpdateRequest) -> dict[s
         repair_notes=req.repairNotes,
     )
     return {"record": record}
+
+
+@app.put("/api/devices/{ecid}/serial")
+async def update_device_serial_alias(ecid: str, req: DeviceUpdateRequest) -> dict[str, Any]:
+    record = await device_db.update_manual_fields(
+        ecid=ecid,
+        serial_number=req.serialNumber,
+        model_name=req.modelName,
+        repair_notes=None,
+    )
+    return {"ok": True, "record": record}
+
+
+@app.put("/api/devices/{ecid}/notes")
+async def update_device_notes_alias(ecid: str, req: DeviceUpdateRequest) -> dict[str, Any]:
+    record = await device_db.update_manual_fields(
+        ecid=ecid,
+        serial_number=None,
+        model_name=None,
+        repair_notes=req.repairNotes,
+    )
+    return {"ok": True, "record": record}
 
 
 @app.post("/api/device-db/{ecid}/history")
@@ -3258,7 +3613,13 @@ async def download_ecid_session_log(ecid: str, filename: Optional[str] = Query(d
     return FileResponse(path=str(target), filename=target.name, media_type="text/plain")
 
 
+@app.get("/api/devices/{ecid}/logs/{filename}")
+async def download_ecid_session_log_by_path(ecid: str, filename: str) -> FileResponse:
+    return await download_ecid_session_log(ecid=ecid, filename=filename)
+
+
 @app.post("/api/device-db/{ecid}/new-session-file")
+@app.post("/api/devices/{ecid}/logs/new")
 async def create_new_ecid_session_file(ecid: str) -> dict[str, Any]:
     record = await device_db.create_new_session_file(ecid)
     return {"ok": True, "record": record}
@@ -3268,6 +3629,7 @@ async def create_new_ecid_session_file(ecid: str) -> dict[str, Any]:
 # One-Click USB-C DFU Mode Trigger (macvdmtool)
 # ------------------------------------------------------------------------------
 @app.post("/api/device/enter-dfu")
+@app.post("/api/device/dfu")
 async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
     canonical_ecid = normalize_ecid(req.ecid) if req.ecid else None
     job_id = f"dfu-{str(uuid.uuid4())[:8]}"
@@ -3296,7 +3658,13 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
         "logs": [],
     }
 
-    async def _record_dfu_line(source: str, stage: str, pct: int, msg: str, status_val: Literal["running", "completed", "failed"] = "running") -> None:
+    async def _record_dfu_line(
+        source: str,
+        stage: str,
+        pct: int,
+        msg: str,
+        status_val: Literal["running", "completed", "failed"] = "running",
+    ) -> None:
         captured_lines.append(msg)
         if attempt_meta is not None:
             device_db.append_attempt_line(Path(attempt_meta["path"]), source, msg)
@@ -3316,14 +3684,14 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
     await _record_dfu_line("macvdmtool", "Sending USB-PD VDM", 15, "Triggering USB-C PD VDM DFU sequence via macvdmtool...")
 
     if state["demo_mode"]:
-        await asyncio.sleep(0.45)
+        await asyncio.sleep(0.25)
         await _record_dfu_line(
             "macvdmtool",
             "Negotiating HPM VDM",
             55,
             "macvdmtool: Entering DFU mode via Apple Vendor Defined Message (0x05AC)...",
         )
-        await asyncio.sleep(0.45)
+        await asyncio.sleep(0.25)
         target_ecid = canonical_ecid
         for dev in state["demo_devices"]:
             if not target_ecid or dev["ecid"] == target_ecid:
@@ -3337,7 +3705,27 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
             for line in captured_lines:
                 device_db.append_attempt_line(Path(attempt_meta["path"]), "macvdmtool", line)
         canonical_ecid = target_ecid
-        final_msg = "USB target re-enumerated as Apple Mobile Device (DFU Mode / 0x1227)."
+
+        # Immediately enrich returned DFU device with CPU/Architecture & auto-selected IPSW
+        refreshed = await get_current_devices()
+        detected_dev = next((d for d in refreshed if d["ecid"] == canonical_ecid), refreshed[0] if refreshed else None)
+        fw_auto_snapshot: Optional[dict[str, Any]] = None
+        if detected_dev is not None:
+            hw_summary = (
+                f"Detected {detected_dev.get('chipFamily')} ({detected_dev.get('architecture')}) · "
+                f"ChipID {detected_dev.get('chipId')} · BoardID {detected_dev.get('boardId')} · "
+                f"ProductType {detected_dev.get('productType')} -> requires {detected_dev.get('requiredFirmwareKind')} IPSW."
+            )
+            await _record_dfu_line("hw-detect", "Classifying CPU & Firmware", 85, hw_summary)
+            fw_auto_snapshot = await _auto_ensure_firmware_for_device(dict(detected_dev), immediate=True, allow_remote_download=False)
+            refreshed = await get_current_devices()
+            detected_dev = next((d for d in refreshed if d["ecid"] == canonical_ecid), detected_dev)
+
+        final_msg = (
+            f"USB target re-enumerated in DFU Mode (0x1227) — "
+            f"{detected_dev.get('chipFamily', 'Apple Silicon')} ready"
+            + (f" with {detected_dev['recommendedIpsw']}." if detected_dev and detected_dev.get("recommendedIpsw") else ".")
+        )
         captured_lines.append(final_msg)
         if attempt_meta is not None:
             device_db.append_attempt_line(Path(attempt_meta["path"]), "usb-enum", final_msg)
@@ -3373,6 +3761,8 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
             "verdict": verdict,
             "attemptLogFile": attempt_filename,
             "failureReason": reason,
+            "detectedDevice": detected_dev,
+            "firmwareAuto": fw_auto_snapshot or dict(state["firmware_auto"]),
             "logs": state["active_job"]["logs"],
         }
 
@@ -3413,28 +3803,74 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
     await _record_dfu_line(
         "usb-enum",
         "Verifying USB 0x1227",
-        65,
-        "VDM sent. Polling USB bus & irecovery for DFU Mode (0x1227)...",
+        60,
+        "VDM sent. Rapidly polling USB bus & irecovery every 0.5s for DFU Mode (0x1227)...",
     )
 
     verified = False
-    for _ in range(10):
-        await asyncio.sleep(1.0)
+    detected_dev: Optional[dict[str, Any]] = None
+    for poll_idx in range(24):
+        await asyncio.sleep(0.5)
         devices = await poll_native_devices(device_db)
-        if any(d["mode"] == "DFU" and (not canonical_ecid or d["ecid"] == canonical_ecid) for d in devices):
+        dfu_match = next(
+            (d for d in devices if d["mode"] == "DFU" and (not canonical_ecid or d["ecid"] == canonical_ecid)),
+            None,
+        )
+        if dfu_match is None and canonical_ecid:
+            # Also catch newly-enumerated DFU device if ECID changed/was unknown before VDM
+            dfu_match = next((d for d in devices if d["mode"] == "DFU"), None)
+        if dfu_match is not None:
             verified = True
+            detected_dev = dfu_match
             if not canonical_ecid:
-                dfu_dev = next(d for d in devices if d["mode"] == "DFU")
-                canonical_ecid = dfu_dev["ecid"]
+                canonical_ecid = dfu_match["ecid"]
                 attempt_meta = await device_db.start_attempt_log(canonical_ecid, "dfu", job_id, "macvdmtool")
                 attempt_filename = attempt_meta["filename"]
                 for ln in captured_lines:
                     device_db.append_attempt_line(Path(attempt_meta["path"]), "macvdmtool", ln)
+            # Enrich immediately with architecture/CPU/ChipID/BoardID & auto-selected IPSW
+            cached_now = load_ipsw_cache_list(force=True)
+            for d in devices:
+                _enrich_device_with_firmware_match(d, cached_now)
+            state["devices"] = devices
+            detected_dev = dfu_match
             break
+
+    fw_auto_snapshot: Optional[dict[str, Any]] = None
+    if verified and detected_dev is not None:
+        hw_summary = (
+            f"Target identified: {detected_dev.get('chipFamily')} ({detected_dev.get('architecture')}) · "
+            f"CPID {detected_dev.get('chipId')} · BDID {detected_dev.get('boardId')} · "
+            f"ProductType {detected_dev.get('productType')} -> requires {detected_dev.get('requiredFirmwareKind')} firmware."
+        )
+        await _record_dfu_line("hw-detect", "Classifying CPU & Firmware", 85, hw_summary)
+        # Kick off autonomous background local-pull -> Apple signed server download immediately without blocking!
+        if detected_dev.get("recommendedIpsw"):
+            await _record_dfu_line(
+                "fw-auto",
+                "Firmware Matched",
+                92,
+                f"Auto-selected local IPSW {detected_dev['recommendedIpsw']} (v{detected_dev.get('recommendedIpswVersion', '?')}). Checking Apple servers for updates in background...",
+            )
+            asyncio.create_task(_auto_ensure_firmware_for_device(dict(detected_dev), immediate=True))
+        else:
+            await _record_dfu_line(
+                "fw-auto",
+                "Auto-Fetching Firmware",
+                92,
+                f"No cached {detected_dev.get('requiredFirmwareKind')} IPSW yet. Automatically searching Finder/Apple Configurator & downloading latest signed Apple build in background...",
+            )
+            asyncio.create_task(_auto_ensure_firmware_for_device(dict(detected_dev), immediate=True))
+        fw_auto_snapshot = dict(state["firmware_auto"])
 
     passed, verdict, failure_reason = evaluate_attempt_verdict("dfu", rc, captured_lines, verified_dfu=verified)
     if passed:
-        ok_msg = "Target confirmed in Apple Mobile Device (DFU Mode / 0x1227)."
+        ok_msg = (
+            f"Target confirmed in DFU Mode (0x1227) — {detected_dev.get('chipFamily', 'Apple Hardware')} "
+            f"({detected_dev.get('chipId', '')})"
+            if detected_dev
+            else "Target confirmed in Apple Mobile Device (DFU Mode / 0x1227)."
+        )
         if attempt_meta is not None:
             device_db.append_attempt_line(Path(attempt_meta["path"]), "usb-enum", ok_msg)
         await emit_job_log(
@@ -3462,7 +3898,7 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
                 failure_reason=None,
             )
     else:
-        fail_msg = failure_reason or "VDM command completed, but DFU 0x1227 did not enumerate within 10s."
+        fail_msg = failure_reason or "VDM command completed, but DFU 0x1227 did not enumerate within 12s."
         if attempt_meta is not None:
             device_db.append_attempt_line(Path(attempt_meta["path"]), "usb-enum", f"DFU FAILED: {fail_msg}")
         await emit_job_log(
@@ -3497,6 +3933,8 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
         "verdict": verdict,
         "attemptLogFile": attempt_filename,
         "failureReason": failure_reason,
+        "detectedDevice": detected_dev,
+        "firmwareAuto": fw_auto_snapshot or dict(state["firmware_auto"]),
         "logs": state["active_job"]["logs"],
     }
 
@@ -4539,44 +4977,181 @@ async def pull_device_info(req: InfoPullRequest) -> dict[str, Any]:
 # ------------------------------------------------------------------------------
 # Local IPSW Cache, System Hard-Drive Auto-Discovery & Apple API Resolver
 # ------------------------------------------------------------------------------
-async def fetch_apple_latest_firmware(identifier: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+REMOTE_CATALOG_TTL_SEC = 600.0
+APPLE_MESU_MACOS_CATALOG_URL = (
+    "https://mesu.apple.com/assets/macos/com_apple_MobileAsset_MacSoftwareUpdate/"
+    "com_apple_MobileAsset_MacSoftwareUpdate.xml"
+)
+
+
+async def _fetch_apple_mesu_universal_mac_fallback(
+    session: aiohttp.ClientSession,
+) -> Optional[dict[str, Any]]:
+    """
+    Direct official Apple MESU XML catalog fallback for UniversalMac IPSWs
+    in case api.ipsw.me is unreachable or rate-limited.
+    """
+    try:
+        async with session.get(APPLE_MESU_MACOS_CATALOG_URL) as resp:
+            if resp.status != 200:
+                return None
+            raw = await resp.read()
+            parsed = plistlib.loads(raw)
+            assets = parsed.get("Assets") if isinstance(parsed, dict) else None
+            if not isinstance(assets, list):
+                return None
+            candidates: list[dict[str, Any]] = []
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                base_url = str(asset.get("__BaseURL") or "")
+                rel_path = str(asset.get("__RelativePath") or "")
+                full_url = f"{base_url}{rel_path}"
+                if not full_url.lower().endswith(".ipsw"):
+                    continue
+                try:
+                    safe_url = validate_firmware_url(full_url)
+                except HTTPException:
+                    continue
+                ver = str(asset.get("OSVersion") or asset.get("ProductVersion") or "")
+                bld = str(asset.get("Build") or "")
+                size_bytes = int(asset.get("_DownloadSize") or 0)
+                if ver and bld:
+                    candidates.append(
+                        {
+                            "identifier": "UniversalMac",
+                            "version": ver,
+                            "buildId": bld,
+                            "url": safe_url,
+                            "sha1": "",
+                            "sizeBytes": size_bytes,
+                            "releaseDate": str(asset.get("PostingDate") or ""),
+                            "signed": True,
+                            "source": "Apple MESU Official Catalog",
+                        }
+                    )
+            if not candidates:
+                return None
+            candidates.sort(key=parse_version_sort_key, reverse=True)
+            return candidates[0]
+    except Exception:
+        return None
+
+
+async def fetch_apple_latest_firmware(
+    identifier: str,
+    firmware_kind: Optional[str] = None,
+    force_refresh: bool = False,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    inferred_kind = firmware_kind
+    if not inferred_kind:
+        hw = classify_apple_device_hardware(None, identifier, None)
+        inferred_kind = hw["requiredFirmwareKind"]
+
+    cache_key = f"{inferred_kind}:{identifier}"
+    catalog_cache: dict[str, dict[str, Any]] = state.setdefault("remote_catalog_cache", {})
+    if not force_refresh and cache_key in catalog_cache:
+        entry = catalog_cache[cache_key]
+        if time.monotonic() - float(entry.get("ts", 0.0)) < REMOTE_CATALOG_TTL_SEC:
+            return dict(entry["data"]), None
+
     candidates = [identifier]
-    if identifier.startswith("iBridge"):
+    if inferred_kind == "ibridge" or identifier.startswith("iBridge"):
         for fb in ("iBridge2,14", "iBridge2,16", "iBridge2,19", "iBridge2,1"):
+            if fb not in candidates:
+                candidates.append(fb)
+    elif inferred_kind == "universal_mac" or any(identifier.startswith(p) for p in APPLE_SILICON_PREFIXES):
+        for fb in ("Mac15,6", "Mac14,2", "MacBookAir10,1"):
             if fb not in candidates:
                 candidates.append(fb)
 
     last_err: Optional[str] = None
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=14)) as session:
             for cand in candidates:
+                if not IDENTIFIER_RE.match(cand):
+                    continue
                 url = f"https://api.ipsw.me/v4/device/{cand}?type=ipsw"
-                async with session.get(url) as resp:
-                    if resp.status != 200:
-                        last_err = f"ipsw.me returned HTTP {resp.status} for {cand}"
+                try:
+                    async with session.get(url) as resp:
+                        if resp.status != 200:
+                            last_err = f"Apple catalog returned HTTP {resp.status} for {cand}"
+                            continue
+                        data = await resp.json()
+                except Exception as req_exc:
+                    last_err = f"Catalog lookup error for {cand}: {req_exc}"
+                    continue
+
+                firmwares = [fw for fw in data.get("firmwares", []) if fw.get("signed") is True]
+                if not firmwares:
+                    last_err = f"No signed IPSW returned by Apple catalog for {cand}"
+                    continue
+
+                # Sort strictly by version + release date so we always select the newest authentic signed build
+                firmwares.sort(
+                    key=lambda fw: (
+                        tuple(
+                            int(x)
+                            for x in (re.findall(r"\d+", str(fw.get("version") or "0"))[:4] + ["0", "0", "0", "0"])[:4]
+                        ),
+                        str(fw.get("releasedate") or ""),
+                    ),
+                    reverse=True,
+                )
+
+                for latest in firmwares:
+                    raw_fw_url = str(latest.get("url") or "").strip()
+                    try:
+                        validated_fw_url = validate_firmware_url(raw_fw_url)
+                    except HTTPException:
                         continue
-                    data = await resp.json()
-                    firmwares = [fw for fw in data.get("firmwares", []) if fw.get("signed")]
-                    if not firmwares:
-                        last_err = f"No signed IPSW returned by Apple catalog for {cand}"
-                        continue
-                    latest = firmwares[0]
-                    return (
-                        {
-                            "identifier": cand,
-                            "version": str(latest.get("version", "")),
-                            "buildId": str(latest.get("buildid", "")),
-                            "url": str(latest.get("url", "")),
-                            "sha1": str(latest.get("sha1sum", "")),
-                            "sizeBytes": int(latest.get("filesize", 0)),
-                            "releaseDate": str(latest.get("releasedate", "")),
-                            "signed": True,
-                        },
-                        None,
-                    )
-        return None, last_err or f"No signed IPSW returned by Apple catalog for {identifier}"
+                    resolved = {
+                        "identifier": cand,
+                        "version": str(latest.get("version", "")),
+                        "buildId": str(latest.get("buildid", "")),
+                        "url": validated_fw_url,
+                        "sha1": str(latest.get("sha1sum", "")),
+                        "sizeBytes": int(latest.get("filesize", 0) or 0),
+                        "releaseDate": str(latest.get("releasedate", "")),
+                        "signed": True,
+                        "source": "Apple Signed Server (ipsw.me + Apple CDN)",
+                    }
+                    catalog_cache[cache_key] = {"ts": time.monotonic(), "data": resolved}
+                    return dict(resolved), None
+
+            # Official Apple MESU XML fallback for Apple Silicon UniversalMac
+            if inferred_kind == "universal_mac":
+                mesu_fw = await _fetch_apple_mesu_universal_mac_fallback(session)
+                if mesu_fw:
+                    catalog_cache[cache_key] = {"ts": time.monotonic(), "data": mesu_fw}
+                    return dict(mesu_fw), None
+
+        return None, last_err or f"No signed IPSW returned by Apple servers for {identifier}"
     except Exception as exc:
         return None, f"Offline or unreachable: {exc}"
+
+
+async def _open_validated_apple_download(
+    session: aiohttp.ClientSession,
+    initial_url: str,
+    max_redirects: int = 5,
+) -> aiohttp.ClientResponse:
+    """
+    Follow HTTP redirects manually while validating EVERY hop against ALLOWED_FIRMWARE_HOSTS
+    so a redirect can never leave official Apple CDN domains.
+    """
+    current_url = validate_firmware_url(initial_url)
+    for _ in range(max_redirects + 1):
+        resp = await session.get(current_url, allow_redirects=False)
+        if resp.status in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location")
+            await resp.release()
+            if not location:
+                raise RuntimeError("Upstream redirect missing Location header.")
+            current_url = validate_firmware_url(location)
+            continue
+        return resp
+    raise RuntimeError("Exceeded maximum redirect hops while contacting Apple CDN.")
 
 
 def start_ipsw_download_task(
@@ -4586,6 +5161,8 @@ def start_ipsw_download_task(
     build_id: str,
     sha1_expected: Optional[str],
     purge_old_builds: bool,
+    firmware_kind_hint: Optional[str] = None,
+    background: bool = False,
 ) -> tuple[str, str]:
     validated_url = validate_firmware_url(url)
     parsed_name = Path(urlparse(validated_url).path).name
@@ -4596,17 +5173,47 @@ def start_ipsw_download_task(
         parsed_name = f"{safe_id}_{safe_ver}_{safe_bld}_Restore.ipsw"
 
     dest_path = validate_safe_path(IPSW_CACHE_DIR, parsed_name, ".ipsw")
+    fw_kind = firmware_kind_hint or classify_ipsw_firmware_kind(parsed_name, identifier, [])
+
+    # Deduplicate: if this exact file or firmwareKind is already downloading, reuse that active task
+    existing_dl = _find_active_download_for_kind(fw_kind, filename=parsed_name)
+    if existing_dl:
+        return str(existing_dl["jobId"]), str(existing_dl["filename"])
+
     job_id = f"dl-{str(uuid.uuid4())[:8]}"
-    state["active_job"] = {
+    dl_record: dict[str, Any] = {
         "jobId": job_id,
-        "ecid": identifier,
-        "mode": "download",
-        "stage": "Downloading IPSW",
+        "identifier": identifier,
+        "filename": parsed_name,
+        "firmwareKind": fw_kind,
+        "version": version,
+        "buildId": build_id,
         "progressPercent": 0,
-        "toolUsed": "Apple CDN",
         "status": "running",
-        "logs": [],
+        "error": None,
+        "destPath": str(dest_path),
+        "task": None,
     }
+    state.setdefault("active_downloads", {})[job_id] = dl_record
+
+    # Do not overwrite an actively running restore/revive/dfu job in state["active_job"]
+    cur_job = state.get("active_job")
+    busy_with_flash = (
+        cur_job is not None
+        and cur_job.get("status") == "running"
+        and cur_job.get("mode") in ("dfu", "revive", "restore")
+    )
+    if not busy_with_flash:
+        state["active_job"] = {
+            "jobId": job_id,
+            "ecid": identifier,
+            "mode": "download",
+            "stage": "Downloading IPSW",
+            "progressPercent": 0,
+            "toolUsed": "Apple CDN",
+            "status": "running",
+            "logs": [],
+        }
 
     async def _run_download() -> None:
         tmp_path = dest_path.with_suffix(".ipsw.part")
@@ -4622,10 +5229,11 @@ def start_ipsw_download_task(
                 "download",
             )
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=60)) as session:
-                async with session.get(validated_url) as resp:
+                resp = await _open_validated_apple_download(session, validated_url)
+                async with resp:
                     if resp.status != 200:
                         raise RuntimeError(f"Upstream download returned HTTP {resp.status}")
-                    total = int(resp.headers.get("Content-Length", "0"))
+                    total = int(resp.headers.get("Content-Length", "0") or "0")
                     downloaded = 0
                     last_reported = -5
                     with tmp_path.open("wb") as fh:
@@ -4635,10 +5243,17 @@ def start_ipsw_download_task(
                             downloaded += len(chunk)
                             if total > 0:
                                 pct = min(98, int((downloaded / total) * 100))
+                                dl_record["progressPercent"] = pct
                                 if pct >= last_reported + 5:
                                     last_reported = pct
                                     gb_done = downloaded / (1024**3)
                                     gb_tot = total / (1024**3)
+                                    if state["firmware_auto"].get("activeDownloadJobId") == job_id:
+                                        await _update_firmware_auto_state(
+                                            phase="downloading",
+                                            downloadProgress=pct,
+                                            message=f"Auto-downloading {parsed_name}: {gb_done:.2f} GB / {gb_tot:.2f} GB ({pct}%)",
+                                        )
                                     await emit_job_log(
                                         job_id,
                                         "Downloading IPSW",
@@ -4653,6 +5268,9 @@ def start_ipsw_download_task(
             if sha1_expected and sha1_expected.strip().lower() != computed_sha1:
                 verified = False
                 raise RuntimeError(f"SHA1 mismatch: expected {sha1_expected}, got {computed_sha1}")
+
+            if not zipfile.is_zipfile(tmp_path):
+                raise RuntimeError("Downloaded archive failed IPSW ZIP integrity check (corrupt or truncated file).")
 
             os.replace(tmp_path, dest_path)
 
@@ -4673,21 +5291,36 @@ def start_ipsw_download_task(
                             pass
 
             index = load_json_file(IPSW_META_FILE)
-            entry = inspect_ipsw_archive(dest_path, source_label="Apple API Download")
+            entry = inspect_ipsw_archive(dest_path, source_label="Apple Signed Server Download")
             entry["identifier"] = identifier
-            entry["version"] = version
-            entry["buildId"] = build_id
+            entry["version"] = version or entry.get("version", "Unknown")
+            entry["buildId"] = build_id or entry.get("buildId", "Unknown")
             entry["sha1"] = computed_sha1
             entry["verified"] = verified
             index[dest_path.name] = entry
             atomic_write_json(IPSW_META_FILE, index)
-            load_ipsw_cache_list(force=True)
+            cached_now = load_ipsw_cache_list(force=True)
+
+            # Immediately re-enrich connected devices with the newly cached IPSW
+            for d in state.get("devices", []):
+                _enrich_device_with_firmware_match(d, cached_now)
+
+            dl_record["progressPercent"] = 100
+            dl_record["status"] = "completed"
+            await _update_firmware_auto_state(
+                phase="ready",
+                message=f"Verified & auto-selected {dest_path.name} (v{entry['version']} · {entry['buildId']}).",
+                selectedFilename=dest_path.name,
+                activeDownloadJobId=None,
+                downloadProgress=100,
+                updateAvailable=False,
+            )
 
             await emit_job_log(
                 job_id,
                 "Cached & Verified",
                 100,
-                f"IPSW saved offline at ./ipsw_cache/{dest_path.name} (SHA1 verified).",
+                f"IPSW saved offline at ./ipsw_cache/{dest_path.name} (SHA1 + ZIP verified).",
                 "completed",
                 identifier,
                 "download",
@@ -4695,6 +5328,15 @@ def start_ipsw_download_task(
         except Exception as exc:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
+            dl_record["status"] = "failed"
+            dl_record["error"] = str(exc)
+            if state["firmware_auto"].get("activeDownloadJobId") == job_id:
+                await _update_firmware_auto_state(
+                    phase="error",
+                    message=f"Auto-download failed for {parsed_name}: {exc}",
+                    activeDownloadJobId=None,
+                    downloadProgress=0,
+                )
             await emit_job_log(
                 job_id,
                 "Download Failed",
@@ -4705,7 +5347,8 @@ def start_ipsw_download_task(
                 "download",
             )
 
-    asyncio.create_task(_run_download())
+    dl_task = asyncio.create_task(_run_download())
+    dl_record["task"] = dl_task
     return job_id, parsed_name
 
 
@@ -4731,15 +5374,40 @@ async def ipsw_status(
 
     query_id = identifier
     if not query_id and firmware_kind == "ibridge":
-        query_id = "iBridge2,1"
+        query_id = "iBridge2,14"
     elif not query_id and firmware_kind == "universal_mac":
         query_id = "MacBookAir10,1"
 
     if check_online and query_id:
-        remote_latest, online_error = await fetch_apple_latest_firmware(query_id)
-        if remote_latest:
-            has_same_build = any(c.get("buildId") == remote_latest["buildId"] for c in cached_files)
-            update_status = "up_to_date" if has_same_build else "update_available"
+        remote_latest, online_error = await fetch_apple_latest_firmware(
+            query_id,
+            firmware_kind=firmware_kind,
+            force_refresh=True,
+        )
+    elif query_id:
+        # Return cached remote catalog info instantly if already warmed in background
+        inferred_k = firmware_kind or classify_apple_device_hardware(None, query_id, None)["requiredFirmwareKind"]
+        cached_remote = state.get("remote_catalog_cache", {}).get(f"{inferred_k}:{query_id}")
+        if cached_remote:
+            remote_latest = dict(cached_remote["data"])
+
+    if remote_latest:
+        has_same_build = any(c.get("buildId") == remote_latest["buildId"] for c in cached_files)
+        update_status = "up_to_date" if has_same_build else "update_available"
+
+    active_dl_summary = [
+        {
+            "jobId": d["jobId"],
+            "filename": d["filename"],
+            "firmwareKind": d["firmwareKind"],
+            "version": d["version"],
+            "buildId": d["buildId"],
+            "progressPercent": d["progressPercent"],
+            "status": d["status"],
+        }
+        for d in state.get("active_downloads", {}).values()
+        if d.get("status") == "running"
+    ]
 
     return {
         "cacheDir": str(IPSW_CACHE_DIR),
@@ -4752,11 +5420,15 @@ async def ipsw_status(
         "remoteLatest": remote_latest,
         "updateStatus": update_status,
         "onlineError": online_error,
+        "firmwareAuto": dict(state["firmware_auto"]),
+        "activeDownloads": active_dl_summary,
+        "settings": load_settings(),
         "timestamp": utc_now_iso(),
     }
 
 
 @app.get("/api/ipsw/system-scan")
+@app.get("/api/ipsw/scan-system")
 async def ipsw_system_scan(deep: bool = Query(default=True)) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, scan_macos_system_ipsws, deep)
@@ -4776,7 +5448,7 @@ async def ipsw_analyze_whole_mac() -> dict[str, Any]:
 @app.post("/api/ipsw/pull-system")
 async def ipsw_pull_system(req: IpswPullSystemRequest) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, pull_system_ipsw_files, req.sourcePaths, req.mode, True)
+    return await loop.run_in_executor(None, pull_system_ipsw_files, req.sourcePaths, req.mode, req.deepMacScan)
 
 
 @app.post("/api/ipsw/auto-resolve")
@@ -4789,18 +5461,71 @@ async def ipsw_auto_resolve(req: IpswAutoResolveRequest) -> dict[str, Any]:
         hw = classify_apple_device_hardware(None, req.identifier, None)
         inferred_kind = hw["requiredFirmwareKind"] if hw["requiredFirmwareKind"] in ("ibridge", "universal_mac", "ios") else None
 
-    # Step 1: Check ./ipsw_cache/
-    cached = load_ipsw_cache_list()
+    # Step 1: Check if a background download for this architecture is already running
+    running_dl = _find_active_download_for_kind(inferred_kind)
+    if running_dl:
+        return {
+            "resolution": "downloading_from_apple",
+            "firmwareKind": inferred_kind,
+            "message": f"Download already in progress: {running_dl['filename']} ({running_dl.get('progressPercent', 0)}%).",
+            "jobId": running_dl["jobId"],
+            "filename": running_dl["filename"],
+            "firmwareAuto": dict(state["firmware_auto"]),
+        }
+
+    # Step 2: Check ./ipsw_cache/
+    cached = load_ipsw_cache_list(force=True)
     matches = match_ipsw_for_identifier(cached, req.identifier, firmware_kind=inferred_kind)
     if matches:
+        # Also check if a newer signed Apple version exists when autoUpdateFirmware is enabled
+        api_id = "iBridge2,14" if inferred_kind == "ibridge" and not req.identifier.startswith("iBridge") else req.identifier
+        remote, _ = await fetch_apple_latest_firmware(api_id, firmware_kind=inferred_kind)
+        has_newer = False
+        if remote and (matches[0].get("buildId") or "").lower() != (remote.get("buildId") or "").lower():
+            if _compare_version_tuples(remote.get("version", ""), matches[0].get("version", "")) > 0:
+                has_newer = True
+
+        if has_newer and req.autoDownload and load_settings().get("autoUpdateFirmware", True) and not state["demo_mode"] and remote:
+            job_id, filename = start_ipsw_download_task(
+                identifier=remote["identifier"],
+                url=remote["url"],
+                version=remote["version"],
+                build_id=remote["buildId"],
+                sha1_expected=remote.get("sha1"),
+                purge_old_builds=req.purgeOldBuilds,
+                firmware_kind_hint=inferred_kind,
+                background=True,
+            )
+            return {
+                "resolution": "downloading_from_apple",
+                "firmwareKind": inferred_kind,
+                "message": f"Cached {matches[0]['filename']} is ready; also auto-downloading newer signed Apple v{remote['version']} ({remote['buildId']}) in background.",
+                "entry": matches[0],
+                "selectedFile": matches[0],
+                "jobId": job_id,
+                "filename": filename,
+                "remoteLatest": remote,
+            }
+
+        await _update_firmware_auto_state(
+            phase="ready",
+            message=f"Auto-selected cached IPSW {matches[0]['filename']} (v{matches[0].get('version', '?')}).",
+            targetIdentifier=req.identifier,
+            firmwareKind=inferred_kind,
+            selectedFilename=matches[0]["filename"],
+            remoteLatest=remote,
+            updateAvailable=has_newer,
+        )
         return {
             "resolution": "local_cache",
             "firmwareKind": inferred_kind,
             "message": f"Auto-selected cached {'iBridgeOS' if inferred_kind == 'ibridge' else 'UniversalMac' if inferred_kind == 'universal_mac' else 'matching'} IPSW: {matches[0]['filename']}",
             "entry": matches[0],
+            "selectedFile": matches[0],
+            "remoteLatest": remote,
         }
 
-    # Step 2: Run Whole-MacBook Firmware Analyzer (Spotlight + Finder + Apple Configurator + Drive) & pull into cache
+    # Step 3: Run Whole-MacBook Firmware Analyzer (Finder + Apple Configurator + Spotlight + Drive) & pull into cache
     loop = asyncio.get_running_loop()
     scan = await loop.run_in_executor(None, scan_macos_system_ipsws, True)
     sys_matches = match_ipsw_for_identifier(scan["discovered"], req.identifier, firmware_kind=inferred_kind)
@@ -4813,20 +5538,29 @@ async def ipsw_auto_resolve(req: IpswAutoResolveRequest) -> dict[str, Any]:
             True,
         )
         if pull_res["pulled"]:
+            pulled_entry = pull_res["pulled"][0]
+            await _update_firmware_auto_state(
+                phase="ready",
+                message=f"Pulled {pulled_entry['filename']} from {sys_matches[0]['source']}.",
+                targetIdentifier=req.identifier,
+                firmwareKind=inferred_kind,
+                selectedFilename=pulled_entry["filename"],
+            )
             return {
                 "resolution": "pulled_from_macos",
                 "firmwareKind": inferred_kind,
                 "message": f"Found {sys_matches[0]['filename']} in {sys_matches[0]['source']} and pulled into ./ipsw_cache/ automatically.",
-                "entry": pull_res["pulled"][0],
+                "entry": pulled_entry,
+                "selectedFile": pulled_entry,
             }
 
-    # Step 3: Not found anywhere on MacBook — query Apple API (api.ipsw.me/v4) and download
-    api_identifier = "iBridge2,1" if inferred_kind == "ibridge" and not req.identifier.startswith("iBridge") else req.identifier
-    remote, err = await fetch_apple_latest_firmware(api_identifier)
+    # Step 4: Not found anywhere on MacBook — query signed Apple servers & download automatically
+    api_identifier = "iBridge2,14" if inferred_kind == "ibridge" and not req.identifier.startswith("iBridge") else req.identifier
+    remote, err = await fetch_apple_latest_firmware(api_identifier, firmware_kind=inferred_kind, force_refresh=True)
     if err or not remote:
         raise HTTPException(
             status_code=502,
-            detail=err or f"No local IPSW found on MacBook and Apple API could not resolve {api_identifier}.",
+            detail=err or f"No local IPSW found on MacBook and Apple signed servers could not resolve {api_identifier}.",
         )
 
     if req.autoDownload:
@@ -4837,11 +5571,24 @@ async def ipsw_auto_resolve(req: IpswAutoResolveRequest) -> dict[str, Any]:
             build_id=remote["buildId"],
             sha1_expected=remote.get("sha1"),
             purge_old_builds=req.purgeOldBuilds,
+            firmware_kind_hint=inferred_kind,
+            background=False,
+        )
+        await _update_firmware_auto_state(
+            phase="downloading",
+            message=f"Downloading authentic signed Apple build v{remote['version']} ({remote['buildId']}) -> {filename}...",
+            targetIdentifier=req.identifier,
+            firmwareKind=inferred_kind,
+            selectedFilename=filename,
+            activeDownloadJobId=job_id,
+            downloadProgress=2,
+            remoteLatest=remote,
+            updateAvailable=True,
         )
         return {
             "resolution": "downloading_from_apple",
             "firmwareKind": inferred_kind,
-            "message": f"Not found on MacBook drive. Automatically downloading v{remote['version']} ({remote['buildId']}) from Apple servers.",
+            "message": f"Not found locally. Automatically downloading signed v{remote['version']} ({remote['buildId']}) from Apple servers.",
             "jobId": job_id,
             "filename": filename,
             "remoteLatest": remote,
@@ -4955,6 +5702,86 @@ async def _tap_device_console_during_restore(
                 pass
 
 
+def validate_ipsw_file_for_device(
+    ipsw_path: Path,
+    target_device: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Pre-flight IPSW integrity & architecture verification before flashing:
+    1. Confirms file exists and is non-empty.
+    2. Confirms valid ZIP container with BuildManifest.plist or Restore.plist.
+    3. Confirms architecture matches target device (never flash UniversalMac onto T2 or iBridge onto Apple Silicon).
+    """
+    if not ipsw_path.exists():
+        raise HTTPException(status_code=404, detail=f"Cached IPSW not found: {ipsw_path.name}")
+    try:
+        st = ipsw_path.stat()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot read IPSW file {ipsw_path.name}: {exc}") from exc
+    if st.st_size <= 0:
+        raise HTTPException(status_code=400, detail=f"IPSW archive {ipsw_path.name} is empty (0 bytes).")
+    if not zipfile.is_zipfile(ipsw_path):
+        raise HTTPException(
+            status_code=400,
+            detail=f"IPSW archive {ipsw_path.name} failed ZIP integrity check (corrupt or truncated download).",
+        )
+
+    supported_devices: list[str] = []
+    product_version = "Unknown"
+    build_id = "Unknown"
+    try:
+        with zipfile.ZipFile(ipsw_path, "r") as zf:
+            names = set(zf.namelist())
+            manifest_name = (
+                "BuildManifest.plist"
+                if "BuildManifest.plist" in names
+                else "Restore.plist"
+                if "Restore.plist" in names
+                else None
+            )
+            if not manifest_name:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"IPSW archive {ipsw_path.name} is missing BuildManifest.plist / Restore.plist.",
+                )
+            with zf.open(manifest_name) as mf:
+                plist_data = plistlib.load(mf)
+                if isinstance(plist_data, dict):
+                    product_version = str(plist_data.get("ProductVersion") or "Unknown")
+                    build_id = str(plist_data.get("ProductBuildVersion") or "Unknown")
+                    raw_supported = plist_data.get("SupportedProductTypes") or []
+                    if isinstance(raw_supported, list):
+                        supported_devices = [str(s) for s in raw_supported]
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"IPSW archive {ipsw_path.name} manifest could not be parsed: {exc}",
+        ) from exc
+
+    ipsw_kind = classify_ipsw_firmware_kind(ipsw_path.name, None, supported_devices)
+    if target_device and target_device.get("requiredFirmwareKind") in ("ibridge", "universal_mac"):
+        req_kind = target_device["requiredFirmwareKind"]
+        if ipsw_kind in ("ibridge", "universal_mac") and ipsw_kind != req_kind:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Firmware architecture mismatch blocked: connected target requires '{req_kind}' "
+                    f"({target_device.get('chipFamily')}), but '{ipsw_path.name}' is '{ipsw_kind}'."
+                ),
+            )
+
+    return {
+        "filename": ipsw_path.name,
+        "firmwareKind": ipsw_kind,
+        "version": product_version,
+        "buildId": build_id,
+        "supportedDevices": supported_devices[:32],
+        "sizeBytes": st.st_size,
+    }
+
+
 @app.post("/api/ipsw/restore")
 async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
     active_job = state.get("active_job")
@@ -4970,58 +5797,116 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
     if req.mode == "restore" and (req.confirmErase or "").strip() != "RESTORE":
         raise HTTPException(status_code=400, detail="Destructive Erase & Restore requires typing RESTORE confirmation.")
 
-    # Auto-detect matching iBridgeOS or UniversalMac IPSW if filename is omitted or "AUTO"
-    selected_filename = (req.ipswFilename or "").strip()
+    # Ensure we have up-to-date target hardware/architecture telemetry for this ECID
     target_device = next((d for d in state.get("devices", []) if d.get("ecid") == canonical_ecid), None)
+    if target_device is None:
+        refreshed_devices = await get_current_devices()
+        target_device = next((d for d in refreshed_devices if d.get("ecid") == canonical_ecid), None)
 
+    req_kind = target_device.get("requiredFirmwareKind") if target_device else None
+    requested_filename = (req.ipswFilename or "").strip()
+    auto_corrected_note: Optional[str] = None
+    selected_filename = requested_filename
+    pending_download_record: Optional[dict[str, Any]] = None
+
+    # Detect mismatch on requested filename and auto-correct if autoSelectLatest is enabled
+    if (
+        selected_filename
+        and selected_filename.upper() != "AUTO"
+        and target_device
+        and req_kind in ("ibridge", "universal_mac")
+    ):
+        sel_kind = classify_ipsw_firmware_kind(selected_filename, "", [])
+        if sel_kind in ("ibridge", "universal_mac") and sel_kind != req_kind:
+            if req.autoSelectLatest:
+                auto_corrected_note = (
+                    f"Auto-corrected mismatched firmware '{selected_filename}' ({sel_kind}) -> "
+                    f"selecting latest {req_kind} IPSW for {target_device.get('chipFamily')}."
+                )
+                selected_filename = "AUTO"
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Firmware architecture mismatch blocked: connected target requires '{req_kind}' "
+                        f"({target_device.get('chipFamily')}), but '{selected_filename}' is '{sel_kind}'."
+                    ),
+                )
+
+    # Auto-resolve latest architecture-matched IPSW (local cache -> Finder/Configurator -> active download -> Apple signed CDN)
     if not selected_filename or selected_filename.upper() == "AUTO":
-        cached_now = load_ipsw_cache_list()
+        cached_now = load_ipsw_cache_list(force=True)
         best = select_best_ipsw_for_device(cached_now, target_device) if target_device else (cached_now[0] if cached_now else None)
+
         if not best and not state["demo_mode"]:
+            # Step A: Check Finder / Apple Configurator / Downloads automatically
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
             cached_now = load_ipsw_cache_list(force=True)
             best = select_best_ipsw_for_device(cached_now, target_device) if target_device else (cached_now[0] if cached_now else None)
+
         if best:
             selected_filename = best["filename"]
         elif state["demo_mode"] and target_device:
             selected_filename = (
                 "iBridge2,1_8.5_21P5072_Restore.ipsw"
-                if target_device.get("requiredFirmwareKind") == "ibridge"
+                if req_kind == "ibridge"
                 else "UniversalMac_15.1.1_24B91_Restore.ipsw"
             )
         else:
-            needed = "iBridgeOS (T2)" if target_device and target_device.get("requiredFirmwareKind") == "ibridge" else "UniversalMac (Apple Silicon)"
-            raise HTTPException(
-                status_code=404,
-                detail=f"No cached {needed} IPSW found. Run Firmware Analyzer or Auto-Resolve to download from Apple.",
-            )
-
-    # Guard against flashing UniversalMac onto an Intel T2 target (or iBridge onto M1-M4)
-    if target_device and target_device.get("requiredFirmwareKind") in ("ibridge", "universal_mac"):
-        req_kind = target_device["requiredFirmwareKind"]
-        sel_kind = classify_ipsw_firmware_kind(selected_filename, "", [])
-        if sel_kind in ("ibridge", "universal_mac") and sel_kind != req_kind:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Firmware architecture mismatch blocked: connected target requires '{req_kind}' "
-                    f"({target_device.get('chipFamily')}), but '{selected_filename}' is '{sel_kind}'."
-                ),
-            )
+            # Step B: Check if a background download for this architecture is ALREADY running
+            running_dl = _find_active_download_for_kind(req_kind)
+            if running_dl:
+                pending_download_record = running_dl
+                selected_filename = str(running_dl["filename"])
+            else:
+                # Step C: Automatically fetch latest signed firmware from Apple servers & download
+                api_id = (
+                    "iBridge2,14"
+                    if req_kind == "ibridge"
+                    else (
+                        target_device.get("productType")
+                        if target_device
+                        and target_device.get("productType") not in (None, "", "Unknown", "Apple Silicon / T2 Target")
+                        else (target_device.get("fallbackApiIdentifier") if target_device else "MacBookAir10,1")
+                    )
+                )
+                remote, remote_err = await fetch_apple_latest_firmware(
+                    str(api_id or "MacBookAir10,1"),
+                    firmware_kind=req_kind,
+                    force_refresh=True,
+                )
+                if not remote:
+                    needed = "iBridgeOS (T2)" if req_kind == "ibridge" else "UniversalMac (Apple Silicon)"
+                    raise HTTPException(
+                        status_code=404,
+                        detail=remote_err or f"No cached {needed} IPSW found and Apple signed servers could not be reached.",
+                    )
+                dl_job_id, dl_filename = start_ipsw_download_task(
+                    identifier=remote["identifier"],
+                    url=remote["url"],
+                    version=remote["version"],
+                    build_id=remote["buildId"],
+                    sha1_expected=remote.get("sha1"),
+                    purge_old_builds=True,
+                    firmware_kind_hint=req_kind,
+                    background=True,
+                )
+                pending_download_record = state.get("active_downloads", {}).get(dl_job_id)
+                selected_filename = dl_filename
 
     ipsw_path: Optional[Path] = None
-    if not state["demo_mode"]:
+    preflight_meta: Optional[dict[str, Any]] = None
+    if not state["demo_mode"] and pending_download_record is None:
         ipsw_path = validate_safe_path(IPSW_CACHE_DIR, selected_filename, ".ipsw", allow_symlink_file=True)
-        if not ipsw_path.exists():
-            raise HTTPException(status_code=404, detail=f"Cached IPSW not found: {selected_filename}")
+        preflight_meta = validate_ipsw_file_for_device(ipsw_path, target_device)
 
     cfgutil_bin = resolve_tool_binary("cfgutil")
     idevicerestore_bin = resolve_tool_binary("idevicerestore")
     tool_used = "cfgutil" if cfgutil_bin else "idevicerestore" if idevicerestore_bin else "demo-engine"
 
     if not state["demo_mode"] and not (cfgutil_bin or idevicerestore_bin):
-        raise HTTPException(status_code=500, detail="Neither cfgutil nor idevicerestore is installed. Run ./setup_and_run.sh.")
+        raise HTTPException(status_code=500, detail="Neither cfgutil nor idevicerestore is installed. Open Helper Tools Manager in the app to install them.")
 
     job_id = f"{req.mode}-{str(uuid.uuid4())[:8]}"
     attempt_meta = await device_db.start_attempt_log(
@@ -5034,28 +5919,36 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
     attempt_filename = str(attempt_meta["filename"])
     attempt_path = Path(attempt_meta["path"])
 
+    initial_stage = "Downloading Firmware" if pending_download_record is not None else "Loading IPSW"
     state["active_job"] = {
         "jobId": job_id,
         "ecid": canonical_ecid,
         "mode": req.mode,
-        "stage": "Loading IPSW",
-        "progressPercent": 5,
+        "stage": initial_stage,
+        "progressPercent": 3 if pending_download_record is not None else 5,
         "toolUsed": tool_used,
         "status": "running",
         "verdict": None,
         "attemptLogFile": attempt_filename,
         "failureReason": None,
         "diagnosis": None,
+        "ipswFilename": selected_filename,
         "logs": [],
     }
 
     async def _run_restore_job() -> None:
+        nonlocal ipsw_path, preflight_meta, selected_filename
         action_label = "Revive (Preserve Data)" if req.mode == "revive" else "Erase & Restore (Factory Reset)"
         captured_lines: list[str] = []
-        current_stage = "Loading IPSW"
-        current_pct = 10
+        current_stage = initial_stage
+        current_pct = 5
 
-        async def _record_line(source: str, line: str, stage_override: Optional[str] = None, pct_override: Optional[int] = None) -> None:
+        async def _record_line(
+            source: str,
+            line: str,
+            stage_override: Optional[str] = None,
+            pct_override: Optional[int] = None,
+        ) -> None:
             nonlocal current_stage, current_pct
             if stage_override:
                 current_stage = stage_override
@@ -5083,9 +5976,12 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         console_tap_task: Optional[asyncio.Task[Any]] = None
 
         try:
+            if auto_corrected_note:
+                await _record_line("fw-auto", auto_corrected_note, current_stage, 5)
+
             if state["demo_mode"]:
                 stages = [
-                    ("Loading IPSW", 8, "demo-engine", f"Loaded local offline archive ./ipsw_cache/{selected_filename}"),
+                    ("Loading IPSW", 8, "demo-engine", f"Verified & loaded local offline archive ./ipsw_cache/{selected_filename}"),
                     ("Sending iBSS", 25, "device-uart", f"[iBoot-DFU] ECID {canonical_ecid}: Uploaded signed iBSS stage 1 (100%) — DRAM calibrated"),
                     ("Sending iBEC", 46, "device-uart", f"[iBoot-DFU] APTicket verified; booted signed iBEC into Recovery/RestoreOS handoff (100%)"),
                     ("Flashing SEP", 68, "device-uart", f"[SEP/LLB] Updating SEPOS enclave firmware, LLB, and SPI NOR partitions (100%)"),
@@ -5095,7 +5991,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 ]
                 for st_name, pct, src, msg in stages:
                     await _record_line(src, msg, st_name, pct)
-                    await asyncio.sleep(0.65)
+                    await asyncio.sleep(0.35)
                 for dev in state["demo_devices"]:
                     if dev["ecid"] == canonical_ecid:
                         dev["mode"] = "Normal"
@@ -5128,12 +6024,64 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 )
                 return
 
+            # If waiting on a background Apple CDN download, monitor & hand off seamlessly
+            if pending_download_record is not None:
+                await _record_line(
+                    "fw-auto",
+                    f"Waiting for authentic signed Apple firmware download to finish: {selected_filename}...",
+                    "Downloading Firmware",
+                    5,
+                )
+                last_dl_pct = -1
+                dl_task = pending_download_record.get("task")
+                while pending_download_record.get("status") == "running":
+                    dl_pct = int(pending_download_record.get("progressPercent", 0))
+                    if dl_pct >= last_dl_pct + 10:
+                        last_dl_pct = dl_pct
+                        mapped_pct = min(14, max(5, 5 + int(dl_pct * 0.09)))
+                        await _record_line(
+                            "fw-auto",
+                            f"Downloading {selected_filename} from Apple CDN ({dl_pct}%)...",
+                            "Downloading Firmware",
+                            mapped_pct,
+                        )
+                    if dl_task is not None and dl_task.done():
+                        break
+                    await asyncio.sleep(0.25)
+
+                if pending_download_record.get("status") != "completed":
+                    raise RuntimeError(
+                        f"Automatic Apple firmware download failed: {pending_download_record.get('error') or 'cancelled'}"
+                    )
+                ipsw_path = validate_safe_path(IPSW_CACHE_DIR, selected_filename, ".ipsw", allow_symlink_file=True)
+                preflight_meta = validate_ipsw_file_for_device(ipsw_path, target_device)
+
             assert ipsw_path is not None
+            ver_info = (
+                f" (v{preflight_meta['version']} / {preflight_meta['buildId']}, {preflight_meta['firmwareKind']})"
+                if preflight_meta
+                else ""
+            )
+            await _record_line(
+                "preflight",
+                f"IPSW pre-flight verified: {ipsw_path.name}{ver_info} — ZIP + BuildManifest.plist + architecture OK.",
+                "Loading IPSW",
+                12,
+            )
+
+            if target_device and target_device.get("mode") == "Normal":
+                await _record_line(
+                    "preflight",
+                    "Note: Target was last seen in Normal Mode. If cfgutil waits for DFU, click 'Enter DFU' first.",
+                    "Loading IPSW",
+                    13,
+                )
+
             await _record_line(
                 tool_used,
                 f"Starting {action_label} using {tool_used} and {ipsw_path.name} -> {attempt_filename}",
                 "Loading IPSW",
-                10,
+                15,
             )
 
             console_tap_task = asyncio.create_task(
@@ -5158,7 +6106,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             state["active_proc"] = proc
             assert proc.stdout is not None
             current_stage = "Sending iBSS"
-            current_pct = 15
+            current_pct = 18
 
             while True:
                 raw_line = await proc.stdout.readline()
@@ -5168,7 +6116,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 if not text:
                     continue
                 low = text.lower()
-                if "ibss" in low:
+                if "ibss" in low or "sending" in low and current_pct < 24:
                     current_stage, current_pct = "Sending iBSS", max(current_pct, 24)
                 elif "ibec" in low or "apticket" in low or "tss" in low or "restoreos" in low:
                     current_stage, current_pct = "Sending iBEC", max(current_pct, 42)
@@ -5176,7 +6124,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     current_stage, current_pct = "Flashing SEP", max(current_pct, 62)
                 elif "filesystem" in low or "apfs" in low or "system volume" in low or "nand" in low or "bridge" in low or "flash" in low or "restoring" in low:
                     current_stage, current_pct = "Restoring Filesystem", max(current_pct, 78)
-                elif "verify" in low or "seal" in low:
+                elif "verify" in low or "seal" in low or "unmount" in low:
                     current_stage, current_pct = "Verifying APFS Seal", max(current_pct, 92)
                 pct_match = re.search(r"(\d{1,3})\s*%", text)
                 if pct_match:
@@ -5243,6 +6191,28 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 ipsw_filename=selected_filename,
                 diagnosis=diagnosis,
             )
+        except asyncio.CancelledError:
+            stop_console_tap.set()
+            if console_tap_task is not None and not console_tap_task.done():
+                console_tap_task.cancel()
+            proc_cur = state.get("active_proc")
+            if proc_cur is not None and getattr(proc_cur, "returncode", None) is None:
+                try:
+                    proc_cur.terminate()
+                except Exception:
+                    pass
+            device_db.append_attempt_line(attempt_path, "engine", "Operation aborted by technician.")
+            await device_db.finalize_attempt_log(
+                ecid=canonical_ecid,
+                attempt_meta=attempt_meta,
+                action=req.mode,
+                passed=False,
+                summary=f"{action_label} aborted by technician",
+                tool_used=tool_used,
+                failure_reason="Aborted by technician.",
+                ipsw_filename=selected_filename,
+            )
+            raise
         except Exception as exc:
             stop_console_tap.set()
             if console_tap_task is not None and not console_tap_task.done():
@@ -5279,13 +6249,18 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         finally:
             if state.get("active_proc") is not None:
                 state["active_proc"] = None
+            if state.get("active_job_task") is asyncio.current_task():
+                state["active_job_task"] = None
 
-    asyncio.create_task(_run_restore_job())
+    job_task = asyncio.create_task(_run_restore_job())
+    state["active_job_task"] = job_task
     return {
         "ok": True,
         "jobId": job_id,
         "toolUsed": tool_used,
         "ipswFilename": selected_filename,
+        "waitingForDownload": pending_download_record is not None,
+        "autoCorrected": auto_corrected_note,
         "attemptLogFile": attempt_filename,
     }
 
@@ -5293,6 +6268,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
 @app.post("/api/jobs/abort")
 async def abort_active_job() -> dict[str, Any]:
     proc = state.get("active_proc")
+    task = state.get("active_job_task")
     active = state.get("active_job")
     terminated = False
     if proc is not None and getattr(proc, "returncode", None) is None:
@@ -5302,6 +6278,10 @@ async def abort_active_job() -> dict[str, Any]:
         except Exception:
             pass
     state["active_proc"] = None
+    if task is not None and not task.done():
+        task.cancel()
+        terminated = True
+    state["active_job_task"] = None
     if active and active.get("status") == "running":
         await emit_job_log(
             active["jobId"],

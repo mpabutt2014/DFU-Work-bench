@@ -239,11 +239,11 @@ export const PermissionGateModal: React.FC<PermissionGateModalProps> = ({
             </div>
           )}
 
-          {/* Security Note */}
+          {/* Security & Zero-Popup Storage Note */}
           <div className="flex items-start gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3.5 py-2.5 text-[11px] text-[var(--wb-text-muted)] leading-relaxed">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
             <span>
-              One-time setup installs a root-owned <code className="font-mono text-[var(--wb-text-secondary)]">macvdmtool</code> binary locked strictly to 4 hardware signals (<code className="font-mono">dfu</code>, <code className="font-mono">reboot</code>, <code className="font-mono">serial</code>, <code className="font-mono">reboot serial</code>) so future DFU and Serial actions run silently across restarts.
+              One-time setup installs a root-owned <code className="font-mono text-[var(--wb-text-secondary)]">macvdmtool</code> binary locked strictly to 4 hardware signals (<code className="font-mono">dfu</code>, <code className="font-mono">reboot</code>, <code className="font-mono">serial</code>, <code className="font-mono">reboot serial</code>). All firmware caches, logs, and updates stay inside <code className="font-mono text-[var(--wb-text-secondary)]">Application Support</code> so macOS never nags with repeated Downloads, Desktop, or Documents popups.
             </span>
           </div>
         </div>

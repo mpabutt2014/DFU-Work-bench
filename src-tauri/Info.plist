@@ -7,11 +7,11 @@
     <key>NSLocalNetworkUsageDescription</key>
     <string>AppleDFU Workbench communicates privately with its built-in USB, DFU, and Serial hardware engine on this Mac.</string>
     <key>NSDownloadsFolderUsageDescription</key>
-    <string>AppleDFU Workbench saves downloaded macOS firmware updates and diagnostic logs to your Downloads folder.</string>
+    <string>Optional: AppleDFU Workbench only reads your Downloads folder if you explicitly add it as a firmware source.</string>
     <key>NSDocumentsFolderUsageDescription</key>
-    <string>AppleDFU Workbench can scan and save IPSW firmware files and ECID repair logs in your Documents folder.</string>
+    <string>Optional: AppleDFU Workbench only reads your Documents folder if you explicitly add it as a firmware source.</string>
     <key>NSRemovableVolumesUsageDescription</key>
-    <string>AppleDFU Workbench can scan external USB drives for offline Apple IPSW firmware archives.</string>
+    <string>Optional: AppleDFU Workbench only scans external USB drives if you explicitly add one as a firmware source.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

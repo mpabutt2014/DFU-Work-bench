@@ -16,18 +16,21 @@ import {
 } from 'lucide-react';
 import type {
   ConnectedDevice,
+  FirmwareAutoState,
   FirmwareKind,
   IpswCacheEntry,
   IpswStatusResponse,
   RestoreJobState,
   SystemIpswScanResponse,
   WorkbenchPage,
+  WorkbenchSettings,
 } from '../types';
 import { formatBytes, formatDateShort } from '../data/dfuPorts';
 
 interface IpswManagerPageProps {
   activeDevice: ConnectedDevice | null;
   ipswStatus: IpswStatusResponse | null;
+  firmwareAuto?: FirmwareAutoState | null;
   systemScan: SystemIpswScanResponse | null;
   selectedIpsw: string;
   onSelectIpsw: (filename: string) => void;
@@ -39,6 +42,10 @@ interface IpswManagerPageProps {
   onPullSystemIpsw: (sourcePaths?: string[], mode?: 'link' | 'copy') => Promise<void>;
   onAddCustomFolder: (folderPath: string) => Promise<void>;
   onAutoResolve: () => Promise<void>;
+  onUpdateAutoSetting?: (
+    key: 'autoPullSystemIpsw' | 'autoDownloadMissingIpsw' | 'autoUpdateFirmware',
+    value: boolean
+  ) => Promise<void>;
   isCheckingUpdates: boolean;
   isScanningSystem: boolean;
   isPullingSystem: boolean;
@@ -60,6 +67,7 @@ function getKind(entry: IpswCacheEntry): FirmwareKind {
 export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
   activeDevice,
   ipswStatus,
+  firmwareAuto,
   systemScan,
   selectedIpsw,
   onSelectIpsw,
@@ -71,6 +79,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
   onPullSystemIpsw,
   onAddCustomFolder,
   onAutoResolve,
+  onUpdateAutoSetting,
   isCheckingUpdates,
   isScanningSystem,
   isPullingSystem,
@@ -89,6 +98,14 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
 
   const cachedFiles = ipswStatus?.files ?? [];
   const discoveredFiles = systemScan?.discovered ?? [];
+  const autoState = firmwareAuto ?? ipswStatus?.firmwareAuto ?? null;
+  const effectiveSettings: WorkbenchSettings = ipswStatus?.settings ?? systemScan?.settings ?? {
+    customFolders: [],
+    autoPullSystemIpsw: true,
+    autoDownloadMissingIpsw: true,
+    autoUpdateFirmware: true,
+    ecidLogMode: 'append',
+  };
 
   const filteredCached = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -121,7 +138,8 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
     null;
 
   const isDownloading =
-    activeJob?.mode === 'download' && activeJob.status === 'running';
+    (activeJob?.mode === 'download' && activeJob.status === 'running') ||
+    autoState?.phase === 'downloading';
 
   const handleFileUpload = async (file: File) => {
     setUploading(true);
@@ -150,10 +168,10 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
-            Local IPSW Firmware Analyzer &amp; Cache
+            Autonomous IPSW Firmware Analyzer &amp; Cache
           </h1>
           <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-            Whole-MacBook Spotlight &amp; Apple Configurator/Finder firmware discovery, offline cache management, and Apple API resolver.
+            Automatically pulls local Finder &amp; Apple Configurator firmwares, checks authentic signed Apple servers, and downloads the exact latest build in the background when a device connects.
           </p>
         </div>
 
@@ -175,10 +193,115 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>{isAutoResolving ? 'Resolving...' : 'Auto-Resolve Target IPSW'}</span>
+            <span>{isAutoResolving ? 'Syncing & Resolving...' : 'Sync & Auto-Select Latest'}</span>
           </button>
         </div>
       </div>
+
+      {/* Autonomous Firmware Sync Pipeline Strip */}
+      <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Sparkles
+                className={`h-4 w-4 shrink-0 ${
+                  autoState?.phase === 'downloading' ||
+                  autoState?.phase === 'scanning_local' ||
+                  autoState?.phase === 'checking_apple'
+                    ? 'text-blue-600 dark:text-blue-400 animate-pulse'
+                    : autoState?.phase === 'error'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                }`}
+              />
+              <span className="font-semibold text-[var(--wb-text)]">
+                Autonomous Firmware Engine
+              </span>
+              <span className="text-[var(--wb-border-strong)]">·</span>
+              <span
+                className={`font-mono text-[11px] font-semibold uppercase ${
+                  autoState?.phase === 'downloading' ||
+                  autoState?.phase === 'scanning_local' ||
+                  autoState?.phase === 'checking_apple'
+                    ? 'text-blue-700 dark:text-blue-400'
+                    : autoState?.phase === 'error'
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                }`}
+              >
+                {autoState?.phase === 'scanning_local'
+                  ? 'SCANNING FINDER & CONFIGURATOR'
+                  : autoState?.phase === 'checking_apple'
+                    ? 'CHECKING SIGNED APPLE SERVERS'
+                    : autoState?.phase === 'downloading'
+                      ? `BACKGROUND DOWNLOAD (${autoState.downloadProgress}%)`
+                      : autoState?.phase === 'ready'
+                        ? 'AUTO-MATCHED & READY'
+                        : autoState?.phase === 'error'
+                          ? 'OFFLINE / RETRY AVAILABLE'
+                          : 'ACTIVE MONITORING'}
+              </span>
+              {activeDevice && (
+                <>
+                  <span className="text-[var(--wb-border-strong)]">·</span>
+                  <span className="font-mono text-[11px] text-[var(--wb-text-secondary)]">
+                    Target: {activeDevice.chipFamily ?? activeDevice.productType} ({activeDevice.requiredFirmwareKind === 'ibridge' ? 'iBridgeOS' : 'UniversalMac'})
+                  </span>
+                </>
+              )}
+            </div>
+            <p className="font-mono text-[11px] text-[var(--wb-text-secondary)] truncate">
+              {autoState?.message ||
+                (activeDevice?.recommendedIpsw
+                  ? `Auto-selected ${activeDevice.recommendedIpsw} for ${activeDevice.modelName}.`
+                  : 'Connect a MacBook or enter DFU to automatically pull local caches and fetch the latest authentic signed Apple IPSW.')}
+            </p>
+          </div>
+
+          {onUpdateAutoSetting && (
+            <div className="flex flex-wrap items-center gap-4 text-xs shrink-0">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]">
+                <input
+                  type="checkbox"
+                  checked={effectiveSettings.autoPullSystemIpsw !== false}
+                  onChange={(e) => void onUpdateAutoSetting('autoPullSystemIpsw', e.target.checked)}
+                  className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-blue-600"
+                />
+                <span>Auto-Pull Local</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]">
+                <input
+                  type="checkbox"
+                  checked={effectiveSettings.autoDownloadMissingIpsw !== false}
+                  onChange={(e) => void onUpdateAutoSetting('autoDownloadMissingIpsw', e.target.checked)}
+                  className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-blue-600"
+                />
+                <span>Auto-Download Missing</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]">
+                <input
+                  type="checkbox"
+                  checked={effectiveSettings.autoUpdateFirmware !== false}
+                  onChange={(e) => void onUpdateAutoSetting('autoUpdateFirmware', e.target.checked)}
+                  className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-blue-600"
+                />
+                <span>Auto-Pull Newer Signed</span>
+              </label>
+            </div>
+          )}
+        </div>
+
+        {autoState?.phase === 'downloading' && (
+          <div className="space-y-1">
+            <div className="h-1.5 w-full rounded bg-[var(--wb-surface-alt)] overflow-hidden">
+              <div
+                className="h-full bg-blue-600 dark:bg-blue-500 animate-bar-sheen transition-all duration-300"
+                style={{ width: `${Math.max(4, autoState.downloadProgress)}%` }}
+              />
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* Dual Architecture Readiness Strip: T2 iBridgeOS vs Apple Silicon UniversalMac */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -195,7 +318,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             <div className="mt-1.5 font-mono text-xs text-[var(--wb-text-secondary)] truncate">
               {latestIbridge
                 ? `${latestIbridge.filename} (v${latestIbridge.version} · ${latestIbridge.buildId})`
-                : 'No iBridge IPSW cached yet — scan MacBook or fetch iBridge2,14'}
+                : 'No iBridge IPSW cached yet — auto-fetches when a T2 Mac connects'}
             </div>
           </div>
           <button
@@ -462,7 +585,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                 MacBook Hard-Drive Firmware Discovery
               </h3>
               <p className="mt-0.5 text-xs text-[var(--wb-text-secondary)]">
-                Automatically checks Apple Configurator, Finder Software Updates, Downloads, and Spotlight (<span className="font-mono text-[var(--wb-text)]">mdfind</span>).
+                Silently scans Finder Software Updates, MobileSync, and Spotlight (<span className="font-mono text-[var(--wb-text)]">mdfind</span>) with zero macOS folder popups. Apple Configurator &amp; Downloads auto-scan silently once optional Full Disk Access is enabled.
               </p>
             </div>
             {uncachedDiscovered.length > 0 && (
@@ -493,7 +616,16 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                 </div>
                 <div className="font-mono text-xs whitespace-nowrap shrink-0 tabular-nums">
                   {folder.error ? (
-                    <span className="text-red-700 dark:text-red-400">No Access</span>
+                    <span
+                      title={folder.error}
+                      className={
+                        folder.error.startsWith('Skipped')
+                          ? 'text-[var(--wb-text-muted)]'
+                          : 'text-amber-700 dark:text-amber-400'
+                      }
+                    >
+                      {folder.error.startsWith('Skipped') ? 'Optional (FDA)' : 'No Access'}
+                    </span>
                   ) : !folder.exists ? (
                     <span className="text-[var(--wb-text-muted)]">Not Present</span>
                   ) : (

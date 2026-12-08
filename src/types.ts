@@ -153,6 +153,7 @@ export interface WorkbenchSettings {
   customFolders: string[];
   autoPullSystemIpsw: boolean;
   autoDownloadMissingIpsw: boolean;
+  autoUpdateFirmware?: boolean;
   ecidLogMode: EcidLogMode;
 }
 
@@ -178,6 +179,32 @@ export interface RemoteIpswUpdate {
   sizeBytes: number;
   releaseDate: string;
   signed: boolean;
+  source?: string;
+}
+
+export interface FirmwareAutoState {
+  phase: 'idle' | 'scanning_local' | 'checking_apple' | 'downloading' | 'ready' | 'error';
+  message: string;
+  targetEcid: string | null;
+  targetIdentifier: string | null;
+  targetChipFamily: string | null;
+  firmwareKind: string | null;
+  selectedFilename: string | null;
+  activeDownloadJobId: string | null;
+  downloadProgress: number;
+  remoteLatest: RemoteIpswUpdate | null;
+  updateAvailable: boolean;
+  lastCheckedAt: string | null;
+}
+
+export interface ActiveIpswDownload {
+  jobId: string;
+  filename: string;
+  firmwareKind: string;
+  version: string;
+  buildId: string;
+  progressPercent: number;
+  status: string;
 }
 
 export type IpswUpdateStatus =
@@ -197,6 +224,9 @@ export interface IpswStatusResponse {
   remoteLatest: RemoteIpswUpdate | null;
   updateStatus: IpswUpdateStatus;
   onlineError: string | null;
+  firmwareAuto?: FirmwareAutoState | null;
+  activeDownloads?: ActiveIpswDownload[];
+  settings?: WorkbenchSettings;
   timestamp: string;
 }
 

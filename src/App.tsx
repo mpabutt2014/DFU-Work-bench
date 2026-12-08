@@ -25,6 +25,7 @@ import type {
   DeviceInfoPullReport,
   DfuErrorDiagnosis,
   EcidLogMode,
+  FirmwareAutoState,
   InfoPullLiveState,
   InfoPullProbeKey,
   InfoPullStageResult,
@@ -164,6 +165,7 @@ export function App() {
   const [ecidLogMode, setEcidLogMode] = useState<EcidLogMode>('new_file');
 
   const [ipswStatus, setIpswStatus] = useState<IpswStatusResponse | null>(null);
+  const [firmwareAuto, setFirmwareAuto] = useState<FirmwareAutoState | null>(null);
   const [systemScan, setSystemScan] = useState<SystemIpswScanResponse | null>(null);
   const [selectedIpsw, setSelectedIpsw] = useState<string>('');
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
@@ -344,6 +346,9 @@ export function App() {
       if (!res || !res.ok) return;
       const data = (await res.json()) as IpswStatusResponse;
       setIpswStatus(data);
+      if (data.firmwareAuto) {
+        setFirmwareAuto(data.firmwareAuto);
+      }
       setSelectedIpsw((prev) => {
         if (prev && data.files.some((f) => f.filename === prev)) {
           const preferred = getPreferredIpswForDevice(data, activeDevice);
@@ -370,7 +375,7 @@ export function App() {
     if (previewMode && !bridgeOnline) return;
     setIsScanningSystem(true);
     try {
-      const res = await safeBridgeFetch('/api/ipsw/scan-system?deep=true', undefined, {
+      const res = await safeBridgeFetch('/api/ipsw/system-scan?deep=true', undefined, {
         actionLabel: 'MacBook firmware scan',
       });
       if (!res || !res.ok) return;
@@ -542,7 +547,7 @@ export function App() {
       void (async () => {
         setIsScanningSystem(true);
         try {
-          const scanRes = await fetch(`${API_BASE}/api/ipsw/scan-system?deep=true`);
+          const scanRes = await fetch(`${API_BASE}/api/ipsw/system-scan?deep=true`);
           if (scanRes.ok) {
             const scanData = (await scanRes.json()) as SystemIpswScanResponse;
             setSystemScan(scanData);
@@ -629,9 +634,20 @@ export function App() {
     };
 
     openSocket('/ws/telemetry', (msg) => {
+      if (msg.type === 'firmware_auto_update' && msg.firmwareAuto) {
+        const fa = msg.firmwareAuto as FirmwareAutoState;
+        setFirmwareAuto(fa);
+        if (fa.phase === 'ready' && fa.selectedFilename) {
+          void fetchIpswStatus(fa.targetIdentifier ?? undefined, false, fa.firmwareKind ?? undefined);
+        }
+        return;
+      }
       if (msg.type === 'telemetry_snapshot' || msg.type === 'telemetry_update') {
         const list = (msg.devices as ConnectedDevice[]) ?? [];
         setDevices(list);
+        if (msg.firmwareAuto) {
+          setFirmwareAuto(msg.firmwareAuto as FirmwareAutoState);
+        }
         if (typeof msg.serialActive === 'boolean') setSerialActive(msg.serialActive);
         if ('serialPort' in msg) setSerialPort((msg.serialPort as string | null) ?? null);
         if ('serialLogFile' in msg) setActiveLogFile((msg.serialLogFile as string | null) ?? null);
@@ -1242,7 +1258,7 @@ export function App() {
       return;
     }
     const res = await safeBridgeFetch(
-      '/api/device/dfu',
+      '/api/device/enter-dfu',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1259,17 +1275,39 @@ export function App() {
       detail?: string;
       verdict?: string;
       failureReason?: string;
+      detectedDevice?: ConnectedDevice | null;
+      firmwareAuto?: FirmwareAutoState | null;
     };
     if (!res.ok) {
       showToast('error', data.detail ?? 'DFU trigger failed.');
       return;
     }
+    if (data.firmwareAuto) {
+      setFirmwareAuto(data.firmwareAuto);
+    }
+    if (data.detectedDevice?.recommendedIpsw) {
+      setSelectedIpsw(data.detectedDevice.recommendedIpsw);
+    }
     if (data.verdict === 'failed') {
       showToast('error', data.failureReason ?? 'DFU Mode verification failed.');
+    } else if (data.detectedDevice) {
+      const chip = data.detectedDevice.chipFamily ?? data.detectedDevice.chipId;
+      const fwNote = data.detectedDevice.recommendedIpsw
+        ? `Auto-selected ${data.detectedDevice.recommendedIpsw}.`
+        : 'Auto-searching & downloading latest signed firmware in background.';
+      showToast('success', `DFU Verified (${chip}) — ${fwNote}`);
     } else {
       showToast('success', 'DFU VDM sent and target verified in DFU Mode.');
     }
-    await Promise.all([fetchDevices(), fetchDbRecords()]);
+    await Promise.all([
+      fetchDevices(),
+      fetchDbRecords(),
+      fetchIpswStatus(
+        data.detectedDevice?.productType ?? activeDevice?.productType,
+        false,
+        data.detectedDevice?.requiredFirmwareKind ?? activeDevice?.requiredFirmwareKind
+      ),
+    ]);
   };
 
   const handleRestartDevice = async () => {
@@ -1369,11 +1407,14 @@ export function App() {
       showToast('error', 'Connect a target Apple device first.');
       return;
     }
-    if (!selectedIpsw) {
-      showToast('error', 'Select or download a compatible local IPSW archive first.');
-      return;
-    }
+    const effectiveIpsw = selectedIpsw || activeDevice.recommendedIpsw || 'AUTO';
     if (previewMode && !bridgeOnline) {
+      const previewIpsw =
+        effectiveIpsw !== 'AUTO'
+          ? effectiveIpsw
+          : activeDevice.requiredFirmwareKind === 'ibridge'
+            ? 'iBridge2,1_8.5_21P5072_Restore.ipsw'
+            : 'UniversalMac_15.1.1_24B91_Restore.ipsw';
       const label = mode === 'revive' ? 'Revive (Preserve Data)' : 'Erase & Restore';
       const jobId = `${mode}-${Date.now().toString().slice(-4)}`;
       const logFile = `ECID_${activeDevice.ecid.slice(-8)}_${mode}_preview.log`;
@@ -1413,7 +1454,7 @@ export function App() {
         status: 'running',
         verdict: null,
         attemptLogFile: logFile,
-        logs: [`[${new Date().toISOString()}] [cfgutil] Loaded ./ipsw_cache/${selectedIpsw}`],
+        logs: [`[${new Date().toISOString()}] [cfgutil] Auto-matched & loaded ./ipsw_cache/${previewIpsw}`],
         updatedAt: new Date().toISOString(),
       });
 
@@ -1464,9 +1505,10 @@ export function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ecid: activeDevice.ecid,
-          ipswFilename: selectedIpsw,
+          ipswFilename: effectiveIpsw,
           mode,
           confirmErase: mode === 'restore' ? 'RESTORE' : null,
+          autoSelectLatest: true,
         }),
       },
       { actionLabel: mode === 'revive' ? 'Revive' : 'Erase & Restore' }
@@ -1475,17 +1517,33 @@ export function App() {
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       detail?: string;
+      ipswFilename?: string;
+      waitingForDownload?: boolean;
+      autoCorrected?: string | null;
       attemptLogFile?: string;
     };
     if (!res.ok) {
       showToast('error', data.detail ?? `Failed to start ${mode}.`);
       return;
     }
+    if (data.ipswFilename) {
+      setSelectedIpsw(data.ipswFilename);
+    }
     setEraseModalOpen(false);
-    showToast(
-      'info',
-      `Started ${mode === 'revive' ? 'Revive' : 'Erase & Restore'} — logging to ${data.attemptLogFile ?? 'ECID session'}.`
-    );
+    const label = mode === 'revive' ? 'Revive' : 'Erase & Restore';
+    if (data.waitingForDownload) {
+      showToast(
+        'info',
+        `${label} queued — finishing signed Apple download of ${data.ipswFilename ?? 'latest IPSW'} and flashing automatically.`
+      );
+    } else if (data.autoCorrected) {
+      showToast('info', `${label} auto-switched to ${data.ipswFilename} for ${activeDevice.chipFamily ?? 'target'}.`);
+    } else {
+      showToast(
+        'info',
+        `Started ${label} with ${data.ipswFilename ?? effectiveIpsw} — logging to ${data.attemptLogFile ?? 'ECID session'}.`
+      );
+    }
   };
 
   const handleAbortJob = async () => {
@@ -1689,6 +1747,28 @@ export function App() {
     await fetchSystemScan();
   };
 
+  const handleUpdateAutoSetting = async (
+    key: 'autoPullSystemIpsw' | 'autoDownloadMissingIpsw' | 'autoUpdateFirmware',
+    value: boolean
+  ) => {
+    if (previewMode && !bridgeOnline) {
+      showToast('info', `Updated ${key} (${value ? 'ON' : 'OFF'}) in Lab Preview.`);
+      return;
+    }
+    const res = await safeBridgeFetch(
+      '/api/settings',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [key]: value }),
+      },
+      { actionLabel: 'Update firmware automation' }
+    );
+    if (!res || !res.ok) return;
+    showToast('success', `Firmware automation preference saved.`);
+    await fetchIpswStatus(activeDevice?.productType, false, activeDevice?.requiredFirmwareKind);
+  };
+
   const handleAutoResolveIpsw = async () => {
     if (previewMode && !bridgeOnline) {
       const best = getPreferredIpswForDevice(ipswStatus, activeDevice);
@@ -1721,12 +1801,15 @@ export function App() {
       );
       if (!res) return;
       const data = (await res.json().catch(() => ({}))) as {
-        status?: string;
+        resolution?: string;
         message?: string;
+        entry?: { filename: string };
         selectedFile?: { filename: string };
+        filename?: string;
       };
-      if (data.selectedFile?.filename) {
-        setSelectedIpsw(data.selectedFile.filename);
+      const resolvedName = data.entry?.filename ?? data.selectedFile?.filename ?? data.filename;
+      if (resolvedName) {
+        setSelectedIpsw(resolvedName);
       }
       showToast(res.ok ? 'success' : 'error', data.message ?? 'Auto-resolve completed.');
       await Promise.all([
@@ -2345,6 +2428,7 @@ export function App() {
               devices={devices}
               onSelectDevice={setSelectedEcid}
               ipswStatus={ipswStatus}
+              firmwareAuto={firmwareAuto}
               selectedIpsw={selectedIpsw}
               onSelectIpsw={setSelectedIpsw}
               useElevation={useElevation}
@@ -2371,6 +2455,7 @@ export function App() {
             <IpswManagerPage
               activeDevice={activeDevice}
               ipswStatus={ipswStatus}
+              firmwareAuto={firmwareAuto}
               systemScan={systemScan}
               selectedIpsw={selectedIpsw}
               onSelectIpsw={setSelectedIpsw}
@@ -2382,6 +2467,7 @@ export function App() {
               onPullSystemIpsw={handlePullSystemIpsw}
               onAddCustomFolder={handleAddCustomFolder}
               onAutoResolve={handleAutoResolveIpsw}
+              onUpdateAutoSetting={handleUpdateAutoSetting}
               isCheckingUpdates={isCheckingUpdates}
               isScanningSystem={isScanningSystem}
               isPullingSystem={isPullingSystem}
@@ -2447,7 +2533,7 @@ export function App() {
       <EraseConfirmModal
         open={eraseModalOpen}
         device={activeDevice}
-        ipswFilename={selectedIpsw}
+        ipswFilename={selectedIpsw || 'AUTO (Latest Signed Architecture-Matched IPSW)'}
         onCancel={() => setEraseModalOpen(false)}
         onConfirm={() => handleExecuteRestore('restore')}
       />

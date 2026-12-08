@@ -320,11 +320,12 @@ if [[ "${BUILD_XCODE}" -eq 1 ]]; then
     done
   fi
 
-  # Ad-hoc sign with macOS USB, Serial UART, and AppleEvents entitlements so permissions work seamlessly
+  # Sign with explicit bundle identifier and macOS USB, Serial UART, and AppleEvents entitlements
+  SIGN_ID="${APPLEDFU_CODESIGN_IDENTITY:--}"
   if [[ -f "${ROOT_DIR}/xcode-macos/AppleDFUWorkbench.entitlements" ]]; then
-    codesign --force --deep --entitlements "${ROOT_DIR}/xcode-macos/AppleDFUWorkbench.entitlements" --sign - "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true
+    codesign --force --deep --identifier "com.appledfu.workbench.xcode" --entitlements "${ROOT_DIR}/xcode-macos/AppleDFUWorkbench.entitlements" --sign "${SIGN_ID}" "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true
   else
-    codesign --force --deep --sign - "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true
+    codesign --force --deep --identifier "com.appledfu.workbench.xcode" --sign "${SIGN_ID}" "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true
   fi
 
   XCODE_DMG_FINAL="${OUT_DIR}/AppleDFU-Workbench-Xcode-v${APP_VERSION}.dmg"
@@ -383,6 +384,12 @@ if [[ "${BUILD_VSCODE}" -eq 1 ]]; then
       VSCODE_APP_FINAL="${OUT_DIR}/AppleDFU Workbench (VSCode-Tauri).app"
       rm -rf "${VSCODE_APP_FINAL}"
       cp -R "${TAURI_APP_SRC}" "${VSCODE_APP_FINAL}"
+      SIGN_ID="${APPLEDFU_CODESIGN_IDENTITY:--}"
+      if [[ -f "${ROOT_DIR}/src-tauri/Entitlements.plist" ]]; then
+        codesign --force --deep --identifier "com.appledfu.workbench" --entitlements "${ROOT_DIR}/src-tauri/Entitlements.plist" --sign "${SIGN_ID}" "${VSCODE_APP_FINAL}" >/dev/null 2>&1 || true
+      else
+        codesign --force --deep --identifier "com.appledfu.workbench" --sign "${SIGN_ID}" "${VSCODE_APP_FINAL}" >/dev/null 2>&1 || true
+      fi
       VSCODE_APP_OUT="${VSCODE_APP_FINAL}"
       log_ok "VS Code / Tauri .app ready: ${VSCODE_APP_OUT}"
     fi

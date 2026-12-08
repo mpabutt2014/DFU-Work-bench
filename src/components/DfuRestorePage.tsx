@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle,
   Check,
   CheckCircle2,
   Clipboard,
@@ -25,6 +24,7 @@ import type {
   BridgeHealth,
   ConnectedDevice,
   DfuErrorDiagnosis,
+  FirmwareAutoState,
   IpswCacheEntry,
   IpswStatusResponse,
   RestoreJobState,
@@ -40,6 +40,7 @@ interface DfuRestorePageProps {
   devices: ConnectedDevice[];
   onSelectDevice: (ecid: string) => void;
   ipswStatus: IpswStatusResponse | null;
+  firmwareAuto?: FirmwareAutoState | null;
   selectedIpsw: string;
   onSelectIpsw: (filename: string) => void;
   useElevation: boolean;
@@ -143,6 +144,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
   devices,
   onSelectDevice,
   ipswStatus,
+  firmwareAuto,
   selectedIpsw,
   onSelectIpsw,
   useElevation,
@@ -185,6 +187,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
 
   const requiredKind = isT2 ? 'ibridge' : 'universal_mac';
   const allFiles = ipswStatus?.files ?? [];
+  const autoState = firmwareAuto ?? ipswStatus?.firmwareAuto ?? null;
 
   const compatibleFiles = useMemo(() => {
     if (!activeDevice) return allFiles;
@@ -213,11 +216,9 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
     activeJob.status === 'running' &&
     (activeJob.mode === 'dfu' || activeJob.mode === 'revive' || activeJob.mode === 'restore');
 
-  const canFlash =
-    Boolean(activeDevice) &&
-    Boolean(selectedIpsw) &&
-    !isArchitectureMismatch &&
-    !isJobRunning;
+  // Allow 1-click Revive/Restore whenever a device is connected:
+  // if no IPSW is manually selected (or mismatched), the backend automatically picks/pulls/downloads the exact latest signed firmware for the target architecture.
+  const canFlash = Boolean(activeDevice) && !isJobRunning;
 
   const focusedStage =
     BOOT_CHAIN_STAGES.find((s) => s.id === focusedStageId) ?? BOOT_CHAIN_STAGES[0];
@@ -580,48 +581,57 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
               </span>
             </div>
 
-            {/* Architecture Compatibility Shield */}
+            {/* Architecture Compatibility Shield & Autonomous Firmware Status */}
             {activeDevice && (
               <div
                 className={`flex flex-wrap items-center justify-between gap-3 rounded-md border px-3.5 py-2.5 text-xs ${
                   isArchitectureMismatch
-                    ? 'border-red-600/45 bg-red-500/10 text-red-900 dark:border-red-500/60 dark:text-red-200'
-                    : selectedEntry
-                      ? 'border-emerald-600/35 bg-emerald-500/8 text-emerald-900 dark:border-emerald-500/40 dark:text-emerald-200'
-                      : 'border-amber-600/35 bg-amber-500/8 text-amber-900 dark:border-amber-500/40 dark:text-amber-200'
+                    ? 'border-amber-600/45 bg-amber-500/10 text-amber-900 dark:border-amber-500/60 dark:text-amber-200'
+                    : autoState?.phase === 'downloading'
+                      ? 'border-blue-600/40 bg-blue-500/10 text-blue-900 dark:border-blue-500/50 dark:text-blue-200'
+                      : selectedEntry
+                        ? 'border-emerald-600/35 bg-emerald-500/8 text-emerald-900 dark:border-emerald-500/40 dark:text-emerald-200'
+                        : 'border-blue-600/35 bg-blue-500/8 text-blue-900 dark:border-blue-500/40 dark:text-blue-200'
                 }`}
               >
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 min-w-0">
                   {isArchitectureMismatch ? (
-                    <ShieldAlert className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0" />
+                    <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  ) : autoState?.phase === 'downloading' ? (
+                    <RefreshCw className="h-4 w-4 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
                   ) : selectedEntry ? (
                     <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   ) : (
-                    <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <Sparkles className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
                   )}
-                  <div>
+                  <div className="min-w-0">
                     {isArchitectureMismatch ? (
                       <span>
-                        <strong>Architecture Mismatch Blocked:</strong> Target is{' '}
-                        <span className="font-mono">{isT2 ? 'Intel T2 (0x8012)' : 'Apple Silicon'}</span> and requires{' '}
+                        <strong>Auto-Switch Armed:</strong> Target is{' '}
+                        <span className="font-mono">{isT2 ? 'Intel T2 (0x8012)' : activeDevice.chipFamily ?? 'Apple Silicon'}</span> — Revive/Restore will automatically switch to the latest signed{' '}
                         <span className="font-mono">{isT2 ? 'iBridgeOS' : 'UniversalMac'}</span> IPSW.
+                      </span>
+                    ) : autoState?.phase === 'downloading' ? (
+                      <span>
+                        <strong>Background Download Active ({autoState.downloadProgress}%):</strong>{' '}
+                        {autoState.message} Clicking Revive/Restore will start automatically once verified.
                       </span>
                     ) : selectedEntry ? (
                       <span>
-                        <strong>Verified Match:</strong>{' '}
+                        <strong>Auto-Matched Latest:</strong>{' '}
                         <span className="font-mono">{activeDevice.chipFamily ?? activeDevice.chipId}</span> paired with{' '}
-                        <span className="font-mono">{isT2 ? 'iBridgeOS' : 'UniversalMac'}</span> firmware.
+                        <span className="font-mono">{isT2 ? 'iBridgeOS' : 'UniversalMac'}</span> v{selectedEntry.version} ({selectedEntry.buildId}).
                       </span>
                     ) : (
                       <span>
-                        No local <span className="font-mono">{isT2 ? 'iBridgeOS' : 'UniversalMac'}</span> IPSW cached for{' '}
-                        <span className="font-mono">{activeDevice.productType}</span>.
+                        <strong>Autonomous Firmware Ready:</strong> Clicking Revive or Restore will automatically pull from Finder/Configurator or download the latest signed{' '}
+                        <span className="font-mono">{isT2 ? 'iBridgeOS' : 'UniversalMac'}</span> build from Apple.
                       </span>
                     )}
                   </div>
                 </div>
 
-                {!selectedEntry && (
+                {!selectedEntry && autoState?.phase !== 'downloading' && (
                   <button
                     type="button"
                     disabled={isAutoResolving}
@@ -629,7 +639,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                     className="inline-flex items-center gap-1.5 rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
                     <Sparkles className="h-3 w-3" />
-                    <span>{isAutoResolving ? 'Scanning / Fetching...' : 'Auto-Scan & Download'}</span>
+                    <span>{isAutoResolving ? 'Fetching...' : 'Pre-Fetch Now'}</span>
                   </button>
                 )}
               </div>
@@ -639,7 +649,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
                 <label htmlFor="ipsw-selector" className="font-medium text-[var(--wb-text-secondary)]">
-                  Local Offline IPSW Archive ({compatibleFiles.length} compatible / {allFiles.length} cached)
+                  Target Firmware Archive ({compatibleFiles.length} compatible / {allFiles.length} cached)
                 </label>
                 <button
                   type="button"
@@ -648,7 +658,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                   className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300 disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3 w-3 ${isAutoResolving ? 'animate-spin' : ''}`} />
-                  <span>Auto-Select Best</span>
+                  <span>Auto-Select Latest</span>
                 </button>
               </div>
               <select
@@ -657,7 +667,9 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                 onChange={(e) => onSelectIpsw(e.target.value)}
                 className="w-full rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-3 py-2.5 font-mono text-xs text-[var(--wb-text)] focus:border-blue-500 focus:outline-none"
               >
-                <option value="">— Select cached IPSW firmware —</option>
+                <option value="">
+                  AUTO — Automatically select &amp; download latest signed {isT2 ? 'iBridgeOS (T2)' : 'UniversalMac'} firmware
+                </option>
                 {allFiles.map((file) => {
                   const kind = inferIpswKind(file);
                   const compat =
@@ -682,7 +694,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                   {selectedEntry.verified && (
                     <>
                       <span>·</span>
-                      <span className="text-emerald-700 dark:text-emerald-400 font-medium">SHA-1 Verified</span>
+                      <span className="text-emerald-700 dark:text-emerald-400 font-medium">SHA-1 &amp; Manifest Verified</span>
                     </>
                   )}
                 </div>

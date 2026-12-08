@@ -215,7 +215,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
       if (!res.ok) {
         setDownloadNote(data.detail || `Download failed (HTTP ${res.status}).`);
       } else {
-        setDownloadNote(`Downloaded ${data.filename || 'installer'} to Downloads and opened installer.`);
+        setDownloadNote(`Downloaded ${data.filename || 'installer'} inside app updates folder and opened installer.`);
       }
     } catch (err) {
       setDownloadNote(err instanceof Error ? err.message : 'Failed to download update inside app.');
