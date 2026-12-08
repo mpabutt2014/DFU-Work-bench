@@ -1,26 +1,75 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
 
-  --color-obsidian: #070A0F;
-  --color-surface: #0D121A;
-  --color-panel: #111822;
-  --color-panel-alt: #0B1017;
-  --color-hairline: #1E293B;
+/* ==========================================================================
+   Dual Theme Semantic Tokens
+   Light Lab (:root) & Dark Titanium (.dark)
+   ========================================================================== */
+:root {
+  color-scheme: light;
+  --wb-canvas: #f5f7fa;
+  --wb-sidebar: #eef2f7;
+  --wb-surface: #ffffff;
+  --wb-surface-alt: #f8fafc;
+  --wb-elevated: #f1f5f9;
+  --wb-terminal: #0e131b;
+  --wb-terminal-header: #141a24;
+  --wb-border: #dce3ec;
+  --wb-border-strong: #c5d0de;
+  --wb-text: #0f172a;
+  --wb-text-secondary: #334155;
+  --wb-text-muted: #64748b;
+  --wb-accent: #2563eb;
+  --wb-copper: #d97706;
+  --wb-emerald: #059669;
+  --wb-grid-bg: #f1f5f9;
+  --wb-grid-line: rgba(148, 163, 184, 0.28);
+  --wb-scroll-track: #eef2f7;
+  --wb-scroll-thumb: #cbd5e1;
+  --wb-scroll-thumb-hover: #94a3b8;
+}
+
+.dark {
+  color-scheme: dark;
+  --wb-canvas: #0b0d11;
+  --wb-sidebar: #0e1117;
+  --wb-surface: #13171f;
+  --wb-surface-alt: #10141b;
+  --wb-elevated: #1a202b;
+  --wb-terminal: #080a0d;
+  --wb-terminal-header: #10141c;
+  --wb-border: #262d3b;
+  --wb-border-strong: #353f52;
+  --wb-text: #f1f5f9;
+  --wb-text-secondary: #cbd5e1;
+  --wb-text-muted: #94a3b8;
+  --wb-accent: #3b82f6;
+  --wb-copper: #f59e0b;
+  --wb-emerald: #10b981;
+  --wb-grid-bg: #0f131a;
+  --wb-grid-line: rgba(51, 65, 85, 0.34);
+  --wb-scroll-track: #0b0d11;
+  --wb-scroll-thumb: #262d3b;
+  --wb-scroll-thumb-hover: #3b465c;
 }
 
 @layer base {
   html,
   body {
-    background-color: #070A0F;
-    color: #F1F5F9;
+    background-color: var(--wb-canvas);
+    color: var(--wb-text);
     font-family: var(--font-sans);
     letter-spacing: 0.005em;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      color 180ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   h1,
@@ -39,12 +88,25 @@
     font-variant-numeric: tabular-nums;
   }
 
+  button,
+  a {
+    transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+      color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+      transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+      opacity 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  button:not(:disabled):active {
+    transform: scale(0.985);
+  }
+
   button:focus-visible,
   a:focus-visible,
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible {
-    outline: 2px solid #3B82F6;
+    outline: 2px solid var(--wb-accent);
     outline-offset: 2px;
   }
 }
@@ -53,16 +115,49 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Precision engineering schematic grid background (subtle, flat) */
+/* Precision engineering schematic grid background (dual-theme) */
 .schematic-grid {
-  background-color: #090D14;
+  background-color: var(--wb-grid-bg);
   background-image:
-    linear-gradient(to right, rgba(30, 41, 59, 0.28) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(30, 41, 59, 0.28) 1px, transparent 1px);
+    linear-gradient(to right, var(--wb-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--wb-grid-line) 1px, transparent 1px);
   background-size: 24px 24px;
 }
 
-/* Subtle signal flow animation for active USB-C data path */
+/* ==========================================================================
+   Calibrated Compositor-Only Motion System (transform + opacity)
+   ========================================================================== */
+@keyframes wbPageEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes wbModalEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes wbBarSheen {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
 @keyframes busSignalFlow {
   0% {
     stroke-dashoffset: 24;
@@ -72,32 +167,74 @@
   }
 }
 
+.animate-page-enter {
+  animation: wbPageEnter 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-modal-enter {
+  animation: wbModalEnter 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-bar-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.animate-bar-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.32),
+    transparent
+  );
+  animation: wbBarSheen 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 .signal-flow-line {
   stroke-dasharray: 6 6;
   animation: busSignalFlow 1.25s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html,
+  body,
+  button,
+  a {
+    transition: none !important;
+  }
+  .animate-page-enter,
+  .animate-modal-enter,
   .signal-flow-line {
-    animation: none;
+    animation: none !important;
+  }
+  .animate-bar-sheen::after {
+    animation: none !important;
+    display: none;
+  }
+  button:not(:disabled):active {
+    transform: none !important;
   }
 }
 
-/* Crisp hardware workbench scrollbars */
+/* Dual-theme precision scrollbars */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #070A0F;
+  background: var(--wb-scroll-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #1E293B;
+  background: var(--wb-scroll-thumb);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+  background: var(--wb-scroll-thumb-hover);
 }

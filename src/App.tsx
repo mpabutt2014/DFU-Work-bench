@@ -7,8 +7,11 @@ import {
   HardDrive,
   History,
   Menu,
+  Moon,
+  Package,
   RefreshCw,
   SearchCheck,
+  Sun,
   Terminal,
   Usb,
   X,
@@ -32,6 +35,7 @@ import type {
   SerialLogFrame,
   SystemIpswScanResponse,
   WorkbenchPage,
+  WorkbenchTheme,
 } from './types';
 import {
   PREVIEW_DEVICES,
@@ -49,6 +53,7 @@ import { SerialConsolePanel } from './components/SerialConsolePanel';
 import { RepairLogbookView } from './components/RepairLogbookView';
 import { DfuPortGuideView } from './components/DfuPortGuideView';
 import { EraseConfirmModal } from './components/EraseConfirmModal';
+import { APP_VERSION, AppUpdateModal } from './components/AppUpdateModal';
 
 const CONFIGURED_BRIDGE_URL = (import.meta.env.VITE_BRIDGE_URL as string | undefined)?.trim();
 
@@ -117,6 +122,25 @@ function getPreferredIpswForDevice(
 export function App() {
   const [activePage, setActivePage] = useState<WorkbenchPage>('active-target');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [theme, setTheme] = useState<WorkbenchTheme>(() => {
+    if (typeof window === 'undefined') return 'light';
+    try {
+      return window.localStorage.getItem('appledfu_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem('appledfu_theme', theme);
+    } catch {
+      // Ignore storage errors in sandboxed iframes
+    }
+  }, [theme]);
 
   const [bridgeOnline, setBridgeOnline] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
@@ -1768,24 +1792,24 @@ export function App() {
   const showSetupOverlay = !bridgeOnline && !overlayDismissed && !previewMode;
 
   return (
-    <div className="min-h-screen bg-[#070A0F] text-slate-100 flex">
+    <div className="min-h-screen bg-[var(--wb-canvas)] text-[var(--wb-text)] flex transition-colors duration-200">
       {/* Sidebar Navigation (Desktop) */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-slate-800/90 bg-[#0A0E15]">
-        <div className="flex items-center gap-2.5 border-b border-slate-800/90 px-5 py-4">
-          <div className="flex h-8 w-8 items-center justify-center rounded-md border border-blue-500/40 bg-blue-500/10 text-blue-400">
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-[var(--wb-border)] bg-[var(--wb-sidebar)] transition-colors duration-200">
+        <div className="flex items-center gap-2.5 border-b border-[var(--wb-border)] px-5 py-4">
+          <div className="flex h-8 w-8 items-center justify-center rounded-md border border-blue-600/30 bg-blue-600/10 text-blue-600 dark:border-blue-400/35 dark:bg-blue-500/15 dark:text-blue-400 shrink-0">
             <Cpu className="h-4 w-4" />
           </div>
           <div className="min-w-0">
-            <div className="text-sm font-semibold tracking-tight text-slate-100 truncate">
+            <div className="text-sm font-semibold tracking-tight text-[var(--wb-text)] truncate">
               AppleDFU Workbench
             </div>
-            <div className="font-mono text-[11px] text-slate-500 truncate">
+            <div className="font-mono text-[11px] text-[var(--wb-text-muted)] truncate">
               BootROM · VDM · UART
             </div>
           </div>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1">
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activePage === item.id;
@@ -1794,28 +1818,32 @@ export function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActivePage(item.id)}
-                className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-xs font-medium transition-colors ${
+                className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-xs font-medium transition-colors duration-150 ${
                   active
-                    ? 'bg-[#131C2B] text-slate-100 border border-slate-700/80'
-                    : 'text-slate-400 border border-transparent hover:bg-slate-900/70 hover:text-slate-200'
+                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)] shadow-xs'
+                    : 'text-[var(--wb-text-secondary)] border border-transparent hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)]'
                 }`}
               >
                 <span className="flex items-center gap-2.5 truncate">
                   <Icon
                     className={`h-4 w-4 shrink-0 ${
-                      active ? 'text-blue-400' : 'text-slate-500'
+                      active
+                        ? 'text-blue-600 dark:text-blue-400'
+                        : 'text-[var(--wb-text-muted)]'
                     }`}
                   />
                   <span className="truncate">{item.label}</span>
                 </span>
                 {item.meta && (
                   <span
-                    className={`font-mono text-[10px] shrink-0 ${
+                    className={`font-mono text-[10px] font-semibold tabular-nums shrink-0 ${
                       item.meta === 'DFU'
-                        ? 'text-amber-400'
-                        : item.meta === 'LIVE'
-                          ? 'text-emerald-400'
-                          : 'text-slate-500'
+                        ? 'text-amber-700 dark:text-amber-400'
+                        : item.meta === 'LIVE' || item.meta === 'OK'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : item.meta === 'PULL'
+                            ? 'text-blue-600 dark:text-blue-400'
+                            : 'text-[var(--wb-text-muted)]'
                     }`}
                   >
                     {item.meta}
@@ -1826,38 +1854,95 @@ export function App() {
           })}
         </nav>
 
-        {/* Bottom Bridge Connection Summary */}
-        <div className="border-t border-slate-800/90 p-4 space-y-2.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-slate-500">Hardware Bridge</span>
-            <span
-              className={`font-mono font-semibold ${
-                bridgeOnline
-                  ? 'text-emerald-400'
-                  : previewMode
-                    ? 'text-blue-400'
-                    : 'text-amber-400'
-              }`}
+        {/* Bottom Theme Switcher, App Updates & Bridge Summary */}
+        <div className="border-t border-[var(--wb-border)] p-4 space-y-3">
+          {/* Dual Theme Segmented Switcher */}
+          <div className="space-y-1.5">
+            <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
+              Workbench Theme
+            </div>
+            <div
+              className="grid grid-cols-2 gap-1 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-0.5"
+              role="group"
+              aria-label="Theme switcher"
             >
-              {bridgeOnline ? 'ONLINE' : previewMode ? 'PREVIEW' : 'OFFLINE'}
+              <button
+                type="button"
+                aria-pressed={theme === 'light'}
+                onClick={() => setTheme('light')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  theme === 'light'
+                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border)]'
+                    : 'text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
+                }`}
+              >
+                <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>Light Lab</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={theme === 'dark'}
+                onClick={() => setTheme('dark')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  theme === 'dark'
+                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border)]'
+                    : 'text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
+                }`}
+              >
+                <Moon className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span>Titanium</span>
+              </button>
+            </div>
+          </div>
+
+          {/* App Updates & Desktop Release Manager */}
+          <button
+            type="button"
+            onClick={() => setUpdateModalOpen(true)}
+            className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] transition-colors"
+          >
+            <span className="inline-flex items-center gap-2 truncate">
+              <Package className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+              <span className="truncate">Updates &amp; macOS App</span>
             </span>
+            <span className="font-mono text-[10px] text-[var(--wb-text-muted)] tabular-nums shrink-0">
+              v{APP_VERSION}
+            </span>
+          </button>
+
+          {/* Bridge Connection Summary */}
+          <div className="space-y-2 border-t border-[var(--wb-border)] pt-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[var(--wb-text-muted)]">Hardware Bridge</span>
+              <span
+                className={`font-mono font-semibold ${
+                  bridgeOnline
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : previewMode
+                      ? 'text-blue-600 dark:text-blue-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {bridgeOnline ? 'ONLINE' : previewMode ? 'PREVIEW' : 'OFFLINE'}
+              </span>
+            </div>
+            <div className="font-mono text-[11px] text-[var(--wb-text-muted)] truncate">
+              {DISPLAY_BRIDGE_URL}
+            </div>
+            {!bridgeOnline && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOverlayDismissed(false);
+                  void probeBridge();
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] transition-colors"
+              >
+                <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
+                <span>Connect Local Bridge</span>
+              </button>
+            )}
           </div>
-          <div className="font-mono text-[11px] text-slate-500 truncate">
-            {DISPLAY_BRIDGE_URL}
-          </div>
-          {!bridgeOnline && (
-            <button
-              type="button"
-              onClick={() => {
-                setOverlayDismissed(false);
-                void probeBridge();
-              }}
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600"
-            >
-              <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
-              <span>Connect Local Bridge</span>
-            </button>
-          )}
         </div>
       </aside>
 
@@ -1865,21 +1950,22 @@ export function App() {
       {mobileNavOpen && (
         <div className="fixed inset-0 z-40 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-black/70"
+            className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
             onClick={() => setMobileNavOpen(false)}
           />
-          <aside className="relative z-50 w-64 bg-[#0A0E15] border-r border-slate-800 flex flex-col">
-            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3.5">
-              <span className="text-sm font-semibold text-slate-100">AppleDFU Workbench</span>
+          <aside className="relative z-50 w-68 bg-[var(--wb-sidebar)] border-r border-[var(--wb-border)] flex flex-col animate-modal-enter">
+            <div className="flex items-center justify-between border-b border-[var(--wb-border)] px-4 py-3.5">
+              <span className="text-sm font-semibold text-[var(--wb-text)]">AppleDFU Workbench</span>
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
-                className="text-slate-400 hover:text-slate-200"
+                className="text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
+                aria-label="Close navigation"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1">
+            <nav className="flex-1 overflow-y-auto p-3 space-y-1">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activePage === item.id;
@@ -1891,18 +1977,67 @@ export function App() {
                       setActivePage(item.id);
                       setMobileNavOpen(false);
                     }}
-                    className={`flex w-full items-center gap-2.5 rounded-md px-3 py-2.5 text-xs font-medium ${
+                    className={`flex w-full items-center gap-2.5 rounded-md px-3 py-2.5 text-xs font-medium transition-colors ${
                       active
-                        ? 'bg-[#131C2B] text-slate-100'
-                        : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                        ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)]'
+                        : 'text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)]'
                     }`}
                   >
-                    <Icon className={`h-4 w-4 ${active ? 'text-blue-400' : 'text-slate-500'}`} />
+                    <Icon
+                      className={`h-4 w-4 ${
+                        active
+                          ? 'text-blue-600 dark:text-blue-400'
+                          : 'text-[var(--wb-text-muted)]'
+                      }`}
+                    />
                     <span>{item.label}</span>
                   </button>
                 );
               })}
             </nav>
+
+            <div className="border-t border-[var(--wb-border)] p-3 space-y-2.5">
+              <div className="grid grid-cols-2 gap-1 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setTheme('light')}
+                  className={`inline-flex items-center justify-center gap-1 rounded px-2 py-1.5 text-[11px] font-medium ${
+                    theme === 'light'
+                      ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border)]'
+                      : 'text-[var(--wb-text-muted)]'
+                  }`}
+                >
+                  <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  <span>Light Lab</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTheme('dark')}
+                  className={`inline-flex items-center justify-center gap-1 rounded px-2 py-1.5 text-[11px] font-medium ${
+                    theme === 'dark'
+                      ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border)]'
+                      : 'text-[var(--wb-text-muted)]'
+                  }`}
+                >
+                  <Moon className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Titanium</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  setUpdateModalOpen(true);
+                }}
+                className="flex w-full items-center justify-between rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Package className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Updates &amp; macOS App</span>
+                </span>
+                <span className="font-mono text-[10px]">v{APP_VERSION}</span>
+              </button>
+            </div>
           </aside>
         </div>
       )}
@@ -1910,32 +2045,32 @@ export function App() {
       {/* Main Content Shell */}
       <div className="flex-1 flex flex-col lg:pl-64 min-w-0">
         {/* Top Context Bar */}
-        <header className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-slate-800/90 bg-[#070A0F]/95 backdrop-blur px-4 sm:px-6 h-14">
+        <header className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-[var(--wb-border)] bg-[var(--wb-surface)]/95 backdrop-blur px-4 sm:px-6 h-14 transition-colors duration-200">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden rounded-md border border-slate-800 p-1.5 text-slate-300 hover:bg-slate-800"
+              className="lg:hidden rounded-md border border-[var(--wb-border)] p-1.5 text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface-alt)]"
               aria-label="Open navigation"
             >
               <Menu className="h-4 w-4" />
             </button>
 
             <div className="flex items-center gap-2 font-mono text-xs truncate">
-              <span className="text-slate-500 hidden sm:inline">Target:</span>
-              <span className="text-slate-100 font-medium truncate">
+              <span className="text-[var(--wb-text-muted)] hidden sm:inline">Target:</span>
+              <span className="text-[var(--wb-text)] font-medium truncate">
                 {activeDevice
                   ? `${activeDevice.modelName} (${activeDevice.ecid})`
                   : 'No USB Target Connected'}
               </span>
               {activeDevice && (
                 <>
-                  <span className="text-slate-700">·</span>
+                  <span className="text-[var(--wb-border-strong)]">·</span>
                   <span
                     className={
                       activeDevice.mode === 'DFU'
-                        ? 'text-amber-400 font-semibold'
-                        : 'text-emerald-400 font-semibold'
+                        ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                        : 'text-emerald-700 dark:text-emerald-400 font-semibold'
                     }
                   >
                     {activeDevice.mode}
@@ -1945,7 +2080,7 @@ export function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             {previewMode && !bridgeOnline && (
               <button
                 type="button"
@@ -1954,17 +2089,30 @@ export function App() {
                   setOverlayDismissed(false);
                   void probeBridge();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-blue-300 hover:bg-blue-500/20 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-md border border-blue-600/35 bg-blue-600/10 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-600/15 dark:border-blue-400/40 dark:bg-blue-500/12 dark:text-blue-300 dark:hover:bg-blue-500/20 whitespace-nowrap"
               >
                 <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
                 <span>Lab Preview · Connect Local Bridge</span>
               </button>
             )}
             {bridgeOnline && health && (
-              <span className="hidden md:inline font-mono text-xs text-slate-400">
+              <span className="hidden md:inline font-mono text-xs text-[var(--wb-text-muted)]">
                 {health.platform} ({health.arch}) · {health.demoMode ? 'Simulated Bridge' : 'Native USB'}
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+              className="lg:hidden rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1.5 text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]"
+              title={`Switch to ${theme === 'light' ? 'Dark Titanium' : 'Light Lab'} theme`}
+              aria-label="Toggle theme"
+            >
+              {theme === 'light' ? (
+                <Moon className="h-4 w-4" />
+              ) : (
+                <Sun className="h-4 w-4 text-amber-400" />
+              )}
+            </button>
           </div>
         </header>
 
@@ -1972,17 +2120,17 @@ export function App() {
         {toast && (
           <div className="px-4 sm:px-8 pt-4">
             <div
-              className={`flex items-center justify-between gap-3 rounded-md border px-4 py-2.5 text-xs ${
+              className={`animate-modal-enter flex items-center justify-between gap-3 rounded-md border px-4 py-2.5 text-xs ${
                 toast.tone === 'success'
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                  ? 'border-emerald-600/35 bg-emerald-500/10 text-emerald-900 dark:border-emerald-500/40 dark:text-emerald-200'
                   : toast.tone === 'error'
-                    ? 'border-red-500/40 bg-red-500/10 text-red-200'
-                    : 'border-blue-500/40 bg-blue-500/10 text-blue-200'
+                    ? 'border-red-600/35 bg-red-500/10 text-red-900 dark:border-red-500/40 dark:text-red-200'
+                    : 'border-blue-600/35 bg-blue-500/10 text-blue-900 dark:border-blue-500/40 dark:text-blue-200'
               }`}
             >
               <div className="flex items-center gap-2">
                 {toast.tone === 'success' ? (
-                  <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 ) : (
                   <AlertCircle className="h-4 w-4 shrink-0" />
                 )}
@@ -1991,7 +2139,8 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setToast(null)}
-                className="text-slate-400 hover:text-slate-200"
+                className="text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
+                aria-label="Dismiss notification"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -2001,6 +2150,7 @@ export function App() {
 
         {/* Dedicated Single-Focus Page Viewport */}
         <main className="flex-1 mx-auto w-full max-w-6xl px-4 sm:px-8 py-6">
+          <div key={activePage} className="animate-page-enter">
           {activePage === 'active-target' && (
             <ActiveUsbTargetPage
               health={health}
@@ -2126,6 +2276,7 @@ export function App() {
           )}
 
           {activePage === 'dfu-guide' && <DfuPortGuideView />}
+          </div>
         </main>
       </div>
 
@@ -2147,6 +2298,11 @@ export function App() {
         ipswFilename={selectedIpsw}
         onCancel={() => setEraseModalOpen(false)}
         onConfirm={() => handleExecuteRestore('restore')}
+      />
+
+      <AppUpdateModal
+        open={updateModalOpen}
+        onClose={() => setUpdateModalOpen(false)}
       />
     </div>
   );

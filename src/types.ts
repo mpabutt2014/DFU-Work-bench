@@ -335,6 +335,21 @@ export interface InfoPullLiveState {
   error: string | null;
 }
 
+export type WorkbenchTheme = 'light' | 'dark';
+
+export interface AppUpdateStatus {
+  currentVersion: string;
+  repoSlug: string;
+  status: 'idle' | 'checking' | 'up_to_date' | 'update_available' | 'installing' | 'error';
+  latestVersion: string | null;
+  releaseNotes: string | null;
+  releaseUrl: string | null;
+  dmgDownloadUrl: string | null;
+  publishedAt: string | null;
+  errorMessage: string | null;
+  isTauriRuntime: boolean;
+}
+
 export type WorkbenchPage =
   | 'active-target'
   | 'info-puller'

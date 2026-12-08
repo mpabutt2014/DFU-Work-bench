@@ -172,12 +172,12 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
   const isT2 = activeDevice?.requiredFirmwareKind === 'ibridge' || activeDevice?.architecture === 'ibridge_t2';
 
   const modeColor = isDfu
-    ? 'text-amber-400'
+    ? 'text-amber-700 dark:text-amber-400'
     : isRecovery
-      ? 'text-blue-400'
+      ? 'text-blue-700 dark:text-blue-400'
       : activeDevice
-        ? 'text-emerald-400'
-        : 'text-slate-500';
+        ? 'text-emerald-700 dark:text-emerald-400'
+        : 'text-[var(--wb-text-muted)]';
 
   const jobRunningOnTarget =
     activeJob &&
@@ -196,19 +196,19 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
   return (
     <div className="space-y-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
+          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
             Active USB Target &amp; Bus Topology
           </h1>
-          <p className="mt-1 text-sm text-slate-400">
+          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
             Real-time USB-C / SecureROM signal path, BootROM register telemetry, and per-ECID session tracking.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {devices.length > 1 && (
-            <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0D121A] p-1">
+            <div className="flex items-center gap-1 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1">
               {devices.map((dev) => {
                 const selected = dev.ecid === activeDevice?.ecid;
                 const devIsT2 = dev.requiredFirmwareKind === 'ibridge';
@@ -220,7 +220,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                     className={`rounded px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       selected
                         ? 'bg-blue-600 text-white'
-                        : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                        : 'text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface)] hover:text-[var(--wb-text)]'
                     }`}
                   >
                     <span className="font-mono">{devIsT2 ? 'T2' : 'M-Series'}</span>
@@ -236,7 +236,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             type="button"
             onClick={() => void handleManualRefresh()}
             disabled={isRefreshing}
-            className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-[#0D121A] px-3 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 hover:bg-slate-800/80 disabled:opacity-50 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             <span>Poll USB Bus</span>
@@ -245,25 +245,25 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
       </div>
 
       {/* Top Per-ECID Session Strip */}
-      <section className="rounded-lg border border-slate-800 bg-[#0D121A] px-5 py-4">
+      <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] px-5 py-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="font-semibold uppercase tracking-wider text-slate-400">
+              <span className="font-semibold uppercase tracking-wider text-[var(--wb-text-muted)]">
                 ECID Session
               </span>
-              <span className="text-slate-700">·</span>
-              <span className="font-mono text-slate-100">
+              <span className="text-[var(--wb-border-strong)]">·</span>
+              <span className="font-mono text-[var(--wb-text)]">
                 {activeDevice ? activeDevice.ecid : 'No Target Connected'}
               </span>
               {activeDevice && (
                 <>
-                  <span className="text-slate-700">·</span>
+                  <span className="text-[var(--wb-border-strong)]">·</span>
                   <span className={`font-semibold uppercase ${modeColor}`}>
                     {activeDevice.mode} Mode
                   </span>
-                  <span className="text-slate-700">·</span>
-                  <span className={isT2 ? 'text-amber-300 font-medium' : 'text-blue-300 font-medium'}>
+                  <span className="text-[var(--wb-border-strong)]">·</span>
+                  <span className={isT2 ? 'text-amber-700 dark:text-amber-300 font-medium' : 'text-blue-700 dark:text-blue-300 font-medium'}>
                     {isT2 ? 'Apple T2 / iBridgeOS' : 'Apple Silicon / UniversalMac'}
                   </span>
                 </>
@@ -271,36 +271,36 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             </div>
 
             {activeDevice ? (
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-slate-400">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-[var(--wb-text-secondary)] tabular-nums">
                 <span>
-                  Attempts: <strong className="text-slate-200">{activeDevice.sessionCount}</strong>
+                  Attempts: <strong className="text-[var(--wb-text)]">{activeDevice.sessionCount}</strong>
                 </span>
                 <span>
-                  Passed: <strong className="text-emerald-400">{activeDevice.passedCount}</strong>
+                  Passed: <strong className="text-emerald-700 dark:text-emerald-400">{activeDevice.passedCount}</strong>
                 </span>
                 <span>
-                  Failed: <strong className="text-red-400">{activeDevice.failedCount}</strong>
+                  Failed: <strong className="text-red-700 dark:text-red-400">{activeDevice.failedCount}</strong>
                 </span>
                 <span className="truncate max-w-md">
-                  Active Log: <span className="text-slate-300">{activeDevice.activeSessionLogFile}</span>
+                  Active Log: <span className="text-[var(--wb-text)]">{activeDevice.activeSessionLogFile}</span>
                 </span>
               </div>
             ) : (
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-[var(--wb-text-muted)]">
                 Connect a target MacBook or Mac desktop to the designated DFU USB-C port to begin automatic ECID session logging.
               </p>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center rounded-md border border-slate-800 bg-[#070A0F] p-0.5 text-xs">
+            <div className="flex items-center rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-0.5 text-xs">
               <button
                 type="button"
                 onClick={() => void onChangeEcidLogMode('new_file')}
                 className={`rounded px-2.5 py-1 transition-colors whitespace-nowrap shrink-0 ${
                   ecidLogMode === 'new_file'
-                    ? 'bg-slate-800 text-slate-100 font-medium'
-                    : 'text-slate-500 hover:text-slate-300'
+                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] font-medium shadow-xs'
+                    : 'text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
                 }`}
               >
                 New File / Attempt
@@ -310,8 +310,8 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 onClick={() => void onChangeEcidLogMode('append')}
                 className={`rounded px-2.5 py-1 transition-colors whitespace-nowrap shrink-0 ${
                   ecidLogMode === 'append'
-                    ? 'bg-slate-800 text-slate-100 font-medium'
-                    : 'text-slate-500 hover:text-slate-300'
+                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] font-medium shadow-xs'
+                    : 'text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
                 }`}
               >
                 Append ECID Log
@@ -322,9 +322,9 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
               <button
                 type="button"
                 onClick={() => void onCreateNewEcidLog(activeDevice.ecid)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 hover:bg-slate-800 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
               >
-                <FilePlus2 className="h-3.5 w-3.5 text-blue-400" />
+                <FilePlus2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
                 <span>Rotate Log</span>
               </button>
             )}
@@ -333,54 +333,54 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
       </section>
 
       {/* Interactive SVG 4-Stage USB-C Hardware Topology: Host Mac -> Central Bus -> DFU Mode -> Target Mac */}
-      <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-3">
+      <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--wb-border)] px-5 py-3">
           <div className="flex items-center gap-2">
-            <Usb className="h-4 w-4 text-blue-400 shrink-0" />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <Usb className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <h2 className="text-sm font-semibold text-[var(--wb-text)]">
               Interactive Hardware Signal Path
             </h2>
-            <span className="text-xs text-slate-500">
+            <span className="text-xs text-[var(--wb-text-muted)]">
               · Click any node to inspect registers &amp; transport state
             </span>
           </div>
           {jobRunningOnTarget && activeJob && (
-            <span className="font-mono text-xs text-amber-400">
+            <span className="font-mono text-xs font-semibold text-amber-700 dark:text-amber-400 tabular-nums">
               ACTIVE JOB: {activeJob.mode.toUpperCase()} · {activeJob.stage} ({activeJob.progressPercent}%)
             </span>
           )}
         </div>
 
         {/* SVG Signal Flow Schematic */}
-        <div className="schematic-grid border-b border-slate-800 px-5 py-6">
+        <div className="schematic-grid border-b border-[var(--wb-border)] px-5 py-6">
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-4 relative">
             {/* Node 1: Host Mac */}
             <button
               type="button"
               onClick={() => setSelectedNode('host')}
-              className={`group text-left rounded-lg border p-4 transition-colors ${
+              className={`group text-left rounded-lg border p-4 transition-colors shadow-xs ${
                 selectedNode === 'host'
-                  ? 'border-blue-500 bg-[#111827]'
-                  : 'border-slate-800 bg-[#0D121A]/95 hover:border-slate-700'
+                  ? 'border-blue-600 dark:border-blue-500 bg-[var(--wb-surface)] ring-1 ring-blue-600/20'
+                  : 'border-[var(--wb-border)] bg-[var(--wb-surface)]/95 hover:border-[var(--wb-border-strong)]'
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                   01 · Host Mac
                 </span>
                 <Laptop
-                  className={`h-4 w-4 ${bridgeOnline || previewMode ? 'text-emerald-400' : 'text-slate-600'}`}
+                  className={`h-4 w-4 ${bridgeOnline || previewMode ? 'text-emerald-600 dark:text-emerald-400' : 'text-[var(--wb-text-muted)]'}`}
                 />
               </div>
-              <div className="mt-2 text-sm font-semibold text-slate-100 truncate">
+              <div className="mt-2 text-sm font-semibold text-[var(--wb-text)] truncate">
                 {health?.hostName ?? (previewMode ? 'MacBookPro-LabHost' : 'Local macOS Host')}
               </div>
-              <div className="mt-1 font-mono text-xs text-slate-400">
+              <div className="mt-1 font-mono text-xs text-[var(--wb-text-secondary)]">
                 {health ? `${health.platform} · ${health.arch}` : previewMode ? 'Darwin · arm64 (Preview)' : 'Bridge Offline'}
               </div>
-              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between font-mono text-[11px]">
-                <span className="text-slate-500">AppleHPM / VDM</span>
-                <span className={health?.tools.macvdmtool || previewMode ? 'text-emerald-400' : 'text-amber-400'}>
+              <div className="mt-3 pt-2.5 border-t border-[var(--wb-border)] flex items-center justify-between font-mono text-[11px]">
+                <span className="text-[var(--wb-text-muted)]">AppleHPM / VDM</span>
+                <span className={health?.tools.macvdmtool || previewMode ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-amber-700 dark:text-amber-400 font-semibold'}>
                   {health?.tools.macvdmtool || previewMode ? 'READY' : 'FALLBACK'}
                 </span>
               </div>
@@ -390,27 +390,27 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             <button
               type="button"
               onClick={() => setSelectedNode('bus')}
-              className={`group text-left rounded-lg border p-4 transition-colors ${
+              className={`group text-left rounded-lg border p-4 transition-colors shadow-xs ${
                 selectedNode === 'bus'
-                  ? 'border-blue-500 bg-[#111827]'
-                  : 'border-slate-800 bg-[#0D121A]/95 hover:border-slate-700'
+                  ? 'border-blue-600 dark:border-blue-500 bg-[var(--wb-surface)] ring-1 ring-blue-600/20'
+                  : 'border-[var(--wb-border)] bg-[var(--wb-surface)]/95 hover:border-[var(--wb-border-strong)]'
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                   02 · Central Bus
                 </span>
-                <Zap className={`h-4 w-4 ${activeDevice ? 'text-blue-400' : 'text-slate-600'}`} />
+                <Zap className={`h-4 w-4 ${activeDevice ? 'text-blue-600 dark:text-blue-400' : 'text-[var(--wb-text-muted)]'}`} />
               </div>
-              <div className="mt-2 text-sm font-semibold text-slate-100">
+              <div className="mt-2 text-sm font-semibold text-[var(--wb-text)]">
                 USB-C SuperSpeed &amp; SBU
               </div>
-              <div className="mt-1 font-mono text-xs text-slate-400 truncate">
+              <div className="mt-1 font-mono text-xs text-[var(--wb-text-secondary)] truncate">
                 {activeDevice?.usbLocation ?? 'Awaiting USB-C data link'}
               </div>
-              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between font-mono text-[11px]">
-                <span className="text-slate-500">CC VDM · 1.2V UART</span>
-                <span className={activeDevice ? 'text-blue-400' : 'text-slate-500'}>
+              <div className="mt-3 pt-2.5 border-t border-[var(--wb-border)] flex items-center justify-between font-mono text-[11px]">
+                <span className="text-[var(--wb-text-muted)]">CC VDM · 1.2V UART</span>
+                <span className={activeDevice ? 'text-blue-700 dark:text-blue-400 font-semibold' : 'text-[var(--wb-text-muted)]'}>
                   {activeDevice ? 'LINKED' : 'IDLE'}
                 </span>
               </div>
@@ -420,29 +420,29 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             <button
               type="button"
               onClick={() => setSelectedNode('dfu')}
-              className={`group text-left rounded-lg border p-4 transition-colors ${
+              className={`group text-left rounded-lg border p-4 transition-colors shadow-xs ${
                 selectedNode === 'dfu'
-                  ? 'border-amber-500 bg-[#17140E]'
+                  ? 'border-amber-600 dark:border-amber-500 bg-amber-500/8 ring-1 ring-amber-600/20'
                   : isDfu
-                    ? 'border-amber-500/40 bg-[#0D121A]/95 hover:border-amber-500/70'
-                    : 'border-slate-800 bg-[#0D121A]/95 hover:border-slate-700'
+                    ? 'border-amber-600/45 dark:border-amber-500/40 bg-[var(--wb-surface)]/95 hover:border-amber-500/70'
+                    : 'border-[var(--wb-border)] bg-[var(--wb-surface)]/95 hover:border-[var(--wb-border-strong)]'
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                   03 · DFU Mode
                 </span>
-                <ShieldAlert className={`h-4 w-4 ${isDfu ? 'text-amber-400' : 'text-slate-600'}`} />
+                <ShieldAlert className={`h-4 w-4 ${isDfu ? 'text-amber-600 dark:text-amber-400' : 'text-[var(--wb-text-muted)]'}`} />
               </div>
-              <div className="mt-2 text-sm font-semibold text-slate-100">
+              <div className="mt-2 text-sm font-semibold text-[var(--wb-text)]">
                 {isDfu ? 'SecureROM DFU (0x1227)' : activeDevice ? `${activeDevice.mode} State` : 'No DFU Endpoint'}
               </div>
-              <div className="mt-1 font-mono text-xs text-slate-400 truncate">
+              <div className="mt-1 font-mono text-xs text-[var(--wb-text-secondary)] truncate">
                 {registers?.srtg ?? (isDfu ? 'BootROM Ready for iBSS' : 'Trigger VDM or Key Combo')}
               </div>
-              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between font-mono text-[11px]">
-                <span className="text-slate-500">USB VID:PID</span>
-                <span className={isDfu ? 'text-amber-400 font-semibold' : 'text-slate-400'}>
+              <div className="mt-3 pt-2.5 border-t border-[var(--wb-border)] flex items-center justify-between font-mono text-[11px]">
+                <span className="text-[var(--wb-text-muted)]">USB VID:PID</span>
+                <span className={isDfu ? 'text-amber-700 dark:text-amber-400 font-semibold' : 'text-[var(--wb-text-secondary)]'}>
                   {isDfu ? '05AC:1227' : isRecovery ? '05AC:1281' : activeDevice ? '05AC:NORM' : '----:----'}
                 </span>
               </div>
@@ -452,29 +452,29 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             <button
               type="button"
               onClick={() => setSelectedNode('target')}
-              className={`group text-left rounded-lg border p-4 transition-colors ${
+              className={`group text-left rounded-lg border p-4 transition-colors shadow-xs ${
                 selectedNode === 'target'
-                  ? 'border-blue-500 bg-[#111827]'
-                  : 'border-slate-800 bg-[#0D121A]/95 hover:border-slate-700'
+                  ? 'border-blue-600 dark:border-blue-500 bg-[var(--wb-surface)] ring-1 ring-blue-600/20'
+                  : 'border-[var(--wb-border)] bg-[var(--wb-surface)]/95 hover:border-[var(--wb-border-strong)]'
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                   04 · Target Mac
                 </span>
-                <Cpu className={`h-4 w-4 ${activeDevice ? (isT2 ? 'text-amber-400' : 'text-blue-400') : 'text-slate-600'}`} />
+                <Cpu className={`h-4 w-4 ${activeDevice ? (isT2 ? 'text-amber-600 dark:text-amber-400' : 'text-blue-600 dark:text-blue-400') : 'text-[var(--wb-text-muted)]'}`} />
               </div>
-              <div className="mt-2 text-sm font-semibold text-slate-100 truncate">
+              <div className="mt-2 text-sm font-semibold text-[var(--wb-text)] truncate">
                 {activeDevice ? activeDevice.modelName : 'No Target Detected'}
               </div>
-              <div className="mt-1 font-mono text-xs text-slate-400 truncate">
+              <div className="mt-1 font-mono text-xs text-[var(--wb-text-secondary)] truncate">
                 {activeDevice
                   ? `${activeDevice.chipFamily ?? activeDevice.chipId} · ${activeDevice.productType}`
                   : 'Connect DFU port'}
               </div>
-              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between font-mono text-[11px]">
-                <span className="text-slate-500">Auto IPSW Route</span>
-                <span className={activeDevice?.recommendedIpsw ? 'text-emerald-400' : 'text-amber-400'}>
+              <div className="mt-3 pt-2.5 border-t border-[var(--wb-border)] flex items-center justify-between font-mono text-[11px]">
+                <span className="text-[var(--wb-text-muted)]">Auto IPSW Route</span>
+                <span className={activeDevice?.recommendedIpsw ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-amber-700 dark:text-amber-400 font-semibold'}>
                   {activeDevice
                     ? activeDevice.recommendedIpsw
                       ? isT2
@@ -493,15 +493,15 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             className="mt-3 hidden w-full h-8 lg:block"
             aria-hidden="true"
           >
-            <line x1="125" y1="16" x2="875" y2="16" stroke="#1E293B" strokeWidth="2" />
+            <line x1="125" y1="16" x2="875" y2="16" stroke="var(--wb-border-strong)" strokeWidth="2" />
             {activeDevice && (
               <line
                 x1="125"
                 y1="16"
                 x2="875"
                 y2="16"
-                stroke={isDfu ? '#F59E0B' : '#3B82F6'}
-                strokeWidth="2"
+                stroke={isDfu ? 'var(--wb-copper)' : 'var(--wb-accent)'}
+                strokeWidth="2.5"
                 className="signal-flow-line"
               />
             )}
@@ -514,8 +514,8 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                   cx={cx}
                   cy="16"
                   r={active ? 6 : 4}
-                  fill={active ? (ids[idx] === 'dfu' ? '#F59E0B' : '#3B82F6') : '#0D121A'}
-                  stroke={active ? '#F8FAFC' : '#475569'}
+                  fill={active ? (ids[idx] === 'dfu' ? 'var(--wb-copper)' : 'var(--wb-accent)') : 'var(--wb-surface)'}
+                  stroke={active ? 'var(--wb-text)' : 'var(--wb-border-strong)'}
                   strokeWidth="2"
                 />
               );
@@ -528,25 +528,25 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
           {selectedNode === 'host' && (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
               <div>
-                <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                   Host Workstation &amp; Bridge
                 </div>
-                <div className="mt-1 font-mono text-sm text-slate-100">
+                <div className="mt-1 font-mono text-sm text-[var(--wb-text)]">
                   {health ? `${health.hostName ?? 'macOS Host'} (${health.arch})` : 'Local Host (Preview Mode)'}
                 </div>
-                <div className="mt-1 text-xs text-slate-400">
-                  Local FastAPI hardware daemon on <span className="font-mono text-slate-300">127.0.0.1:8765</span>.
+                <div className="mt-1 text-xs text-[var(--wb-text-secondary)]">
+                  Local FastAPI hardware daemon on <span className="font-mono text-[var(--wb-text)]">127.0.0.1:8765</span>.
                 </div>
               </div>
               <div>
-                <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                   Native Firmware Tooling
                 </div>
                 <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-xs">
                   {(['cfgutil', 'macvdmtool', 'irecovery', 'idevicerestore', 'pyserial'] as const).map((tool) => {
                     const ok = health ? health.tools[tool] : previewMode;
                     return (
-                      <span key={tool} className={ok ? 'text-emerald-400' : 'text-slate-500'}>
+                      <span key={tool} className={ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--wb-text-muted)]'}>
                         {ok ? '✓' : '×'} {tool}
                       </span>
                     );
@@ -557,9 +557,9 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 <button
                   type="button"
                   onClick={() => onNavigate('ipsw-manager')}
-                  className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-[#111822] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-2 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3.5 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
                 >
-                  <HardDrive className="h-3.5 w-3.5 text-blue-400" />
+                  <HardDrive className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
                   <span>Open IPSW Firmware Analyzer</span>
                 </button>
               </div>
@@ -569,24 +569,24 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
           {selectedNode === 'bus' && (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
               <div>
-                <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                   USB-C Physical Transport
                 </div>
-                <div className="mt-1 font-mono text-sm text-slate-100">
+                <div className="mt-1 font-mono text-sm text-[var(--wb-text)]">
                   {activeDevice?.usbLocation ?? 'Not enumerated'}
                 </div>
-                <p className="mt-1 text-xs text-slate-400">
+                <p className="mt-1 text-xs text-[var(--wb-text-secondary)]">
                   SuperSpeed USB 3.x / passive Thunderbolt cable required for CC-line VDM packets and 1.2V SBU1/SBU2 UART.
                 </p>
               </div>
               <div>
-                <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                   Serial Debug Channel
                 </div>
-                <div className="mt-1 font-mono text-sm text-slate-200">
+                <div className="mt-1 font-mono text-sm text-[var(--wb-text)]">
                   {health?.serialPort ?? '/dev/cu.debug-console (115200 8N1)'}
                 </div>
-                <p className="mt-1 text-xs text-slate-400">
+                <p className="mt-1 text-xs text-[var(--wb-text-secondary)]">
                   {health?.serialActive ? 'Active UART stream capturing live boot logs.' : 'Idle — attach from USB-C Serial Console.'}
                 </p>
               </div>
@@ -594,15 +594,15 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 <button
                   type="button"
                   onClick={() => onNavigate('serial-console')}
-                  className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-[#111822] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-2 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3.5 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
                 >
-                  <Terminal className="h-3.5 w-3.5 text-blue-400" />
+                  <Terminal className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
                   <span>Open UART Console</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => onNavigate('dfu-guide')}
-                  className="inline-flex items-center gap-2 rounded-md border border-slate-800 bg-[#090D14] px-3 py-2 text-xs font-medium text-slate-300 hover:border-slate-700 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] whitespace-nowrap shrink-0 transition-colors"
                 >
                   <span>Port Locator</span>
                 </button>
@@ -614,17 +614,17 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                     SecureROM / BootROM Register Dump
                   </div>
-                  <div className="mt-0.5 text-xs text-slate-400">
-                    Hardware fuses and BootROM identifiers read directly via <span className="font-mono text-slate-300">irecovery -q</span> / <span className="font-mono text-slate-300">cfgutil</span>.
+                  <div className="mt-0.5 text-xs text-[var(--wb-text-secondary)]">
+                    Hardware fuses and BootROM identifiers read directly via <span className="font-mono text-[var(--wb-text)]">irecovery -q</span> / <span className="font-mono text-[var(--wb-text)]">cfgutil</span>.
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => onNavigate('dfu-restore')}
-                  className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap shrink-0 transition-colors"
                 >
                   <span>Go to DFU &amp; Firmware Restore</span>
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -642,12 +642,12 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 ].map((reg) => (
                   <div
                     key={reg.label}
-                    className="rounded-md border border-slate-800 bg-[#090D14] px-3 py-2.5"
+                    className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-2.5"
                   >
-                    <div className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                    <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                       {reg.label}
                     </div>
-                    <div className="mt-1 font-mono text-xs font-medium text-slate-100 truncate" title={reg.val}>
+                    <div className="mt-1 font-mono text-xs font-medium text-[var(--wb-text)] truncate" title={reg.val}>
                       {reg.val}
                     </div>
                   </div>
@@ -661,17 +661,17 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
               {!activeDevice ? (
                 <div className="flex flex-wrap items-center justify-between gap-4 py-2">
                   <div>
-                    <div className="text-sm font-medium text-slate-200">
+                    <div className="text-sm font-medium text-[var(--wb-text)]">
                       Awaiting Apple Silicon or Intel T2 target on USB-C DFU port
                     </div>
-                    <p className="mt-1 text-xs text-slate-400">
+                    <p className="mt-1 text-xs text-[var(--wb-text-secondary)]">
                       Plug a SuperSpeed USB-C cable into the target Mac’s DFU port. The workbench automatically distinguishes T2 (0x8012) from M1–M4 and selects the matching IPSW.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => onNavigate('dfu-guide')}
-                    className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-[#111822] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3.5 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
                   >
                     <span>View Interactive DFU Port Locator</span>
                     <ArrowRight className="h-3.5 w-3.5" />
@@ -681,35 +681,35 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 <>
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
                     {/* ECID */}
-                    <div className="rounded-md border border-slate-800 bg-[#090D14] p-3">
-                      <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-500">
+                    <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3">
+                      <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                         <span>ECID (Hex)</span>
                         <button
                           type="button"
                           onClick={() => void copyValue('ecid', activeDevice.ecid)}
-                          className="text-slate-500 hover:text-slate-200"
+                          className="text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
                           title="Copy ECID"
                         >
-                          {copiedKey === 'ecid' ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Clipboard className="h-3.5 w-3.5" />}
+                          {copiedKey === 'ecid' ? <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> : <Clipboard className="h-3.5 w-3.5" />}
                         </button>
                       </div>
-                      <div className="mt-1 font-mono text-xs font-semibold text-slate-100 break-all">
+                      <div className="mt-1 font-mono text-xs font-semibold text-[var(--wb-text)] break-all tabular-nums">
                         {activeDevice.ecid}
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-slate-500">
+                      <div className="mt-0.5 font-mono text-[11px] text-[var(--wb-text-muted)] tabular-nums">
                         Dec: {activeDevice.ecidDecimal}
                       </div>
                     </div>
 
                     {/* Hardware Serial Number with inline edit */}
-                    <div className="rounded-md border border-slate-800 bg-[#090D14] p-3">
-                      <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-500">
+                    <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3">
+                      <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                         <span>Hardware Serial ({activeDevice.serialSource})</span>
                         {!editingSerial && (
                           <button
                             type="button"
                             onClick={() => setEditingSerial(true)}
-                            className="text-blue-400 hover:text-blue-300 font-sans normal-case text-[11px]"
+                            className="text-blue-600 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300 font-sans normal-case text-[11px]"
                           >
                             Edit
                           </button>
@@ -721,7 +721,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                             type="text"
                             value={serialDraft}
                             onChange={(e) => setSerialDraft(e.target.value)}
-                            className="w-full rounded border border-slate-700 bg-[#070A0F] px-2 py-1 font-mono text-xs text-slate-100 uppercase"
+                            className="w-full rounded border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2 py-1 font-mono text-xs text-[var(--wb-text)] uppercase"
                             placeholder="C02..."
                           />
                           <button
@@ -738,43 +738,43 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                               setEditingSerial(false);
                               setSerialDraft(activeDevice.serialNumber);
                             }}
-                            className="text-slate-500 hover:text-slate-300"
+                            className="text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       ) : (
-                        <div className="mt-1 font-mono text-xs font-semibold text-slate-100">
+                        <div className="mt-1 font-mono text-xs font-semibold text-[var(--wb-text)]">
                           {activeDevice.serialNumber || 'Not cached yet'}
                         </div>
                       )}
-                      <div className="mt-0.5 font-mono text-[11px] text-slate-500 truncate">
+                      <div className="mt-0.5 font-mono text-[11px] text-[var(--wb-text-muted)] truncate">
                         UDID: {activeDevice.udid || '—'}
                       </div>
                     </div>
 
                     {/* Chip & Board ID */}
-                    <div className="rounded-md border border-slate-800 bg-[#090D14] p-3">
-                      <div className="text-[11px] uppercase tracking-wider text-slate-500">
+                    <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3">
+                      <div className="text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                         SoC &amp; Board Identity
                       </div>
-                      <div className="mt-1 font-mono text-xs font-semibold text-slate-100">
+                      <div className="mt-1 font-mono text-xs font-semibold text-[var(--wb-text)]">
                         {activeDevice.chipFamily ?? activeDevice.chipId}
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-slate-400">
+                      <div className="mt-0.5 font-mono text-[11px] text-[var(--wb-text-secondary)]">
                         CPID {activeDevice.chipId} · BDID {activeDevice.boardId}
                       </div>
                     </div>
 
                     {/* Auto-Matched Firmware Route */}
-                    <div className="rounded-md border border-slate-800 bg-[#090D14] p-3">
-                      <div className="text-[11px] uppercase tracking-wider text-slate-500">
+                    <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3">
+                      <div className="text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                         Auto-Selected IPSW
                       </div>
-                      <div className="mt-1 font-mono text-xs font-semibold text-emerald-400 truncate" title={activeDevice.recommendedIpsw ?? ''}>
+                      <div className="mt-1 font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400 truncate" title={activeDevice.recommendedIpsw ?? ''}>
                         {activeDevice.recommendedIpsw ?? 'Not cached locally'}
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-slate-400">
+                      <div className="mt-0.5 font-mono text-[11px] text-[var(--wb-text-secondary)]">
                         {activeDevice.recommendedIpsw
                           ? `v${activeDevice.recommendedIpswVersion ?? '?'} (${activeDevice.recommendedIpswBuild ?? '?'})`
                           : `Requires ${isT2 ? 'iBridgeOS' : 'UniversalMac'} IPSW`}
@@ -784,14 +784,14 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
 
                   {/* Direct Section Actions */}
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                    <div className="text-xs text-slate-400">
-                      Ready for firmware operations on <span className="font-mono text-slate-200">{activeDevice.productType}</span>.
+                    <div className="text-xs text-[var(--wb-text-secondary)]">
+                      Ready for firmware operations on <span className="font-mono font-medium text-[var(--wb-text)]">{activeDevice.productType}</span>.
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => onNavigate('dfu-restore')}
-                        className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap shrink-0 transition-colors"
                       >
                         <Zap className="h-3.5 w-3.5" />
                         <span>DFU &amp; Firmware Restore</span>
@@ -799,17 +799,17 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                       <button
                         type="button"
                         onClick={() => onNavigate('serial-console')}
-                        className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-[#111822] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-2 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3.5 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
                       >
-                        <Terminal className="h-3.5 w-3.5 text-blue-400" />
+                        <Terminal className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
                         <span>UART Serial Console</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => onNavigate('ipsw-manager')}
-                        className="inline-flex items-center gap-2 rounded-md border border-slate-800 bg-[#090D14] px-3 py-2 text-xs font-medium text-slate-300 hover:border-slate-700 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] whitespace-nowrap shrink-0 transition-colors"
                       >
-                        <HardDrive className="h-3.5 w-3.5 text-slate-400" />
+                        <HardDrive className="h-3.5 w-3.5 text-[var(--wb-text-muted)]" />
                         <span>IPSW Cache</span>
                       </button>
                     </div>
@@ -823,16 +823,16 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
 
       {/* Per-ECID Workspace: Session History Tab & Repair Notes Tab */}
       {activeDevice && (
-        <section className="rounded-lg border border-slate-800 bg-[#0D121A]">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 pt-3">
+        <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)]">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 pt-3">
             <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => setActiveSubTab('history')}
                 className={`border-b-2 px-3 pb-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   activeSubTab === 'history'
-                    ? 'border-blue-500 text-slate-100'
-                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                    ? 'border-blue-600 dark:border-blue-500 text-[var(--wb-text)]'
+                    : 'border-transparent text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]'
                 }`}
               >
                 Session History ({attemptEntries.length})
@@ -842,8 +842,8 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 onClick={() => setActiveSubTab('notes')}
                 className={`border-b-2 px-3 pb-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   activeSubTab === 'notes'
-                    ? 'border-blue-500 text-slate-100'
-                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                    ? 'border-blue-600 dark:border-blue-500 text-[var(--wb-text)]'
+                    : 'border-transparent text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]'
                 }`}
               >
                 Technician Notes &amp; ECID Log Files ({activeDevice.sessionLogFiles.length})
@@ -852,7 +852,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             <button
               type="button"
               onClick={() => onNavigate('ecid-sessions')}
-              className="mb-2.5 text-xs font-medium text-blue-400 hover:text-blue-300 whitespace-nowrap shrink-0"
+              className="mb-2.5 text-xs font-medium text-blue-600 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300 whitespace-nowrap shrink-0"
             >
               Open Full ECID Archive →
             </button>
@@ -862,11 +862,11 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             {activeSubTab === 'history' ? (
               <div className="space-y-3">
                 {attemptEntries.length === 0 ? (
-                  <p className="py-4 text-center text-xs text-slate-500">
+                  <p className="py-4 text-center text-xs text-[var(--wb-text-muted)]">
                     No DFU, Revive, or Restore attempts recorded for {activeDevice.ecid} yet. Each attempt automatically generates a unique timestamped .log file.
                   </p>
                 ) : (
-                  <div className="divide-y divide-slate-800/80 rounded-md border border-slate-800 bg-[#090D14]">
+                  <div className="divide-y divide-[var(--wb-border)] rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)]">
                     {attemptEntries.map((entry) => {
                       const passed = entry.outcome === 'passed' || entry.status === 'success';
                       const failed = entry.outcome === 'failed' || entry.status === 'error';
@@ -876,31 +876,35 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                           <div className="flex flex-wrap items-center justify-between gap-3">
                             <div className="flex flex-wrap items-center gap-2 text-xs">
                               {passed ? (
-                                <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                               ) : failed ? (
-                                <XCircle className="h-4 w-4 text-red-400 shrink-0" />
+                                <XCircle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0" />
                               ) : (
-                                <FileText className="h-4 w-4 text-blue-400 shrink-0" />
+                                <FileText className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
                               )}
                               <span
                                 className={`font-mono font-semibold uppercase ${
-                                  passed ? 'text-emerald-400' : failed ? 'text-red-400' : 'text-blue-400'
+                                  passed
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : failed
+                                      ? 'text-red-700 dark:text-red-400'
+                                      : 'text-blue-700 dark:text-blue-400'
                                 }`}
                               >
                                 {passed ? 'PASSED' : failed ? 'FAILED' : 'INFO'}
                               </span>
-                              <span className="text-slate-700">·</span>
-                              <span className="font-mono uppercase text-slate-200">
+                              <span className="text-[var(--wb-border-strong)]">·</span>
+                              <span className="font-mono uppercase text-[var(--wb-text)]">
                                 {entry.action} {entry.attemptNumber ? `#${entry.attemptNumber}` : ''}
                               </span>
-                              <span className="text-slate-700">·</span>
-                              <span className="font-mono text-slate-400">
+                              <span className="text-[var(--wb-border-strong)]">·</span>
+                              <span className="font-mono text-[var(--wb-text-muted)] tabular-nums">
                                 {formatDateShort(entry.timestamp)}
                               </span>
                               {entry.ipswFilename && (
                                 <>
-                                  <span className="text-slate-700">·</span>
-                                  <span className="font-mono text-slate-400 truncate max-w-[260px]">
+                                  <span className="text-[var(--wb-border-strong)]">·</span>
+                                  <span className="font-mono text-[var(--wb-text-secondary)] truncate max-w-[260px]">
                                     {entry.ipswFilename}
                                   </span>
                                 </>
@@ -912,16 +916,16 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => void handleViewAttemptLog(logFile)}
-                                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111822] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                                  className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0"
                                 >
-                                  <FileText className="h-3 w-3 text-blue-400" />
+                                  <FileText className="h-3 w-3 text-blue-600 dark:text-blue-400" />
                                   <span>Inspect Log</span>
                                 </button>
                                 {!previewMode && (
                                   <a
                                     href={`${apiBaseUrl}/api/devices/${encodeURIComponent(activeDevice.ecid)}/logs/${encodeURIComponent(logFile)}`}
                                     download={logFile}
-                                    className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#0D121A] px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:border-slate-700 whitespace-nowrap shrink-0"
+                                    className="inline-flex items-center gap-1 rounded border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] whitespace-nowrap shrink-0"
                                   >
                                     <Download className="h-3 w-3" />
                                     <span>.log</span>
@@ -931,13 +935,13 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                             )}
                           </div>
 
-                          <div className="text-xs text-slate-300">{entry.summary}</div>
+                          <div className="text-xs text-[var(--wb-text-secondary)]">{entry.summary}</div>
 
                           {entry.failureReason && (
-                            <div className="rounded border border-red-500/25 bg-red-500/5 px-3 py-2 font-mono text-[11px] text-red-300">
+                            <div className="rounded border border-red-600/30 bg-red-500/10 px-3 py-2 font-mono text-[11px] text-red-900 dark:text-red-300">
                               {entry.failureReason}
                               {entry.diagnosis && (
-                                <span className="ml-2 text-amber-300">
+                                <span className="ml-2 text-amber-800 dark:text-amber-300">
                                   — [{entry.diagnosis.code}] {entry.diagnosis.title}
                                 </span>
                               )}
@@ -950,9 +954,9 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 )}
 
                 {viewingLogFile && (
-                  <div className="rounded-md border border-slate-700 bg-[#070A0F]">
-                    <div className="flex items-center justify-between border-b border-slate-800 px-3.5 py-2">
-                      <span className="font-mono text-xs text-slate-200">{viewingLogFile}</span>
+                  <div className="rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-terminal)] overflow-hidden animate-modal-enter">
+                    <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/95 px-3.5 py-2">
+                      <span className="font-mono text-xs text-slate-100">{viewingLogFile}</span>
                       <button
                         type="button"
                         onClick={() => setViewingLogFile(null)}
@@ -961,7 +965,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                         <X className="h-4 w-4" />
                       </button>
                     </div>
-                    <pre className="max-h-64 overflow-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-300">
+                    <pre className="max-h-64 overflow-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-200">
                       {loadingLogContent ? 'Loading attempt log...' : viewingLogContent}
                     </pre>
                   </div>
@@ -970,7 +974,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             ) : (
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
                 <div className="space-y-2.5">
-                  <label className="block text-xs font-medium text-slate-300">
+                  <label className="block text-xs font-medium text-[var(--wb-text-secondary)]">
                     Persistent Bench Repair Notes (cached by ECID {activeDevice.ecid})
                   </label>
                   <textarea
@@ -978,13 +982,13 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                     value={notesDraft}
                     onChange={(e) => setNotesDraft(e.target.value)}
                     placeholder="Record USB-C ammeter readings (e.g. 20V 0.08A), board rail checks, liquid damage notes, or Revive results..."
-                    className="w-full rounded-md border border-slate-800 bg-[#070A0F] p-3 text-xs leading-relaxed text-slate-100 placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
+                    className="w-full rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] p-3 text-xs leading-relaxed text-[var(--wb-text)] placeholder:text-[var(--wb-text-muted)] focus:border-blue-500 focus:outline-none"
                   />
                   <button
                     type="button"
                     disabled={savingNotes}
                     onClick={() => void handleSaveNotes()}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
                   >
                     <Save className="h-3.5 w-3.5" />
                     <span>{savingNotes ? 'Saving...' : 'Save Repair Notes'}</span>
@@ -992,18 +996,18 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 </div>
 
                 <div className="space-y-2.5">
-                  <div className="text-xs font-medium text-slate-300">
+                  <div className="text-xs font-medium text-[var(--wb-text-secondary)]">
                     Saved Per-ECID Log Files ({activeDevice.sessionLogFiles.length})
                   </div>
-                  <div className="max-h-48 overflow-auto divide-y divide-slate-800/80 rounded-md border border-slate-800 bg-[#090D14]">
+                  <div className="max-h-48 overflow-auto divide-y divide-[var(--wb-border)] rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)]">
                     {activeDevice.sessionLogFiles.length === 0 ? (
-                      <div className="p-4 text-xs text-slate-500">No log files saved for this ECID yet.</div>
+                      <div className="p-4 text-xs text-[var(--wb-text-muted)]">No log files saved for this ECID yet.</div>
                     ) : (
                       activeDevice.sessionLogFiles.map((lf) => (
                         <div key={lf.filename} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
                           <div className="min-w-0">
-                            <div className="font-mono text-slate-200 truncate">{lf.filename}</div>
-                            <div className="font-mono text-[11px] text-slate-500">
+                            <div className="font-mono text-[var(--wb-text)] truncate">{lf.filename}</div>
+                            <div className="font-mono text-[11px] text-[var(--wb-text-muted)] tabular-nums">
                               {formatBytes(lf.sizeBytes)} · {formatDateShort(lf.modifiedAt)}
                             </div>
                           </div>
@@ -1013,7 +1017,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                               setActiveSubTab('history');
                               void handleViewAttemptLog(lf.filename);
                             }}
-                            className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 whitespace-nowrap shrink-0"
+                            className="rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2 py-1 text-[11px] text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0"
                           >
                             View
                           </button>

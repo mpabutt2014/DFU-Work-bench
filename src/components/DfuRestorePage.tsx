@@ -423,28 +423,28 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
   return (
     <div className="space-y-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
+          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
             DFU, Recovery &amp; Firmware Restore
           </h1>
-          <p className="mt-1 text-sm text-slate-400">
+          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
             Switch target boot states (DFU, Recovery, Restart), inspect live MacBook DFU hardware telemetry, and execute Revive or Erase &amp; Restore.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {devices.length > 1 && (
-            <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0D121A] p-1">
+            <div className="flex items-center gap-1 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1">
               {devices.map((dev) => (
                 <button
                   key={dev.ecid}
                   type="button"
                   onClick={() => onSelectDevice(dev.ecid)}
-                  className={`rounded px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                  className={`rounded px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                     dev.ecid === activeDevice?.ecid
                       ? 'bg-blue-600 text-white'
-                      : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                      : 'text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface)] hover:text-[var(--wb-text)]'
                   }`}
                 >
                   {dev.requiredFirmwareKind === 'ibridge' ? 'T2' : 'M-Series'} · {dev.productType}
@@ -456,9 +456,9 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
           <button
             type="button"
             onClick={() => onNavigate('ipsw-manager')}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#0D121A] px-3 py-2 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
           >
-            <HardDrive className="h-3.5 w-3.5 text-blue-400" />
+            <HardDrive className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
             <span>Manage IPSW Cache</span>
           </button>
         </div>
@@ -467,34 +467,34 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
       {/* Top Split: 1. Target Boot-State Controls (DFU / Recovery / Restart) & 2. Firmware Flash Engine */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Step 1: Boot-State Controls */}
-        <section className="lg:col-span-5 rounded-lg border border-slate-800 bg-[#0D121A] p-5 flex flex-col justify-between space-y-4">
+        <section className="lg:col-span-5 rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-5 flex flex-col justify-between space-y-4">
           <div className="space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Power className="h-4 w-4 text-amber-400" />
-                <h2 className="text-sm font-semibold text-slate-100">
+                <Power className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                <h2 className="text-sm font-semibold text-[var(--wb-text)]">
                   1. Target Boot-State Control
                 </h2>
               </div>
               <span
                 className={`font-mono text-xs font-semibold ${
                   activeDevice?.mode === 'DFU'
-                    ? 'text-amber-400'
+                    ? 'text-amber-700 dark:text-amber-400'
                     : activeDevice?.mode === 'Recovery' || activeDevice?.mode === 'RestoreOS'
-                      ? 'text-blue-400'
+                      ? 'text-blue-700 dark:text-blue-400'
                       : activeDevice
-                        ? 'text-emerald-400'
-                        : 'text-slate-500'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-[var(--wb-text-muted)]'
                 }`}
               >
                 {activeDevice ? `${activeDevice.mode.toUpperCase()} MODE` : 'NO TARGET'}
               </span>
             </div>
 
-            <p className="text-xs leading-relaxed text-slate-400">
-              Command the connected MacBook into <span className="text-amber-300 font-medium">DFU (0x1227)</span> via USB-PD VDM, enter{' '}
-              <span className="text-blue-300 font-medium">Recovery (0x1281)</span>, or perform a clean hardware{' '}
-              <span className="text-slate-200 font-medium">Restart</span> directly from the bench.
+            <p className="text-xs leading-relaxed text-[var(--wb-text-secondary)]">
+              Command the connected MacBook into <span className="text-amber-700 dark:text-amber-300 font-medium">DFU (0x1227)</span> via USB-PD VDM, enter{' '}
+              <span className="text-blue-700 dark:text-blue-300 font-medium">Recovery (0x1281)</span>, or perform a clean hardware{' '}
+              <span className="text-[var(--wb-text)] font-medium">Restart</span> directly from the bench.
             </p>
 
             {/* 3 Primary Boot-State Action Buttons */}
@@ -503,61 +503,61 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                 type="button"
                 onClick={() => void handleControl('dfu')}
                 disabled={pendingControl !== null || isJobRunning}
-                className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-amber-500/60 bg-amber-500/15 px-3 py-3 text-center transition-colors hover:bg-amber-500/25 disabled:opacity-40"
+                className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-amber-600/45 bg-amber-500/12 px-3 py-3 text-center transition-colors hover:bg-amber-500/20 dark:border-amber-500/60 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 disabled:opacity-40"
               >
-                <Zap className="h-4 w-4 text-amber-400" />
-                <span className="text-xs font-semibold text-amber-200 whitespace-nowrap">
+                <Zap className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                <span className="text-xs font-semibold text-amber-900 dark:text-amber-200 whitespace-nowrap">
                   {pendingControl === 'dfu' ? 'Triggering...' : 'Enter DFU'}
                 </span>
-                <span className="font-mono text-[10px] text-amber-400/80">VDM · 0x1227</span>
+                <span className="font-mono text-[10px] text-amber-700 dark:text-amber-400/80">VDM · 0x1227</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => void handleControl('recovery')}
                 disabled={pendingControl !== null || isJobRunning}
-                className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-blue-500/50 bg-blue-500/12 px-3 py-3 text-center transition-colors hover:bg-blue-500/22 disabled:opacity-40"
+                className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-blue-600/45 bg-blue-500/10 px-3 py-3 text-center transition-colors hover:bg-blue-500/18 dark:border-blue-500/50 dark:bg-blue-500/12 dark:hover:bg-blue-500/22 disabled:opacity-40"
               >
-                <Wrench className="h-4 w-4 text-blue-400" />
-                <span className="text-xs font-semibold text-blue-200 whitespace-nowrap">
+                <Wrench className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                <span className="text-xs font-semibold text-blue-900 dark:text-blue-200 whitespace-nowrap">
                   {pendingControl === 'recovery' ? 'Switching...' : 'Recovery'}
                 </span>
-                <span className="font-mono text-[10px] text-blue-400/80">iBoot · 0x1281</span>
+                <span className="font-mono text-[10px] text-blue-700 dark:text-blue-400/80">iBoot · 0x1281</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => void handleControl('restart')}
                 disabled={pendingControl !== null || isJobRunning}
-                className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-3 text-center transition-colors hover:border-slate-600 hover:bg-slate-800/80 disabled:opacity-40"
+                className="flex flex-col items-center justify-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-3 text-center transition-colors hover:bg-[var(--wb-elevated)] disabled:opacity-40"
               >
-                <RotateCcw className="h-4 w-4 text-emerald-400" />
-                <span className="text-xs font-semibold text-slate-100 whitespace-nowrap">
+                <RotateCcw className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                <span className="text-xs font-semibold text-[var(--wb-text)] whitespace-nowrap">
                   {pendingControl === 'restart' ? 'Restarting...' : 'Restart'}
                 </span>
-                <span className="font-mono text-[10px] text-slate-400">Reset · Reboot</span>
+                <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">Reset · Reboot</span>
               </button>
             </div>
 
-            <label className="flex items-start gap-2.5 rounded-md border border-slate-800 bg-[#090D14] p-3 text-xs cursor-pointer">
+            <label className="flex items-start gap-2.5 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3 text-xs cursor-pointer">
               <input
                 type="checkbox"
                 checked={useElevation}
                 onChange={(e) => onToggleElevation(e.target.checked)}
-                className="mt-0.5 rounded border-slate-700 bg-[#070A0F] text-blue-600"
+                className="mt-0.5 rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-blue-600"
               />
               <div>
-                <div className="font-medium text-slate-200">
+                <div className="font-medium text-[var(--wb-text)]">
                   macOS Admin Elevation (AppleHPM VDM)
                 </div>
-                <div className="mt-0.5 text-[11px] text-slate-500">
+                <div className="mt-0.5 text-[11px] text-[var(--wb-text-muted)]">
                   Authorizes <span className="font-mono">macvdmtool</span> USB-PD controller writes on Apple Silicon hosts.
                 </div>
               </div>
             </label>
           </div>
 
-          <div className="flex items-center justify-between border-t border-slate-800/80 pt-3 font-mono text-[11px] text-slate-400">
+          <div className="flex items-center justify-between border-t border-[var(--wb-border)] pt-3 font-mono text-[11px] text-[var(--wb-text-muted)]">
             <span>Host: {health ? `${health.arch}` : 'arm64 (Preview)'}</span>
             <span>
               {health?.tools.macvdmtool || previewMode ? 'macvdmtool ready' : 'Manual key fallback'}
@@ -566,16 +566,16 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
         </section>
 
         {/* Step 2: Architecture-Shielded Revive & Restore */}
-        <section className="lg:col-span-7 rounded-lg border border-slate-800 bg-[#0D121A] p-5 flex flex-col justify-between space-y-4">
+        <section className="lg:col-span-7 rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-5 flex flex-col justify-between space-y-4">
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <HardDrive className="h-4 w-4 text-blue-400" />
-                <h2 className="text-sm font-semibold text-slate-100">
+                <HardDrive className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                <h2 className="text-sm font-semibold text-[var(--wb-text)]">
                   2. Firmware Selection &amp; Flash Execution
                 </h2>
               </div>
-              <span className="font-mono text-xs text-slate-400">
+              <span className="font-mono text-xs text-[var(--wb-text-muted)]">
                 Engine: {health?.tools.cfgutil ? 'cfgutil -v' : health?.tools.idevicerestore ? 'idevicerestore' : 'cfgutil -v'}
               </span>
             </div>
@@ -585,19 +585,19 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
               <div
                 className={`flex flex-wrap items-center justify-between gap-3 rounded-md border px-3.5 py-2.5 text-xs ${
                   isArchitectureMismatch
-                    ? 'border-red-500/60 bg-red-500/10 text-red-200'
+                    ? 'border-red-600/45 bg-red-500/10 text-red-900 dark:border-red-500/60 dark:text-red-200'
                     : selectedEntry
-                      ? 'border-emerald-500/40 bg-emerald-500/5 text-emerald-200'
-                      : 'border-amber-500/40 bg-amber-500/5 text-amber-200'
+                      ? 'border-emerald-600/35 bg-emerald-500/8 text-emerald-900 dark:border-emerald-500/40 dark:text-emerald-200'
+                      : 'border-amber-600/35 bg-amber-500/8 text-amber-900 dark:border-amber-500/40 dark:text-amber-200'
                 }`}
               >
                 <div className="flex items-center gap-2">
                   {isArchitectureMismatch ? (
-                    <ShieldAlert className="h-4 w-4 text-red-400 shrink-0" />
+                    <ShieldAlert className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0" />
                   ) : selectedEntry ? (
-                    <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
+                    <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   ) : (
-                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+                    <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
                   )}
                   <div>
                     {isArchitectureMismatch ? (
@@ -638,14 +638,14 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             {/* IPSW Selector */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
-                <label htmlFor="ipsw-selector" className="font-medium text-slate-300">
+                <label htmlFor="ipsw-selector" className="font-medium text-[var(--wb-text-secondary)]">
                   Local Offline IPSW Archive ({compatibleFiles.length} compatible / {allFiles.length} cached)
                 </label>
                 <button
                   type="button"
                   disabled={isAutoResolving}
                   onClick={() => void onAutoResolveIpsw()}
-                  className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300 disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3 w-3 ${isAutoResolving ? 'animate-spin' : ''}`} />
                   <span>Auto-Select Best</span>
@@ -655,7 +655,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                 id="ipsw-selector"
                 value={selectedIpsw}
                 onChange={(e) => onSelectIpsw(e.target.value)}
-                className="w-full rounded-md border border-slate-800 bg-[#070A0F] px-3 py-2.5 font-mono text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-3 py-2.5 font-mono text-xs text-[var(--wb-text)] focus:border-blue-500 focus:outline-none"
               >
                 <option value="">— Select cached IPSW firmware —</option>
                 {allFiles.map((file) => {
@@ -673,16 +673,16 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                 })}
               </select>
               {selectedEntry && (
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-500">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-[var(--wb-text-muted)]">
                   <span>Build: {selectedEntry.buildId}</span>
                   <span>·</span>
-                  <span>Size: {formatBytes(selectedEntry.sizeBytes)}</span>
+                  <span className="tabular-nums">Size: {formatBytes(selectedEntry.sizeBytes)}</span>
                   <span>·</span>
                   <span>Source: {selectedEntry.source ?? 'Local Cache'}</span>
                   {selectedEntry.verified && (
                     <>
                       <span>·</span>
-                      <span className="text-emerald-400">SHA-1 Verified</span>
+                      <span className="text-emerald-700 dark:text-emerald-400 font-medium">SHA-1 Verified</span>
                     </>
                   )}
                 </div>
@@ -696,7 +696,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
               type="button"
               disabled={!canFlash || startingRevive}
               onClick={() => void handleReviveClick()}
-              className="flex-1 inline-flex items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-40 whitespace-nowrap"
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-40 whitespace-nowrap transition-colors"
             >
               <RotateCcw className="h-4 w-4" />
               <span>{startingRevive ? 'Starting Revive...' : 'Revive (Preserve Data)'}</span>
@@ -706,7 +706,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
               type="button"
               disabled={!canFlash}
               onClick={onRequestEraseRestore}
-              className="flex-1 inline-flex items-center justify-center gap-2 rounded-md border border-red-500/60 bg-red-500/15 px-4 py-2.5 text-xs font-semibold text-red-300 hover:bg-red-500/25 disabled:opacity-40 whitespace-nowrap"
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-md border border-red-600/50 bg-red-500/12 px-4 py-2.5 text-xs font-semibold text-red-700 hover:bg-red-500/20 dark:border-red-500/60 dark:bg-red-500/15 dark:text-red-300 dark:hover:bg-red-500/25 disabled:opacity-40 whitespace-nowrap transition-colors"
             >
               <Trash2 className="h-4 w-4" />
               <span>Erase &amp; Restore (Factory)</span>
@@ -717,7 +717,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                 type="button"
                 disabled={aborting}
                 onClick={() => void handleAbortClick()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-red-500 bg-red-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-red-600 bg-red-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 <OctagonX className="h-4 w-4" />
                 <span>{aborting ? 'Aborting...' : 'Abort'}</span>
@@ -735,15 +735,15 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
       />
 
       {/* SECTION BELOW CONTROLS: Complete DFU MacBook Hardware & SecureROM Telemetry Specification Table */}
-      <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+      <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-3.5">
           <div className="flex flex-wrap items-center gap-2">
-            <Cpu className="h-4 w-4 text-blue-400 shrink-0" />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <Cpu className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <h2 className="text-sm font-semibold text-[var(--wb-text)]">
               MacBook DFU Hardware &amp; SecureROM Telemetry Table
             </h2>
             {activeDevice && (
-              <span className="font-mono text-xs text-slate-400">
+              <span className="font-mono text-xs text-[var(--wb-text-secondary)]">
                 · {activeDevice.modelName} ({activeDevice.chipId})
               </span>
             )}
@@ -754,16 +754,16 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
               <button
                 type="button"
                 onClick={() => void handleCopyFullSpec()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
               >
                 {copiedKey === 'full-spec' ? (
                   <>
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
-                    <span className="text-emerald-400">Copied Spec</span>
+                    <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span className="text-emerald-700 dark:text-emerald-400">Copied Spec</span>
                   </>
                 ) : (
                   <>
-                    <Clipboard className="h-3.5 w-3.5 text-slate-400" />
+                    <Clipboard className="h-3.5 w-3.5 text-[var(--wb-text-muted)]" />
                     <span>Copy Full Spec</span>
                   </>
                 )}
@@ -773,7 +773,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
               type="button"
               disabled={refreshingTelemetry}
               onClick={() => void handleRefreshTelemetry()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#090D14] px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshingTelemetry ? 'animate-spin' : ''}`} />
               <span>Read DFU Registers</span>
@@ -783,18 +783,18 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
 
         {!activeDevice ? (
           <div className="p-8 text-center space-y-2">
-            <Cpu className="mx-auto h-7 w-7 text-slate-600" />
-            <div className="text-sm font-medium text-slate-300">
+            <Cpu className="mx-auto h-7 w-7 text-[var(--wb-text-muted)]" />
+            <div className="text-sm font-medium text-[var(--wb-text)]">
               No MacBook Connected in DFU / Recovery / Normal Mode
             </div>
-            <p className="text-xs text-slate-500 max-w-lg mx-auto">
+            <p className="text-xs text-[var(--wb-text-secondary)] max-w-lg mx-auto">
               Connect the target MacBook’s designated DFU USB-C port to this host Mac, or click <strong>Enter DFU</strong> above. Model, chipset version, serial number, ECID, Board ID, and SecureROM registers will populate here automatically.
             </p>
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 bg-[#090D14] text-[11px] uppercase tracking-wider text-slate-500">
+              <thead className="border-b border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                 <tr>
                   <th className="px-5 py-2.5 font-medium w-[240px]">Hardware Parameter</th>
                   <th className="px-4 py-2.5 font-medium">Extracted DFU Telemetry Value</th>
@@ -802,20 +802,20 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                   <th className="px-5 py-2.5 text-right font-medium w-[120px]">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className="divide-y divide-[var(--wb-border)]">
                 {telemetryRows.map((row) => {
                   const valColor =
                     row.accent === 'amber'
-                      ? 'text-amber-300'
+                      ? 'text-amber-700 dark:text-amber-300'
                       : row.accent === 'blue'
-                        ? 'text-blue-300'
+                        ? 'text-blue-700 dark:text-blue-300'
                         : row.accent === 'emerald'
-                          ? 'text-emerald-300'
-                          : 'text-slate-100';
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-[var(--wb-text)]';
 
                   return (
-                    <tr key={row.key} className="hover:bg-slate-900/40 transition-colors">
-                      <td className="px-5 py-3 font-medium text-slate-300 align-top whitespace-nowrap">
+                    <tr key={row.key} className="hover:bg-[var(--wb-surface-alt)] transition-colors">
+                      <td className="px-5 py-3 font-medium text-[var(--wb-text-secondary)] align-top whitespace-nowrap">
                         {row.label}
                       </td>
                       <td className="px-4 py-3 align-top">
@@ -826,7 +826,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                               value={serialDraft}
                               onChange={(e) => setSerialDraft(e.target.value)}
                               placeholder="Enter 10–12 char Apple Serial (e.g. C02...)"
-                              className="flex-1 min-w-[180px] rounded border border-slate-700 bg-[#070A0F] px-2.5 py-1 font-mono text-xs text-slate-100 uppercase focus:border-blue-500 focus:outline-none"
+                              className="flex-1 min-w-[180px] rounded border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2.5 py-1 font-mono text-xs text-[var(--wb-text)] uppercase focus:border-blue-500 focus:outline-none"
                               autoFocus
                             />
                             <button
@@ -843,7 +843,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                                 setEditingSerial(false);
                                 setSerialDraft(activeDevice.serialNumber);
                               }}
-                              className="rounded border border-slate-700 p-1 text-slate-400 hover:text-slate-200"
+                              className="rounded border border-[var(--wb-border-strong)] p-1 text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
                               aria-label="Cancel serial edit"
                             >
                               <X className="h-3.5 w-3.5" />
@@ -851,18 +851,18 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                           </div>
                         ) : (
                           <>
-                            <div className={`font-mono text-xs font-semibold ${valColor} break-all`}>
+                            <div className={`font-mono text-xs font-semibold tabular-nums ${valColor} break-all`}>
                               {row.value}
                             </div>
                             {row.secondary && (
-                              <div className="mt-0.5 font-mono text-[11px] text-slate-500 break-all">
+                              <div className="mt-0.5 font-mono text-[11px] text-[var(--wb-text-muted)] tabular-nums break-all">
                                 {row.secondary}
                               </div>
                             )}
                           </>
                         )}
                       </td>
-                      <td className="px-4 py-3 font-mono text-[11px] text-slate-500 align-top hidden md:table-cell whitespace-nowrap">
+                      <td className="px-4 py-3 font-mono text-[11px] text-[var(--wb-text-muted)] align-top hidden md:table-cell whitespace-nowrap">
                         {row.source}
                       </td>
                       <td className="px-5 py-3 text-right align-top whitespace-nowrap">
@@ -871,10 +871,10 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                             <button
                               type="button"
                               onClick={() => setEditingSerial(true)}
-                              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111822] px-2 py-1 text-[11px] text-slate-200 hover:border-slate-600"
+                              className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-2 py-1 text-[11px] text-[var(--wb-text)] hover:bg-[var(--wb-elevated)]"
                               title="Edit & cache Serial Number for this ECID"
                             >
-                              <Pencil className="h-3 w-3 text-blue-400" />
+                              <Pencil className="h-3 w-3 text-blue-600 dark:text-blue-400" />
                               <span>Edit</span>
                             </button>
                           )}
@@ -882,11 +882,11 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                             <button
                               type="button"
                               onClick={() => void copyText(row.key, row.value)}
-                              className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#090D14] px-2 py-1 text-[11px] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                              className="inline-flex items-center gap-1 rounded border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-2 py-1 text-[11px] text-[var(--wb-text-muted)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]"
                               title={`Copy ${row.label}`}
                             >
                               {copiedKey === row.key ? (
-                                <Check className="h-3 w-3 text-emerald-400" />
+                                <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                               ) : (
                                 <Clipboard className="h-3 w-3" />
                               )}
@@ -905,27 +905,29 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
 
       {/* Live Restore / Revive / Boot-State Execution Console & Pass/Fail Verdict */}
       {activeJob && (
-        <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+        <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-3.5">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               {activeJob.status === 'completed' ? (
-                <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
               ) : activeJob.status === 'failed' ? (
-                <XCircle className="h-4 w-4 text-red-400 shrink-0" />
+                <XCircle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0" />
               ) : (
-                <RefreshCw className="h-4 w-4 text-amber-400 animate-spin shrink-0" />
+                <RefreshCw className="h-4 w-4 text-amber-600 dark:text-amber-400 animate-spin shrink-0" />
               )}
-              <span className="font-semibold text-slate-100 uppercase">
+              <span className="font-semibold text-[var(--wb-text)] uppercase">
                 {activeJob.mode} Job · {activeJob.stage}
               </span>
-              <span className="text-slate-700">·</span>
-              <span className="font-mono text-slate-400">{activeJob.ecid}</span>
+              <span className="text-[var(--wb-border-strong)]">·</span>
+              <span className="font-mono text-[var(--wb-text-secondary)]">{activeJob.ecid}</span>
               {activeJob.verdict && (
                 <>
-                  <span className="text-slate-700">·</span>
+                  <span className="text-[var(--wb-border-strong)]">·</span>
                   <span
                     className={`font-mono font-semibold uppercase ${
-                      activeJob.verdict === 'passed' ? 'text-emerald-400' : 'text-red-400'
+                      activeJob.verdict === 'passed'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-red-700 dark:text-red-400'
                     }`}
                   >
                     VERDICT: {activeJob.verdict}
@@ -935,14 +937,14 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             </div>
 
             <div className="flex items-center gap-3">
-              <span className="font-mono text-xs text-slate-300">
+              <span className="font-mono text-xs font-semibold tabular-nums text-[var(--wb-text)]">
                 {activeJob.progressPercent}%
               </span>
               {activeJob.attemptLogFile && !previewMode && (
                 <a
                   href={`${apiBaseUrl}/api/devices/${encodeURIComponent(activeJob.ecid)}/logs/${encodeURIComponent(activeJob.attemptLogFile)}`}
                   download={activeJob.attemptLogFile}
-                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111822] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0"
                 >
                   <Download className="h-3 w-3" />
                   <span>Download Attempt Log</span>
@@ -951,33 +953,33 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             </div>
           </div>
 
-          <div className="h-1 w-full bg-slate-900">
+          <div className="h-1.5 w-full bg-[var(--wb-surface-alt)]">
             <div
               className={`h-full transition-all duration-300 ${
                 activeJob.status === 'failed'
-                  ? 'bg-red-500'
+                  ? 'bg-red-600 dark:bg-red-500'
                   : activeJob.status === 'completed'
-                    ? 'bg-emerald-500'
-                    : 'bg-blue-500'
+                    ? 'bg-emerald-600 dark:bg-emerald-500'
+                    : 'bg-blue-600 dark:bg-blue-500 animate-bar-sheen'
               }`}
               style={{ width: `${Math.min(100, Math.max(2, activeJob.progressPercent))}%` }}
             />
           </div>
 
           {activeJob.failureReason && (
-            <div className="border-b border-red-500/30 bg-red-500/10 px-5 py-2.5 font-mono text-xs text-red-300">
+            <div className="border-b border-red-600/30 bg-red-500/10 px-5 py-2.5 font-mono text-xs text-red-900 dark:text-red-300">
               Failure Detected: {activeJob.failureReason}
             </div>
           )}
 
-          <div className="max-h-56 overflow-auto bg-[#070A0F] p-4 font-mono text-[11px] leading-relaxed text-slate-300 space-y-1">
+          <div className="max-h-56 overflow-auto bg-[var(--wb-terminal)] p-4 font-mono text-[11px] leading-relaxed text-slate-200 space-y-1">
             {activeJob.logs.map((line, i) => {
               const isErr = /error|fail|panic|amrestore/i.test(line) && !/0 errors|err=0/i.test(line);
               const isPass = /verdict:\s*passed|completed cleanly|restarted cleanly/i.test(line);
               return (
                 <div
                   key={`${activeJob.jobId}-${i}`}
-                  className={isErr ? 'text-red-400' : isPass ? 'text-emerald-400 font-semibold' : 'text-slate-300'}
+                  className={isErr ? 'text-red-400' : isPass ? 'text-emerald-400 font-semibold' : 'text-slate-200'}
                 >
                   {line}
                 </div>
@@ -988,25 +990,25 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
       )}
 
       {/* Interactive 6-Stage Apple Boot Chain Pipeline */}
-      <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-3">
+      <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--wb-border)] px-5 py-3">
           <div className="flex items-center gap-2">
-            <Cpu className="h-4 w-4 text-blue-400 shrink-0" />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <Cpu className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <h2 className="text-sm font-semibold text-[var(--wb-text)]">
               Apple Secure Boot Chain Pipeline
             </h2>
-            <span className="text-xs text-slate-500">
+            <span className="text-xs text-[var(--wb-text-muted)]">
               · Click any stage to inspect verification scope &amp; fault signatures
             </span>
           </div>
           {activeJob && (
             <span
-              className={`font-mono text-xs font-semibold ${
+              className={`font-mono text-xs font-semibold tabular-nums ${
                 activeJob.status === 'completed'
-                  ? 'text-emerald-400'
+                  ? 'text-emerald-700 dark:text-emerald-400'
                   : activeJob.status === 'failed'
-                    ? 'text-red-400'
-                    : 'text-amber-400'
+                    ? 'text-red-700 dark:text-red-400'
+                    : 'text-amber-700 dark:text-amber-400'
               }`}
             >
               {activeJob.stage} · {activeJob.progressPercent}%
@@ -1038,34 +1040,34 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                   onClick={() => setFocusedStageId(st.id)}
                   className={`rounded-md border p-3 text-left transition-colors ${
                     isFailedHere
-                      ? 'border-red-500 bg-red-500/10'
+                      ? 'border-red-600 bg-red-500/10'
                       : isActive
-                        ? 'border-amber-500 bg-amber-500/10'
+                        ? 'border-amber-600 dark:border-amber-500 bg-amber-500/10'
                         : isCompleted
-                          ? 'border-emerald-500/50 bg-emerald-500/5'
+                          ? 'border-emerald-600/45 bg-emerald-500/6'
                           : isFocused
-                            ? 'border-blue-500 bg-[#111827]'
-                            : 'border-slate-800 bg-[#090D14] hover:border-slate-700'
+                            ? 'border-blue-600 dark:border-blue-500 bg-blue-600/8 dark:bg-blue-500/12'
+                            : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] hover:border-[var(--wb-border-strong)]'
                   }`}
                 >
-                  <div className="flex items-center justify-between font-mono text-[10px] text-slate-500">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-[var(--wb-text-muted)]">
                     <span>0{idx + 1}</span>
-                    {isCompleted && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />}
-                    {isFailedHere && <XCircle className="h-3.5 w-3.5 text-red-400" />}
+                    {isCompleted && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />}
+                    {isFailedHere && <XCircle className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />}
                   </div>
-                  <div className="mt-1.5 text-xs font-semibold text-slate-100">{st.label}</div>
-                  <div className="mt-0.5 font-mono text-[11px] text-slate-400">{st.shortDesc}</div>
+                  <div className="mt-1.5 text-xs font-semibold text-[var(--wb-text)]">{st.label}</div>
+                  <div className="mt-0.5 font-mono text-[11px] text-[var(--wb-text-secondary)]">{st.shortDesc}</div>
                 </button>
               );
             })}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-slate-800 bg-[#090D14] px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-4 py-3 text-xs">
             <div className="space-y-0.5">
-              <span className="font-semibold text-slate-100">{focusedStage.label}:</span>{' '}
-              <span className="text-slate-300">{focusedStage.detail}</span>
+              <span className="font-semibold text-[var(--wb-text)]">{focusedStage.label}:</span>{' '}
+              <span className="text-[var(--wb-text-secondary)]">{focusedStage.detail}</span>
             </div>
-            <div className="font-mono text-[11px] text-amber-400 whitespace-nowrap shrink-0">
+            <div className="font-mono text-[11px] font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap shrink-0">
               Common Errors: {focusedStage.typicalErrors}
             </div>
           </div>

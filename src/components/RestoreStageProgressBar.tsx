@@ -311,38 +311,38 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
       : null;
 
   return (
-    <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
+    <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
       {/* Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-3.5">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <Activity
             className={`h-4 w-4 shrink-0 ${
               !isRestoreTrackable
-                ? 'text-slate-500'
+                ? 'text-[var(--wb-text-muted)]'
                 : activeJob?.status === 'completed'
-                  ? 'text-emerald-400'
+                  ? 'text-emerald-600 dark:text-emerald-400'
                   : activeJob?.status === 'failed'
-                    ? 'text-red-400'
-                    : 'text-blue-400'
+                    ? 'text-red-600 dark:text-red-400'
+                    : 'text-blue-600 dark:text-blue-400'
             }`}
           />
-          <h2 className="text-sm font-semibold text-slate-100">
+          <h2 className="text-sm font-semibold text-[var(--wb-text)]">
             Live Restore Stage Tracker
           </h2>
-          <span className="text-slate-700">·</span>
-          <span className="font-mono text-slate-400">
+          <span className="text-[var(--wb-border-strong)]">·</span>
+          <span className="font-mono text-[var(--wb-text-secondary)]">
             iBSS → iBEC → SEP → Filesystem
           </span>
           {isRestoreTrackable && activeJob && (
             <>
-              <span className="text-slate-700">·</span>
+              <span className="text-[var(--wb-border-strong)]">·</span>
               <span
                 className={`font-mono font-semibold uppercase ${
                   activeJob.status === 'completed'
-                    ? 'text-emerald-400'
+                    ? 'text-emerald-700 dark:text-emerald-400'
                     : activeJob.status === 'failed'
-                      ? 'text-red-400'
-                      : 'text-amber-400'
+                      ? 'text-red-700 dark:text-red-400'
+                      : 'text-amber-700 dark:text-amber-400'
                 }`}
               >
                 {activeJob.status === 'running'
@@ -354,14 +354,14 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
         </div>
 
         <div className="flex items-center gap-3">
-          <span className="font-mono text-xs font-semibold tabular-nums text-slate-200">
+          <span className="font-mono text-xs font-semibold tabular-nums text-[var(--wb-text)]">
             {isRestoreTrackable ? `${overallPercent}%` : 'STANDBY'}
           </span>
           {isRestoreTrackable && activeJob?.attemptLogFile && !previewMode && (
             <a
               href={`${apiBaseUrl}/api/devices/${encodeURIComponent(activeJob.ecid)}/logs/${encodeURIComponent(activeJob.attemptLogFile)}`}
               download={activeJob.attemptLogFile}
-              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111822] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0"
             >
               <Download className="h-3 w-3" />
               <span>Attempt .log</span>
@@ -383,15 +383,15 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
           {stageTelemetry.map(({ def, status, percent }) => {
             const fillColor =
               status === 'completed'
-                ? 'bg-emerald-500'
+                ? 'bg-emerald-600 dark:bg-emerald-500'
                 : status === 'failed'
-                  ? 'bg-red-500'
+                  ? 'bg-red-600 dark:bg-red-500'
                   : status === 'active'
-                    ? 'bg-blue-500'
-                    : 'bg-slate-800';
+                    ? 'bg-blue-600 dark:bg-blue-500 animate-bar-sheen'
+                    : 'bg-[var(--wb-border)]';
             return (
               <div key={def.key} className="space-y-1">
-                <div className="h-2 w-full overflow-hidden rounded-sm bg-[#070A0F] border border-slate-800/90">
+                <div className="h-2 w-full overflow-hidden rounded-sm bg-[var(--wb-surface-alt)] border border-[var(--wb-border)]">
                   <div
                     className={`h-full transition-all duration-500 ease-out ${fillColor}`}
                     style={{ width: `${percent}%` }}
@@ -401,17 +401,17 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
                   <span
                     className={
                       status === 'completed'
-                        ? 'text-emerald-400 font-semibold'
+                        ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
                         : status === 'failed'
-                          ? 'text-red-400 font-semibold'
+                          ? 'text-red-700 dark:text-red-400 font-semibold'
                           : status === 'active'
-                            ? 'text-blue-400 font-semibold'
-                            : 'text-slate-500'
+                            ? 'text-blue-700 dark:text-blue-400 font-semibold'
+                            : 'text-[var(--wb-text-muted)]'
                     }
                   >
                     {def.index} {def.label}
                   </span>
-                  <span className="text-slate-500 tabular-nums">{percent}%</span>
+                  <span className="text-[var(--wb-text-muted)] tabular-nums">{percent}%</span>
                 </div>
               </div>
             );
@@ -426,14 +426,14 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
 
             const borderClass =
               status === 'failed'
-                ? 'border-red-500/70 bg-red-500/8'
+                ? 'border-red-600/55 bg-red-500/8 dark:border-red-500/70'
                 : status === 'active'
-                  ? 'border-blue-500/70 bg-blue-500/8'
+                  ? 'border-blue-600/60 bg-blue-500/8 dark:border-blue-500/70'
                   : status === 'completed'
-                    ? 'border-emerald-500/40 bg-emerald-500/5'
+                    ? 'border-emerald-600/40 bg-emerald-500/6 dark:border-emerald-500/40'
                     : isSelected
-                      ? 'border-slate-600 bg-[#111827]'
-                      : 'border-slate-800 bg-[#090D14] hover:border-slate-700';
+                      ? 'border-blue-600 dark:border-blue-500 bg-[var(--wb-elevated)]'
+                      : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] hover:border-[var(--wb-border-strong)]';
 
             return (
               <button
@@ -449,19 +449,19 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
                     <Icon
                       className={`h-4 w-4 shrink-0 ${
                         status === 'completed'
-                          ? 'text-emerald-400'
+                          ? 'text-emerald-600 dark:text-emerald-400'
                           : status === 'failed'
-                            ? 'text-red-400'
+                            ? 'text-red-600 dark:text-red-400'
                             : status === 'active'
-                              ? 'text-blue-400'
-                              : 'text-slate-500'
+                              ? 'text-blue-600 dark:text-blue-400'
+                              : 'text-[var(--wb-text-muted)]'
                       }`}
                     />
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold text-slate-100 truncate">
+                      <div className="text-xs font-semibold text-[var(--wb-text)] truncate">
                         {def.label}
                       </div>
-                      <div className="text-[11px] text-slate-500 truncate">
+                      <div className="text-[11px] text-[var(--wb-text-muted)] truncate">
                         {def.subtitle}
                       </div>
                     </div>
@@ -469,34 +469,34 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
 
                   <div className="shrink-0">
                     {status === 'completed' ? (
-                      <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                     ) : status === 'failed' ? (
-                      <XCircle className="h-4 w-4 text-red-400" />
+                      <XCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
                     ) : status === 'active' ? (
-                      <Loader2 className="h-4 w-4 text-blue-400 animate-spin" />
+                      <Loader2 className="h-4 w-4 text-blue-600 dark:text-blue-400 animate-spin" />
                     ) : (
-                      <span className="font-mono text-[10px] text-slate-600">WAIT</span>
+                      <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">WAIT</span>
                     )}
                   </div>
                 </div>
 
                 {/* Stage-specific WebSocket log readout */}
                 <div className="space-y-1.5">
-                  <div className="h-1 w-full overflow-hidden rounded-full bg-slate-900">
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--wb-border)]">
                     <div
                       className={`h-full transition-all duration-500 ${
                         status === 'completed'
-                          ? 'bg-emerald-500'
+                          ? 'bg-emerald-600 dark:bg-emerald-500'
                           : status === 'failed'
-                            ? 'bg-red-500'
+                            ? 'bg-red-600 dark:bg-red-500'
                             : status === 'active'
-                              ? 'bg-blue-500'
-                              : 'bg-slate-700'
+                              ? 'bg-blue-600 dark:bg-blue-500 animate-bar-sheen'
+                              : 'bg-transparent'
                       }`}
                       style={{ width: `${percent}%` }}
                     />
                   </div>
-                  <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-slate-500">
+                  <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--wb-text-muted)]">
                     <span className="truncate">
                       {lastMessage
                         ? lastMessage
@@ -505,7 +505,7 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
                           : `${def.label} stage active`}
                     </span>
                     {matchedLogs.length > 0 && (
-                      <span className="text-slate-400 shrink-0 tabular-nums">
+                      <span className="text-[var(--wb-text-secondary)] shrink-0 tabular-nums">
                         {matchedLogs.length}L
                       </span>
                     )}
@@ -517,13 +517,13 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
         </div>
       </div>
 
-      {/* Expandable Stage-Filtered WebSocket Log Drawer (when technician clicks a stage card) */}
+      {/* Expandable Stage-Filtered WebSocket Log Drawer (intentionally dark terminal well) */}
       {inspectedStage && (
-        <div className="border-t border-slate-800 bg-[#070A0F] px-5 py-3.5 space-y-2">
+        <div className="border-t border-[var(--wb-border)] bg-[var(--wb-terminal)] px-5 py-3.5 space-y-2 animate-modal-enter">
           <div className="flex items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 font-mono">
               <Terminal className="h-3.5 w-3.5 text-blue-400" />
-              <span className="font-semibold text-slate-200">
+              <span className="font-semibold text-slate-100">
                 Stage {inspectedStage.def.index} · {inspectedStage.def.label} WebSocket Logs
               </span>
               <span className="text-slate-600">·</span>
@@ -541,7 +541,7 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
           </div>
 
           {inspectedStage.matchedLogs.length === 0 ? (
-            <div className="font-mono text-[11px] text-slate-500 py-1">
+            <div className="font-mono text-[11px] text-slate-400 py-1">
               No WebSocket log frames received for {inspectedStage.def.label} yet. Start Revive or Erase &amp; Restore to stream live telemetry.
             </div>
           ) : (
@@ -549,11 +549,11 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
               {inspectedStage.matchedLogs.map((entry, idx) => (
                 <div key={`${inspectedStage.def.key}-${idx}`} className="flex items-start gap-2.5">
                   {entry.timestamp && (
-                    <span className="text-slate-600 shrink-0">
+                    <span className="text-slate-500 shrink-0 tabular-nums">
                       {formatTimestampShort(entry.timestamp)}
                     </span>
                   )}
-                  <span className="text-slate-300 break-all">{entry.text}</span>
+                  <span className="text-slate-200 break-all">{entry.text}</span>
                 </div>
               ))}
             </div>

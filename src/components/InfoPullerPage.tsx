@@ -111,32 +111,32 @@ function getStageStatusMeta(status: InfoPullStageResult['status']): {
     case 'running':
       return {
         label: 'Running',
-        textClass: 'text-blue-400',
-        borderClass: 'border-blue-500/60 bg-blue-500/5',
+        textClass: 'text-blue-700 dark:text-blue-400',
+        borderClass: 'border-blue-600/55 bg-blue-500/8 dark:border-blue-500/60',
       };
     case 'completed':
       return {
         label: 'Complete',
-        textClass: 'text-emerald-400',
-        borderClass: 'border-emerald-500/40 bg-emerald-500/5',
+        textClass: 'text-emerald-700 dark:text-emerald-400',
+        borderClass: 'border-emerald-600/40 bg-emerald-500/6 dark:border-emerald-500/40',
       };
     case 'skipped':
       return {
         label: 'Skipped',
-        textClass: 'text-slate-400',
-        borderClass: 'border-slate-800 bg-[#090D14]',
+        textClass: 'text-[var(--wb-text-muted)]',
+        borderClass: 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)]',
       };
     case 'error':
       return {
         label: 'Error',
-        textClass: 'text-red-400',
-        borderClass: 'border-red-500/50 bg-red-500/5',
+        textClass: 'text-red-700 dark:text-red-400',
+        borderClass: 'border-red-600/45 bg-red-500/8 dark:border-red-500/50',
       };
     default:
       return {
         label: 'Ready',
-        textClass: 'text-slate-500',
-        borderClass: 'border-slate-800 bg-[#090D14]',
+        textClass: 'text-[var(--wb-text-muted)]',
+        borderClass: 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)]',
       };
   }
 }
@@ -457,19 +457,19 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
   return (
     <div className="space-y-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
         <div className="max-w-2xl">
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
+          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
             Hardware Info Puller
           </h1>
-          <p className="mt-1 text-sm text-slate-400">
+          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
             Run a one-click 4-stage diagnostic sequence across DFU/Recovery, Normal mode, USB-C Serial UART, and your local ECID cache to extract serial numbers and SecureROM telemetry.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           {devices.length > 1 && (
-            <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0D121A] p-1">
+            <div className="flex items-center gap-1 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1">
               {devices.map((dev) => (
                 <button
                   key={dev.ecid}
@@ -478,7 +478,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                   className={`rounded px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                     dev.ecid === activeDevice?.ecid
                       ? 'bg-blue-600 text-white'
-                      : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                      : 'text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface)] hover:text-[var(--wb-text)]'
                   }`}
                 >
                   {dev.requiredFirmwareKind === 'ibridge' ? 'T2' : 'M-Series'} · {dev.productType}
@@ -504,19 +504,19 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
       </div>
 
       {/* Probe Configuration & Target Bar */}
-      <section className="rounded-lg border border-slate-800 bg-[#0D121A] p-5 space-y-4">
+      <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <SearchCheck className="h-4 w-4 text-blue-400 shrink-0" />
-            <span className="font-semibold text-slate-100">Diagnostic Probe Sequence</span>
-            <span className="text-slate-700">·</span>
-            <span className="font-mono tabular-nums text-slate-400">
+            <SearchCheck className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <span className="font-semibold text-[var(--wb-text)]">Diagnostic Probe Sequence</span>
+            <span className="text-[var(--wb-border-strong)]">·</span>
+            <span className="font-mono tabular-nums text-[var(--wb-text-secondary)]">
               {enabledProbeCount} / 4 stages active
             </span>
             {activeDevice && (
               <>
-                <span className="text-slate-700">·</span>
-                <span className="font-mono text-slate-300">
+                <span className="text-[var(--wb-border-strong)]">·</span>
+                <span className="font-mono text-[var(--wb-text-secondary)]">
                   Target: {activeDevice.modelName} ({activeDevice.ecid})
                 </span>
               </>
@@ -525,13 +525,13 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
 
           <div className="flex flex-wrap items-center gap-3 text-xs">
             {availablePorts.length > 0 && (
-              <label className="flex items-center gap-2 text-slate-400">
+              <label className="flex items-center gap-2 text-[var(--wb-text-secondary)]">
                 <span className="whitespace-nowrap">Serial Port:</span>
                 <select
                   value={selectedPort}
                   onChange={(e) => setSelectedPort(e.target.value)}
                   disabled={pullState.running || !probes.serial_uart}
-                  className="rounded border border-slate-700 bg-[#070A0F] px-2.5 py-1 font-mono text-xs text-slate-200 focus:border-blue-500 focus:outline-none disabled:opacity-40"
+                  className="rounded border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2.5 py-1 font-mono text-xs text-[var(--wb-text)] focus:border-blue-500 focus:outline-none disabled:opacity-40"
                 >
                   <option value="">Auto-detect ({availablePorts[0]})</option>
                   {availablePorts.map((p) => (
@@ -542,7 +542,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                 </select>
               </label>
             )}
-            <span className="font-mono text-[11px] text-slate-500">
+            <span className="font-mono text-[11px] text-[var(--wb-text-muted)]">
               {previewMode
                 ? 'Lab Preview Simulator'
                 : health
@@ -572,9 +572,9 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                         checked={checked}
                         disabled={pullState.running}
                         onChange={() => toggleProbe(def.id)}
-                        className="rounded border-slate-600 bg-[#070A0F] text-blue-600 focus:ring-blue-500"
+                        className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-blue-600 focus:ring-blue-500"
                       />
-                      <span className="text-xs font-semibold text-slate-100 truncate">
+                      <span className="text-xs font-semibold text-[var(--wb-text)] truncate">
                         0{idx + 1}. {def.label}
                       </span>
                     </label>
@@ -588,14 +588,14 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                     </span>
                   </div>
 
-                  <p className="text-[11px] leading-relaxed text-slate-400">
+                  <p className="text-[11px] leading-relaxed text-[var(--wb-text-secondary)]">
                     {stage && stage.status !== 'pending' && stage.summary
                       ? stage.summary
                       : def.description}
                   </p>
                 </div>
 
-                <div className="flex items-center justify-between gap-2 border-t border-slate-800/70 pt-2 font-mono text-[10px] text-slate-500 tabular-nums">
+                <div className="flex items-center justify-between gap-2 border-t border-[var(--wb-border)] pt-2 font-mono text-[10px] text-[var(--wb-text-muted)] tabular-nums">
                   <span className="truncate">{def.tools}</span>
                   <span className="whitespace-nowrap shrink-0">
                     {stage && stage.durationMs > 0 ? `${stage.durationMs} ms` : '—'}
@@ -607,27 +607,27 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
         </div>
 
         {pullState.error && (
-          <div className="flex items-start gap-2.5 rounded-md border border-red-500/40 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
-            <AlertTriangle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
+          <div className="flex items-start gap-2.5 rounded-md border border-red-600/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-500/40 dark:text-red-200">
+            <AlertTriangle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
             <span>{pullState.error}</span>
           </div>
         )}
       </section>
 
-      {/* Live Probe Execution Console */}
-      <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3">
+      {/* Live Probe Execution Console (dark terminal well) */}
+      <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <Terminal className="h-4 w-4 text-blue-400 shrink-0" />
-            <h2 className="font-semibold text-slate-100">Live Probe Execution Console</h2>
-            <span className="text-slate-700">·</span>
-            <span className="font-mono tabular-nums text-slate-400">
+            <Terminal className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <h2 className="font-semibold text-[var(--wb-text)]">Live Probe Execution Console</h2>
+            <span className="text-[var(--wb-border-strong)]">·</span>
+            <span className="font-mono tabular-nums text-[var(--wb-text-secondary)]">
               {pullState.logs.length} lines
             </span>
             {pullState.pullId && (
               <>
-                <span className="text-slate-700">·</span>
-                <span className="font-mono text-slate-500">{pullState.pullId}</span>
+                <span className="text-[var(--wb-border-strong)]">·</span>
+                <span className="font-mono text-[var(--wb-text-muted)]">{pullState.pullId}</span>
               </>
             )}
           </div>
@@ -637,16 +637,16 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
               type="button"
               disabled={pullState.logs.length === 0}
               onClick={() => void handleCopyConsole()}
-              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-[#111822] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-600 disabled:opacity-40 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-40 whitespace-nowrap shrink-0"
             >
               {copiedKey === 'console' ? (
                 <>
-                  <Check className="h-3 w-3 text-emerald-400" />
-                  <span className="text-emerald-400">Copied</span>
+                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                  <span className="text-emerald-700 dark:text-emerald-400">Copied</span>
                 </>
               ) : (
                 <>
-                  <Clipboard className="h-3 w-3 text-slate-400" />
+                  <Clipboard className="h-3 w-3 text-[var(--wb-text-muted)]" />
                   <span>Copy Log</span>
                 </>
               )}
@@ -655,7 +655,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
               type="button"
               disabled={pullState.logs.length === 0 || pullState.running}
               onClick={onClearPullConsole}
-              className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#090D14] px-2.5 py-1 text-[11px] font-medium text-slate-400 hover:border-slate-700 hover:text-slate-200 disabled:opacity-40 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] disabled:opacity-40 whitespace-nowrap shrink-0"
             >
               <Trash2 className="h-3 w-3" />
               <span>Clear</span>
@@ -663,11 +663,11 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
           </div>
         </div>
 
-        <div className="max-h-52 min-h-[120px] overflow-auto bg-[#070A0F] p-4 font-mono text-[11px] leading-relaxed space-y-1">
+        <div className="max-h-52 min-h-[120px] overflow-auto bg-[var(--wb-terminal)] p-4 font-mono text-[11px] leading-relaxed space-y-1">
           {pullState.logs.length === 0 ? (
-            <div className="text-slate-500">
+            <div className="text-slate-400">
               Ready. Connect a MacBook in DFU, Recovery, Normal, or Serial Debug mode and click{' '}
-              <span className="text-slate-300 font-semibold">Pull Device Info</span> to execute the diagnostic probe script.
+              <span className="text-slate-100 font-semibold">Pull Device Info</span> to execute the diagnostic probe script.
             </div>
           ) : (
             pullState.logs.map((line, idx) => {
@@ -680,8 +680,8 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                     isSuccess
                       ? 'text-emerald-300'
                       : isWarn
-                        ? 'text-amber-300/90'
-                        : 'text-slate-300'
+                        ? 'text-amber-300'
+                        : 'text-slate-200'
                   }
                 >
                   {line}
@@ -698,70 +698,72 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
         <>
           {/* Compact 5-Column Identity Summary Strip */}
           <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
-            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
-              <div className="text-[11px] font-medium text-slate-400">Serial Number</div>
+            <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-[var(--wb-text-muted)]">Serial Number</div>
               <div
                 className={`font-mono text-base font-semibold tabular-nums truncate ${
-                  report.serialNumber ? 'text-emerald-300' : 'text-amber-300'
+                  report.serialNumber
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-amber-700 dark:text-amber-300'
                 }`}
               >
                 {report.serialNumber || 'Not Exposed'}
               </div>
-              <div className="font-mono text-[11px] text-slate-500 truncate">
+              <div className="font-mono text-[11px] text-[var(--wb-text-muted)] truncate">
                 {snSourceMeta?.label}
               </div>
             </div>
 
-            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
-              <div className="text-[11px] font-medium text-slate-400">Mac Model</div>
-              <div className="text-sm font-semibold text-slate-100 truncate">
+            <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-[var(--wb-text-muted)]">Mac Model</div>
+              <div className="text-sm font-semibold text-[var(--wb-text)] truncate">
                 {report.modelName}
               </div>
-              <div className="font-mono text-[11px] text-slate-500 truncate">
+              <div className="font-mono text-[11px] text-[var(--wb-text-muted)] truncate">
                 {report.productType || 'Unknown'}
               </div>
             </div>
 
-            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
-              <div className="text-[11px] font-medium text-slate-400">Chipset / Silicon</div>
-              <div className="text-sm font-semibold text-blue-300 truncate">
+            <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-[var(--wb-text-muted)]">Chipset / Silicon</div>
+              <div className="text-sm font-semibold text-blue-700 dark:text-blue-300 truncate">
                 {report.chipFamily || report.chipId || '—'}
               </div>
-              <div className="font-mono text-[11px] text-slate-500 tabular-nums truncate">
+              <div className="font-mono text-[11px] text-[var(--wb-text-muted)] tabular-nums truncate">
                 CPID {report.chipId || '—'} · BDID {report.boardId || '—'}
               </div>
             </div>
 
-            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
-              <div className="text-[11px] font-medium text-slate-400">ECID (Hex)</div>
-              <div className="font-mono text-sm font-semibold text-amber-300 tabular-nums truncate">
+            <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-[var(--wb-text-muted)]">ECID (Hex)</div>
+              <div className="font-mono text-sm font-semibold text-amber-700 dark:text-amber-300 tabular-nums truncate">
                 {report.ecid}
               </div>
-              <div className="font-mono text-[11px] text-slate-500 tabular-nums truncate">
+              <div className="font-mono text-[11px] text-[var(--wb-text-muted)] tabular-nums truncate">
                 Dec {report.ecidDecimal}
               </div>
             </div>
 
-            <div className="rounded-lg border border-slate-800 bg-[#0D121A] p-4 space-y-1">
-              <div className="text-[11px] font-medium text-slate-400">Boot Mode &amp; Archive</div>
-              <div className="text-sm font-semibold text-slate-100 truncate">
+            <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-1">
+              <div className="text-[11px] font-medium text-[var(--wb-text-muted)]">Boot Mode &amp; Archive</div>
+              <div className="text-sm font-semibold text-[var(--wb-text)] truncate">
                 {report.mode} Mode
               </div>
-              <div className="font-mono text-[11px] text-emerald-400/90 truncate">
+              <div className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400 truncate">
                 {report.savedLogFile ? `Saved · ${report.savedLogFile}` : `Synced · ${formatDateShort(report.timestamp)}`}
               </div>
             </div>
           </section>
 
           {/* Extracted Hardware Telemetry Table */}
-          <section className="rounded-lg border border-slate-800 bg-[#0D121A] overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+          <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-3.5">
               <div className="flex flex-wrap items-center gap-2">
-                <Cpu className="h-4 w-4 text-blue-400 shrink-0" />
-                <h2 className="text-sm font-semibold text-slate-100">
+                <Cpu className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                <h2 className="text-sm font-semibold text-[var(--wb-text)]">
                   Extracted Hardware Telemetry Report
                 </h2>
-                <span className="font-mono text-xs text-slate-500">
+                <span className="font-mono text-xs text-[var(--wb-text-muted)] tabular-nums">
                   · {formatDateShort(report.timestamp)}
                 </span>
               </div>
@@ -770,16 +772,16 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleCopyFullReport()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
                 >
                   {copiedKey === 'full-report' ? (
                     <>
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      <span className="text-emerald-400">Copied Report</span>
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span className="text-emerald-700 dark:text-emerald-400">Copied Report</span>
                     </>
                   ) : (
                     <>
-                      <Clipboard className="h-3.5 w-3.5 text-slate-400" />
+                      <Clipboard className="h-3.5 w-3.5 text-[var(--wb-text-muted)]" />
                       <span>Copy Full Report</span>
                     </>
                   )}
@@ -788,28 +790,28 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                 <button
                   type="button"
                   onClick={handleDownloadJson}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
                 >
-                  <FileJson className="h-3.5 w-3.5 text-blue-400" />
+                  <FileJson className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
                   <span>Export JSON</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => onNavigate('dfu-restore')}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#090D14] px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-700 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] whitespace-nowrap shrink-0 transition-colors"
                 >
-                  <Zap className="h-3.5 w-3.5 text-amber-400" />
+                  <Zap className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
                   <span>DFU Restore</span>
-                  <ArrowRight className="h-3 w-3 text-slate-500" />
+                  <ArrowRight className="h-3 w-3 text-[var(--wb-text-muted)]" />
                 </button>
 
                 <button
                   type="button"
                   onClick={() => onNavigate('ecid-sessions')}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#090D14] px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-700 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] whitespace-nowrap shrink-0 transition-colors"
                 >
-                  <History className="h-3.5 w-3.5 text-emerald-400" />
+                  <History className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                   <span>ECID Sessions</span>
                 </button>
               </div>
@@ -817,7 +819,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
 
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 bg-[#090D14] text-[11px] font-medium text-slate-400">
+                <thead className="border-b border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[11px] font-medium text-[var(--wb-text-muted)]">
                   <tr>
                     <th className="px-5 py-2.5 w-[250px]">Hardware Parameter</th>
                     <th className="px-4 py-2.5">Extracted Value</th>
@@ -825,13 +827,13 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                     <th className="px-5 py-2.5 text-right w-[130px]">Action</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/70">
+                <tbody className="divide-y divide-[var(--wb-border)]">
                   {telemetrySections.map((section) => (
                     <React.Fragment key={section.id}>
-                      <tr className="bg-[#090D14]/80">
+                      <tr className="bg-[var(--wb-surface-alt)]">
                         <td
                           colSpan={4}
-                          className="px-5 py-2 text-[11px] font-semibold tracking-wide text-slate-400"
+                          className="px-5 py-2 text-[11px] font-semibold tracking-wide text-[var(--wb-text-secondary)]"
                         >
                           {section.title}
                         </td>
@@ -839,16 +841,16 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                       {section.rows.map((row) => {
                         const valColor =
                           row.accent === 'emerald'
-                            ? 'text-emerald-300'
+                            ? 'text-emerald-700 dark:text-emerald-300'
                             : row.accent === 'amber'
-                              ? 'text-amber-300'
+                              ? 'text-amber-700 dark:text-amber-300'
                               : row.accent === 'blue'
-                                ? 'text-blue-300'
-                                : 'text-slate-100';
+                                ? 'text-blue-700 dark:text-blue-300'
+                                : 'text-[var(--wb-text)]';
 
                         return (
-                          <tr key={row.key} className="hover:bg-slate-900/40 transition-colors">
-                            <td className="px-5 py-3 font-medium text-slate-300 align-top whitespace-nowrap">
+                          <tr key={row.key} className="hover:bg-[var(--wb-surface-alt)] transition-colors">
+                            <td className="px-5 py-3 font-medium text-[var(--wb-text-secondary)] align-top whitespace-nowrap">
                               {row.label}
                             </td>
                             <td className="px-4 py-3 align-top">
@@ -859,7 +861,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                                     value={serialDraft}
                                     onChange={(e) => setSerialDraft(e.target.value)}
                                     placeholder="Enter 10–12 char Apple Serial"
-                                    className="flex-1 min-w-[180px] rounded border border-slate-700 bg-[#070A0F] px-2.5 py-1 font-mono text-xs text-slate-100 uppercase focus:border-blue-500 focus:outline-none"
+                                    className="flex-1 min-w-[180px] rounded border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2.5 py-1 font-mono text-xs text-[var(--wb-text)] uppercase focus:border-blue-500 focus:outline-none"
                                     autoFocus
                                   />
                                   <button
@@ -876,7 +878,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                                       setEditingSerial(false);
                                       setSerialDraft(report.serialNumber);
                                     }}
-                                    className="rounded border border-slate-700 p-1 text-slate-400 hover:text-slate-200"
+                                    className="rounded border border-[var(--wb-border-strong)] p-1 text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
                                     aria-label="Cancel serial edit"
                                   >
                                     <X className="h-3.5 w-3.5" />
@@ -888,14 +890,14 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                                     {row.value}
                                   </div>
                                   {row.secondary && (
-                                    <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums break-all">
+                                    <div className="mt-0.5 font-mono text-[11px] text-[var(--wb-text-muted)] tabular-nums break-all">
                                       {row.secondary}
                                     </div>
                                   )}
                                 </>
                               )}
                             </td>
-                            <td className="px-4 py-3 font-mono text-[11px] text-slate-500 align-top hidden md:table-cell whitespace-nowrap">
+                            <td className="px-4 py-3 font-mono text-[11px] text-[var(--wb-text-muted)] align-top hidden md:table-cell whitespace-nowrap">
                               {row.source}
                             </td>
                             <td className="px-5 py-3 text-right align-top whitespace-nowrap">
@@ -904,10 +906,10 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => setEditingSerial(true)}
-                                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111822] px-2 py-1 text-[11px] text-slate-200 hover:border-slate-600 whitespace-nowrap"
+                                    className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-2 py-1 text-[11px] text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap"
                                     title="Edit and cache Serial Number for this ECID"
                                   >
-                                    <Pencil className="h-3 w-3 text-blue-400" />
+                                    <Pencil className="h-3 w-3 text-blue-600 dark:text-blue-400" />
                                     <span>Edit</span>
                                   </button>
                                 )}
@@ -915,11 +917,11 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => void copyValue(row.key, row.value)}
-                                    className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#090D14] px-2 py-1 text-[11px] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                                    className="inline-flex items-center gap-1 rounded border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-2 py-1 text-[11px] text-[var(--wb-text-muted)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]"
                                     title={`Copy ${row.label}`}
                                   >
                                     {copiedKey === row.key ? (
-                                      <Check className="h-3 w-3 text-emerald-400" />
+                                      <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                                     ) : (
                                       <Clipboard className="h-3 w-3" />
                                     )}
@@ -938,14 +940,14 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
           </section>
         </>
       ) : (
-        <section className="rounded-lg border border-slate-800 bg-[#0D121A] p-8 text-center space-y-3">
-          <Cpu className="mx-auto h-7 w-7 text-slate-600" />
-          <div className="text-sm font-semibold text-slate-200">
+        <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-8 text-center space-y-3">
+          <Cpu className="mx-auto h-7 w-7 text-[var(--wb-text-muted)]" />
+          <div className="text-sm font-semibold text-[var(--wb-text)]">
             {report && !report.detected
               ? 'No Apple Target Detected During Last Pull'
               : 'No Hardware Info Pull Run Yet'}
           </div>
-          <p className="text-xs text-slate-400 max-w-xl mx-auto leading-relaxed">
+          <p className="text-xs text-[var(--wb-text-secondary)] max-w-xl mx-auto leading-relaxed">
             {report && !report.detected
               ? 'None of the enabled probes detected a connected MacBook on USB-C or Serial UART. Verify the target is plugged into its designated DFU port with a USB-C data cable, then click Pull Device Info again.'
               : 'Click Pull Device Info above to run the 4-stage diagnostic probe sequence. Serial numbers are pulled live in Normal, Recovery, or Serial UART mode—and automatically filled from your local ECID cache when the Mac is in DFU mode.'}
@@ -956,7 +958,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                 type="button"
                 disabled={enabledProbeCount === 0}
                 onClick={() => void handleRunPull()}
-                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45 whitespace-nowrap"
+                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45 whitespace-nowrap transition-colors"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>Pull Device Info Now</span>
