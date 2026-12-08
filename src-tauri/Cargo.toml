@@ -1,6 +1,6 @@
 [package]
 name = "appledfu-workbench"
-version = "2.4.0"
+version = "2.5.0"
 description = "AppleDFU & Serial Workbench macOS desktop app"
 authors = ["AppleDFU Workbench Maintainers"]
 edition = "2021"
