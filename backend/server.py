@@ -46,14 +46,33 @@ except ImportError:
 # Paths & Constants
 # ------------------------------------------------------------------------------
 ROOT_DIR = Path(__file__).resolve().parent.parent
-TOOLS_DIR = ROOT_DIR / "tools"
-IPSW_CACHE_DIR = ROOT_DIR / "ipsw_cache"
-DEVICE_DB_DIR = ROOT_DIR / "device_db"
+DATA_DIR = Path(os.environ.get("APPLEDFU_DATA_DIR", str(ROOT_DIR))).expanduser().resolve()
+TOOLS_DIR = DATA_DIR / "tools"
+BUNDLED_TOOLS_DIR = ROOT_DIR / "tools"
+IPSW_CACHE_DIR = DATA_DIR / "ipsw_cache"
+DEVICE_DB_DIR = DATA_DIR / "device_db"
 ECID_SESSIONS_DIR = DEVICE_DB_DIR / "sessions"
 DEVICE_DB_FILE = DEVICE_DB_DIR / "devices.json"
 SETTINGS_FILE = DEVICE_DB_DIR / "settings.json"
 IPSW_META_FILE = IPSW_CACHE_DIR / ".cache_index.json"
-SERIAL_LOGS_DIR = ROOT_DIR / "serial_logs"
+SERIAL_LOGS_DIR = DATA_DIR / "serial_logs"
+VERSION_FILE = ROOT_DIR / "version.json"
+BOOTSTRAP_SCRIPT = Path(__file__).resolve().parent / "bootstrap_runtime.sh"
+
+
+def _load_app_version() -> str:
+    try:
+        if VERSION_FILE.is_file():
+            data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))
+            ver = str(data.get("version") or "").strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return "2.0.0"
+
+
+APP_VERSION = _load_app_version()
 
 for _dir in (TOOLS_DIR, IPSW_CACHE_DIR, DEVICE_DB_DIR, ECID_SESSIONS_DIR, SERIAL_LOGS_DIR):
     _dir.mkdir(parents=True, exist_ok=True)
@@ -2219,7 +2238,7 @@ DEMO_SERIAL_LINES = [
 # ------------------------------------------------------------------------------
 # Application State & FastAPI Instance
 # ------------------------------------------------------------------------------
-app = FastAPI(title="AppleDFU & Serial Workbench Bridge", version="2.0.0")
+app = FastAPI(title="AppleDFU & Serial Workbench Bridge", version=APP_VERSION)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -2551,7 +2570,7 @@ async def health() -> dict[str, Any]:
     }
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": APP_VERSION,
         "hostName": platform.node() or "Local Mac Host",
         "platform": platform.system(),
         "osRelease": platform.mac_ver()[0] if IS_MACOS else platform.release(),
@@ -2568,6 +2587,174 @@ async def health() -> dict[str, Any]:
         "serialActive": state["serial_active"],
         "serialPort": state["serial_port"],
         "timestamp": utc_now_iso(),
+    }
+
+
+_tool_install_state: dict[str, Any] = {
+    "running": False,
+    "finished": False,
+    "ok": None,
+    "step": "Idle",
+    "logs": [],
+    "startedAt": None,
+    "finishedAt": None,
+}
+
+ALLOWED_UPDATE_HOSTS = {
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+}
+
+
+class DmgDownloadRequest(BaseModel):
+    url: str = Field(..., min_length=12, max_length=1024)
+    openInstaller: bool = True
+
+
+def _current_tools_map() -> dict[str, bool]:
+    return {
+        "macvdmtool": bool(resolve_tool_binary("macvdmtool")),
+        "cfgutil": bool(resolve_tool_binary("cfgutil")),
+        "idevicerestore": bool(resolve_tool_binary("idevicerestore")),
+        "irecovery": bool(resolve_tool_binary("irecovery")),
+        "ideviceinfo": bool(resolve_tool_binary("ideviceinfo")),
+        "idevicesyslog": bool(resolve_tool_binary("idevicesyslog")),
+        "pyserial": serial is not None,
+    }
+
+
+async def _run_in_app_tool_installer() -> None:
+    _tool_install_state.update(
+        {
+            "running": True,
+            "finished": False,
+            "ok": None,
+            "step": "Installing & verifying macOS helper tools...",
+            "logs": [f"[{utc_now_iso()}] Starting in-app helper tool setup..."],
+            "startedAt": utc_now_iso(),
+            "finishedAt": None,
+        }
+    )
+    try:
+        if not BOOTSTRAP_SCRIPT.is_file():
+            _tool_install_state["logs"].append("Bootstrap helper script not found inside app bundle.")
+            _tool_install_state["ok"] = False
+            _tool_install_state["step"] = "Bootstrap script missing"
+            return
+
+        env = os.environ.copy()
+        env["APPLEDFU_DATA_DIR"] = str(DATA_DIR)
+        env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '/usr/bin:/bin')}"
+
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/bash",
+            str(BOOTSTRAP_SCRIPT),
+            "--tools-only",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env,
+        )
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line:
+                _tool_install_state["step"] = line
+                _tool_install_state["logs"].append(line)
+                if len(_tool_install_state["logs"]) > 200:
+                    del _tool_install_state["logs"][:-200]
+        rc = await proc.wait()
+        _tool_install_state["ok"] = rc == 0
+        _tool_install_state["step"] = (
+            "All helper tools verified inside app." if rc == 0 else f"Installer finished with exit code {rc}."
+        )
+    except Exception as exc:
+        _tool_install_state["ok"] = False
+        _tool_install_state["step"] = f"Installer error: {exc}"
+        _tool_install_state["logs"].append(f"ERROR: {exc}")
+    finally:
+        _tool_install_state["running"] = False
+        _tool_install_state["finished"] = True
+        _tool_install_state["finishedAt"] = utc_now_iso()
+
+
+@app.get("/api/runtime/install-status")
+async def get_runtime_install_status() -> dict[str, Any]:
+    return {
+        **_tool_install_state,
+        "tools": _current_tools_map(),
+        "dataDir": str(DATA_DIR),
+    }
+
+
+@app.post("/api/runtime/install-tools")
+async def trigger_runtime_install_tools() -> dict[str, Any]:
+    if not _tool_install_state["running"]:
+        asyncio.create_task(_run_in_app_tool_installer())
+    return {
+        "ok": True,
+        "running": True,
+        "step": _tool_install_state["step"],
+        "tools": _current_tools_map(),
+    }
+
+
+@app.post("/api/updates/download-dmg")
+async def download_github_dmg_in_app(req: DmgDownloadRequest) -> dict[str, Any]:
+    parsed = urlparse(req.url.strip())
+    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_UPDATE_HOSTS:
+        raise HTTPException(status_code=400, detail="Only HTTPS GitHub release download URLs are permitted.")
+    raw_name = Path(parsed.path).name
+    if not raw_name.lower().endswith(".dmg") or not SAFE_FILENAME_RE.match(raw_name):
+        raw_name = f"AppleDFU-Workbench-update-{int(time.time())}.dmg"
+
+    downloads_dir = HOME_DIR / "Downloads"
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    target_path = (downloads_dir / raw_name).resolve()
+    try:
+        target_path.relative_to(downloads_dir.resolve())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid download filename.")
+
+    timeout = aiohttp.ClientTimeout(total=600)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(req.url.strip(), allow_redirects=True) as resp:
+                final_host = urlparse(str(resp.url)).hostname
+                if resp.url.scheme != "https" or final_host not in ALLOWED_UPDATE_HOSTS:
+                    raise HTTPException(status_code=400, detail="Blocked redirect to non-GitHub host.")
+                if resp.status >= 400:
+                    raise HTTPException(status_code=502, detail=f"GitHub download returned HTTP {resp.status}.")
+                tmp_path = target_path.with_suffix(".dmg.part")
+                total_bytes = 0
+                with tmp_path.open("wb") as fh:
+                    async for chunk in resp.content.iter_chunked(1024 * 256):
+                        if chunk:
+                            fh.write(chunk)
+                            total_bytes += len(chunk)
+                tmp_path.replace(target_path)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to download update inside app: {exc}")
+
+    opened = False
+    if req.openInstaller and IS_MACOS:
+        try:
+            subprocess.Popen(["open", str(target_path)])
+            opened = True
+        except Exception:
+            opened = False
+
+    return {
+        "ok": True,
+        "filename": target_path.name,
+        "savedPath": str(target_path),
+        "sizeBytes": total_bytes,
+        "opened": opened,
     }
 
 

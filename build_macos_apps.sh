@@ -17,7 +17,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="${ROOT_DIR}/dist-macos"
 TMP_BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appledfu-build.XXXXXX")"
-APP_VERSION="2.1.0"
+APP_VERSION="2.0.0"
+if [[ -f "${ROOT_DIR}/version.json" ]]; then
+  PARSED_VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${ROOT_DIR}/version.json" | head -n 1 || true)"
+  if [[ -n "${PARSED_VER}" ]]; then
+    APP_VERSION="${PARSED_VER}"
+  fi
+fi
 
 BUILD_XCODE=1
 BUILD_VSCODE=1
@@ -285,20 +291,34 @@ if [[ "${BUILD_XCODE}" -eq 1 ]]; then
     log_ok "Native Swift binary compiled via Xcode toolchain."
   fi
 
-  # Embed dist/, backend/, and workspace marker inside the .app bundle
+  # Embed dist/, backend/ (including self-contained bootstrap_runtime.sh), version.json, and any local tools inside the .app bundle
   XCODE_APP_FINAL="${OUT_DIR}/AppleDFU Workbench (Xcode).app"
   rm -rf "${XCODE_APP_FINAL}"
   cp -R "${BUILT_XCODE_APP}" "${XCODE_APP_FINAL}"
 
   RES_DIR="${XCODE_APP_FINAL}/Contents/Resources"
-  mkdir -p "${RES_DIR}/backend"
+  mkdir -p "${RES_DIR}/backend" "${RES_DIR}/tools"
   rm -rf "${RES_DIR}/dist"
   cp -R "${ROOT_DIR}/dist" "${RES_DIR}/dist"
   cp "${ROOT_DIR}/backend/server.py" "${RES_DIR}/backend/server.py"
   if [[ -f "${ROOT_DIR}/backend/requirements.txt" ]]; then
     cp "${ROOT_DIR}/backend/requirements.txt" "${RES_DIR}/backend/requirements.txt"
   fi
-  printf "%s\n" "${ROOT_DIR}" > "${RES_DIR}/workspace_path.txt"
+  if [[ -f "${ROOT_DIR}/backend/bootstrap_runtime.sh" ]]; then
+    cp "${ROOT_DIR}/backend/bootstrap_runtime.sh" "${RES_DIR}/backend/bootstrap_runtime.sh"
+    chmod +x "${RES_DIR}/backend/bootstrap_runtime.sh"
+  fi
+  if [[ -f "${ROOT_DIR}/version.json" ]]; then
+    cp "${ROOT_DIR}/version.json" "${RES_DIR}/version.json"
+  fi
+  if [[ -d "${ROOT_DIR}/tools" ]]; then
+    for tool_bin in macvdmtool cfgutil irecovery ideviceinfo idevicesyslog; do
+      if [[ -x "${ROOT_DIR}/tools/${tool_bin}" ]]; then
+        cp -fL "${ROOT_DIR}/tools/${tool_bin}" "${RES_DIR}/tools/${tool_bin}" 2>/dev/null || true
+        chmod +x "${RES_DIR}/tools/${tool_bin}" 2>/dev/null || true
+      fi
+    done
+  fi
 
   # Ad-hoc sign so macOS Gatekeeper lets it run locally without a paid Apple Developer account
   codesign --force --deep --sign - "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true

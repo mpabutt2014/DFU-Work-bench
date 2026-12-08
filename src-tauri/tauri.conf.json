@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AppleDFU Workbench",
-  "version": "2.1.0",
+  "version": "2.0.0",
   "identifier": "com.appledfu.workbench",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -28,9 +28,17 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app", "dmg"],
+    "targets": [
+      "app",
+      "dmg"
+    ],
     "createUpdaterArtifacts": true,
-    "resources": ["../backend/server.py", "../backend/requirements.txt"],
+    "resources": [
+      "../backend/server.py",
+      "../backend/requirements.txt",
+      "../backend/bootstrap_runtime.sh",
+      "../version.json"
+    ],
     "macOS": {
       "minimumSystemVersion": "12.0"
     }

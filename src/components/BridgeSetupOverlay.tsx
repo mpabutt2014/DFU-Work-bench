@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   Check,
   Copy,
+  Cpu,
   Eye,
   RefreshCw,
   Terminal,
@@ -14,6 +15,7 @@ interface BridgeSetupOverlayProps {
   apiBaseUrl: string;
   lastError: string | null;
   isProbing: boolean;
+  isDesktopApp?: boolean;
   onRetry: () => void;
   onEnterPreview: () => void;
   onDismiss: () => void;
@@ -25,6 +27,7 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
   apiBaseUrl,
   lastError,
   isProbing,
+  isDesktopApp = false,
   onRetry,
   onEnterPreview,
   onDismiss,
@@ -40,6 +43,67 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
       // Clipboard API may be restricted
     }
   };
+
+  if (isDesktopApp) {
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-4">
+        <div className="animate-modal-enter w-full max-w-md rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] shadow-2xl overflow-hidden">
+          <div className="flex items-start justify-between border-b border-[var(--wb-border)] px-5 py-4">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-md border border-blue-600/30 bg-blue-600/10 text-blue-600 dark:text-blue-400">
+                <Cpu className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--wb-text)]">
+                  Starting Built-In Hardware Engine
+                </h2>
+                <div className="font-mono text-[11px] text-[var(--wb-text-muted)]">
+                  Standalone macOS Desktop Runtime
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="rounded-md p-1 text-[var(--wb-text-muted)] hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)]"
+              aria-label="Close engine status"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="px-5 py-5 space-y-4">
+            <div className="flex items-center gap-3 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3.5">
+              <RefreshCw className="h-4 w-4 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
+              <p className="text-xs leading-relaxed text-[var(--wb-text-secondary)]">
+                Initializing the embedded USB-C DFU, Recovery, and Serial runtime inside the app. On first launch, helper dependencies install automatically in the background.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 border-t border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-5 py-3.5">
+            <button
+              type="button"
+              onClick={onEnterPreview}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)]"
+            >
+              <Eye className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+              <span>Preview UI</span>
+            </button>
+            <button
+              type="button"
+              onClick={onRetry}
+              disabled={isProbing}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isProbing ? 'animate-spin' : ''}`} />
+              <span>{isProbing ? 'Starting...' : 'Retry Now'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-4">

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -12,18 +12,44 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  Wrench,
   X,
 } from 'lucide-react';
 import type { AppUpdateStatus } from '../types';
+import { APP_VERSION } from '../version';
 
-export const APP_VERSION = '2.1.0';
+export { APP_VERSION };
 const REPO_STORAGE_KEY = 'appledfu_github_repo';
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 interface AppUpdateModalProps {
   open: boolean;
   onClose: () => void;
+  apiBase?: string;
+  bridgeOnline?: boolean;
+  isDesktopApp?: boolean;
+  onToolsUpdated?: () => void;
 }
+
+interface RuntimeToolsStatus {
+  running: boolean;
+  finished: boolean;
+  ok: boolean | null;
+  step: string;
+  logs: string[];
+  tools: Record<string, boolean>;
+  dataDir?: string;
+}
+
+const TOOL_LABELS: Array<{ key: string; label: string }> = [
+  { key: 'macvdmtool', label: 'macvdmtool' },
+  { key: 'cfgutil', label: 'cfgutil' },
+  { key: 'irecovery', label: 'irecovery' },
+  { key: 'ideviceinfo', label: 'ideviceinfo' },
+  { key: 'idevicesyslog', label: 'idevicesyslog' },
+  { key: 'idevicerestore', label: 'idevicerestore' },
+  { key: 'pyserial', label: 'pyserial' },
+];
 
 function compareSemver(a: string, b: string): number {
   const clean = (v: string) =>
@@ -61,12 +87,25 @@ function isSafeGithubUrl(rawUrl: string | null | undefined): string | null {
   return null;
 }
 
-function detectTauriRuntime(): boolean {
+function detectDesktopRuntime(): boolean {
   if (typeof window === 'undefined') return false;
-  return '__TAURI_INTERNALS__' in window || '__TAURI__' in window;
+  return (
+    '__APPLEDFU_DESKTOP__' in window ||
+    '__TAURI_INTERNALS__' in window ||
+    '__TAURI__' in window
+  );
 }
 
-export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose }) => {
+export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
+  open,
+  onClose,
+  apiBase = '',
+  bridgeOnline = false,
+  isDesktopApp,
+  onToolsUpdated,
+}) => {
+  const desktopRuntime = isDesktopApp ?? detectDesktopRuntime();
+
   const [repoInput, setRepoInput] = useState<string>(() => {
     try {
       return localStorage.getItem(REPO_STORAGE_KEY) || '';
@@ -76,6 +115,9 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
   });
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedBuildCmd, setCopiedBuildCmd] = useState(false);
+  const [downloadingDmg, setDownloadingDmg] = useState(false);
+  const [downloadNote, setDownloadNote] = useState<string | null>(null);
+  const [toolsStatus, setToolsStatus] = useState<RuntimeToolsStatus | null>(null);
 
   const [updateState, setUpdateState] = useState<AppUpdateStatus>(() => ({
     currentVersion: APP_VERSION,
@@ -93,8 +135,36 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
     dmgDownloadUrl: null,
     publishedAt: null,
     errorMessage: null,
-    isTauriRuntime: detectTauriRuntime(),
+    isTauriRuntime: desktopRuntime,
   }));
+
+  const fetchToolsStatus = useCallback(async () => {
+    if (!bridgeOnline) return;
+    try {
+      const res = await fetch(`${apiBase}/api/runtime/install-status`);
+      if (!res.ok) return;
+      const data = (await res.json()) as RuntimeToolsStatus;
+      setToolsStatus(data);
+      if (!data.running && data.finished && onToolsUpdated) {
+        onToolsUpdated();
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, [apiBase, bridgeOnline, onToolsUpdated]);
+
+  useEffect(() => {
+    if (!open || !bridgeOnline) return;
+    void fetchToolsStatus();
+  }, [open, bridgeOnline, fetchToolsStatus]);
+
+  useEffect(() => {
+    if (!open || !bridgeOnline || !toolsStatus?.running) return;
+    const timer = window.setInterval(() => {
+      void fetchToolsStatus();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [open, bridgeOnline, toolsStatus?.running, fetchToolsStatus]);
 
   useEffect(() => {
     if (!open) return;
@@ -106,6 +176,53 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const handleInstallToolsInApp = async () => {
+    if (!bridgeOnline) return;
+    try {
+      const res = await fetch(`${apiBase}/api/runtime/install-tools`, { method: 'POST' });
+      if (res.ok) {
+        setToolsStatus((prev) => ({
+          running: true,
+          finished: false,
+          ok: null,
+          step: 'Installing & verifying macOS helper tools inside app...',
+          logs: prev?.logs ?? ['Starting in-app helper tool installer...'],
+          tools: prev?.tools ?? {},
+        }));
+        void fetchToolsStatus();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDownloadDmgInApp = async (dmgUrl: string) => {
+    setDownloadingDmg(true);
+    setDownloadNote(null);
+    try {
+      const res = await fetch(`${apiBase}/api/updates/download-dmg`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: dmgUrl, openInstaller: true }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        filename?: string;
+        savedPath?: string;
+        detail?: string;
+      };
+      if (!res.ok) {
+        setDownloadNote(data.detail || `Download failed (HTTP ${res.status}).`);
+      } else {
+        setDownloadNote(`Downloaded ${data.filename || 'installer'} to Downloads and opened installer.`);
+      }
+    } catch (err) {
+      setDownloadNote(err instanceof Error ? err.message : 'Failed to download update inside app.');
+    } finally {
+      setDownloadingDmg(false);
+    }
+  };
 
   const handleCheckUpdates = async () => {
     const trimmed = repoInput.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '');
@@ -141,7 +258,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
         setUpdateState((prev) => ({
           ...prev,
           status: 'error',
-          errorMessage: `No published GitHub Releases found for ${trimmed}. Push a version tag (e.g. v${APP_VERSION}) to trigger the macOS release workflow.`,
+          errorMessage: `No published GitHub Releases found for ${trimmed} yet. Push a change to main to auto-build the first macOS release.`,
         }));
         return;
       }
@@ -194,8 +311,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
   };
 
   const handleCopyReleaseCmd = async () => {
-    const nextPatch = `v${APP_VERSION.split('.').slice(0, 2).join('.')}.${Number(APP_VERSION.split('.')[2] || 0) + 1}`;
-    const cmd = `git tag ${nextPatch} && git push origin ${nextPatch}`;
+    const cmd = 'git add -A && git commit -m "Update workbench" && git push origin main';
     try {
       await navigator.clipboard.writeText(cmd);
       setCopiedCmd(true);
@@ -223,9 +339,9 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
       aria-modal="true"
       aria-labelledby="app-updates-modal-title"
     >
-      <div className="animate-modal-enter w-full max-w-xl rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] shadow-xl overflow-hidden">
+      <div className="animate-modal-enter w-full max-w-2xl max-h-[90vh] flex flex-col rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] shadow-xl overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-4">
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-4 shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-md border border-blue-600/30 bg-blue-600/10 text-blue-600 dark:text-blue-400">
               <Package className="h-4 w-4" />
@@ -235,11 +351,13 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
                 id="app-updates-modal-title"
                 className="text-sm font-semibold text-[var(--wb-text)]"
               >
-                macOS Desktop Build &amp; GitHub Auto-Updates
+                {desktopRuntime
+                  ? 'Built-In Helper Tools & App Updates'
+                  : 'macOS Desktop App, Tools & GitHub Updates'}
               </h2>
               <div className="font-mono text-[11px] text-[var(--wb-text-muted)] tabular-nums">
                 Current v{updateState.currentVersion} ·{' '}
-                {updateState.isTauriRuntime ? 'Tauri macOS App' : 'Web Workbench + Local Bridge'}
+                {desktopRuntime ? 'Standalone macOS Desktop App' : 'Web Preview Mode'}
               </div>
             </div>
           </div>
@@ -248,15 +366,81 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
             type="button"
             onClick={onClose}
             className="rounded-md p-1.5 text-[var(--wb-text-muted)] hover:bg-[var(--wb-elevated)] hover:text-[var(--wb-text)]"
-            aria-label="Close updates dialog"
+            aria-label="Close tools and updates dialog"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Body */}
-        <div className="p-5 space-y-5">
-          {/* GitHub Repository Input */}
+        {/* Scrollable Body */}
+        <div className="p-5 space-y-5 overflow-y-auto">
+          {/* Built-In Helper Tools Installer (Runs 100% Inside the App) */}
+          <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
+                <Wrench className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                <span>Built-In macOS Helper Tools &amp; Extensions</span>
+              </div>
+              <button
+                type="button"
+                disabled={!bridgeOnline || Boolean(toolsStatus?.running)}
+                onClick={() => void handleInstallToolsInApp()}
+                className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${toolsStatus?.running ? 'animate-spin' : ''}`} />
+                <span>
+                  {toolsStatus?.running
+                    ? 'Installing Inside App...'
+                    : 'Install / Verify All Tools'}
+                </span>
+              </button>
+            </div>
+
+            <p className="text-[11px] text-[var(--wb-text-muted)] leading-relaxed">
+              The app automatically installs and manages all USB-C DFU, Recovery, and Serial utilities inside{' '}
+              <code className="font-mono text-[var(--wb-text-secondary)]">
+                ~/Library/Application Support/AppleDFU Workbench
+              </code>{' '}
+              — no browser or manual terminal required.
+            </p>
+
+            {bridgeOnline && toolsStatus && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {TOOL_LABELS.map((item) => {
+                  const installed = Boolean(toolsStatus.tools?.[item.key]);
+                  return (
+                    <div
+                      key={item.key}
+                      className="flex items-center justify-between gap-2 rounded border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2.5 py-1.5 font-mono text-[11px]"
+                    >
+                      <span className="truncate text-[var(--wb-text)]">{item.label}</span>
+                      <span
+                        className={
+                          installed
+                            ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }
+                      >
+                        {installed ? 'OK' : '—'}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {toolsStatus && (toolsStatus.running || toolsStatus.logs.length > 0) && (
+              <div className="max-h-28 overflow-y-auto rounded border border-[var(--wb-border)] bg-[var(--wb-terminal)] p-2.5 font-mono text-[11px] text-slate-200 space-y-0.5">
+                {toolsStatus.logs.slice(-12).map((ln, idx) => (
+                  <div key={idx} className="truncate">
+                    {ln}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* GitHub Releases Auto-Update Check */}
           <div className="space-y-2">
             <label
               htmlFor="github-repo-input"
@@ -288,9 +472,6 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
                 <span>{updateState.status === 'checking' ? 'Checking...' : 'Check Updates'}</span>
               </button>
             </div>
-            <p className="text-[11px] text-[var(--wb-text-muted)] leading-relaxed">
-              Connected to GitHub Actions macOS release builds. Installed Tauri `.app` bundles verify Ed25519 signatures against `latest.json` before installing.
-            </p>
           </div>
 
           {/* Update Check Result */}
@@ -308,7 +489,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
                 <div className="font-semibold">
                   Up to date — v{updateState.currentVersion} matches latest release (v{updateState.latestVersion}).
                 </div>
-                {updateState.releaseUrl && (
+                {!desktopRuntime && updateState.releaseUrl && (
                   <a
                     href={updateState.releaseUrl}
                     target="_blank"
@@ -345,17 +526,35 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
 
               <div className="flex flex-wrap items-center gap-2">
                 {updateState.dmgDownloadUrl && (
-                  <a
-                    href={updateState.dmgDownloadUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 whitespace-nowrap"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>Download macOS .dmg</span>
-                  </a>
+                  bridgeOnline ? (
+                    <button
+                      type="button"
+                      disabled={downloadingDmg}
+                      onClick={() => void handleDownloadDmgInApp(updateState.dmgDownloadUrl!)}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {downloadingDmg ? (
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {downloadingDmg ? 'Downloading Inside App...' : 'Download & Install macOS .dmg'}
+                      </span>
+                    </button>
+                  ) : (
+                    <a
+                      href={updateState.dmgDownloadUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 whitespace-nowrap"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Download macOS .dmg</span>
+                    </a>
+                  )
                 )}
-                {updateState.releaseUrl && (
+                {!desktopRuntime && updateState.releaseUrl && (
                   <a
                     href={updateState.releaseUrl}
                     target="_blank"
@@ -367,89 +566,94 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, onClose })
                   </a>
                 )}
               </div>
+
+              {downloadNote && (
+                <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-300">
+                  {downloadNote}
+                </div>
+              )}
             </div>
           )}
 
-          {/* Automated GitHub Actions Release Trigger Reference */}
-          <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
-                <GitBranch className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                <span>Ship an Automatic macOS Release from VS Code</span>
+          {/* Developer Build & Auto-Version Reference (shown in Web Preview, hidden in standalone Desktop App) */}
+          {!desktopRuntime && (
+            <>
+              <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
+                    <GitBranch className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>Auto-Version &amp; Ship Release on GitHub Push</span>
+                  </div>
+                  <span className="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>Auto SemVer</span>
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-[var(--wb-text-muted)] leading-relaxed">
+                  Push any change to `main` and GitHub Actions automatically assigns the next unique version number (e.g. `2.0.0` → `2.1.0` → `2.2.0`), builds the macOS `.app` &amp; `.dmg`, and publishes the GitHub Release:
+                </p>
+
+                <div className="flex items-center justify-between gap-2 rounded border border-[var(--wb-border)] bg-[var(--wb-terminal)] px-3 py-2 font-mono text-[11px] text-slate-200">
+                  <code className="truncate">
+                    git add -A &amp;&amp; git commit -m &quot;Update workbench&quot; &amp;&amp; git push origin main
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyReleaseCmd()}
+                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+                  >
+                    {copiedCmd ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        <span className="text-emerald-400">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Clipboard className="h-3 w-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
-              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
-                <ShieldCheck className="h-3 w-3" />
-                <span>Tauri v2 · Ed25519</span>
-              </span>
-            </div>
 
-            <p className="text-[11px] text-[var(--wb-text-muted)] leading-relaxed">
-              Push a version tag to GitHub and GitHub Actions automatically compiles the macOS `.app` &amp; `.dmg`, signs the update archive, and updates `latest.json` on GitHub Releases:
-            </p>
+              <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
+                    <Terminal className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>Auto-Build .app &amp; .dmg Locally (Xcode + VS Code)</span>
+                  </div>
+                  <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
+                    Outputs ./dist-macos/
+                  </span>
+                </div>
 
-            <div className="flex items-center justify-between gap-2 rounded border border-[var(--wb-border)] bg-[var(--wb-terminal)] px-3 py-2 font-mono text-[11px] text-slate-200">
-              <code className="truncate">
-                git tag v2.1.1 &amp;&amp; git push origin v2.1.1
-              </code>
-              <button
-                type="button"
-                onClick={() => void handleCopyReleaseCmd()}
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
-              >
-                {copiedCmd ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-400" />
-                    <span className="text-emerald-400">Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Clipboard className="h-3 w-3" />
-                    <span>Copy</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* One-Command Local macOS Builder (Xcode + VS Code) */}
-          <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
-                <Terminal className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Auto-Build .app &amp; .dmg Locally (Xcode + VS Code)</span>
+                <div className="flex items-center justify-between gap-2 rounded border border-[var(--wb-border)] bg-[var(--wb-terminal)] px-3 py-2 font-mono text-[11px] text-slate-200">
+                  <code className="truncate">
+                    chmod +x build_macos_apps.sh Build_MacOS_Apps.command &amp;&amp; ./build_macos_apps.sh
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyLocalBuildCmd()}
+                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+                  >
+                    {copiedBuildCmd ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        <span className="text-emerald-400">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Clipboard className="h-3 w-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
-              <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
-                Outputs ./dist-macos/
-              </span>
-            </div>
-
-            <p className="text-[11px] text-[var(--wb-text-muted)] leading-relaxed">
-              Run once in Mac Terminal (or double-click `Build_MacOS_Apps.command` in Finder) to detect your installed Xcode &amp; VS Code toolchains and automatically build `.app` and `.dmg` installers from both builders:
-            </p>
-
-            <div className="flex items-center justify-between gap-2 rounded border border-[var(--wb-border)] bg-[var(--wb-terminal)] px-3 py-2 font-mono text-[11px] text-slate-200">
-              <code className="truncate">
-                chmod +x build_macos_apps.sh Build_MacOS_Apps.command &amp;&amp; ./build_macos_apps.sh
-              </code>
-              <button
-                type="button"
-                onClick={() => void handleCopyLocalBuildCmd()}
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
-              >
-                {copiedBuildCmd ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-400" />
-                    <span className="text-emerald-400">Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Clipboard className="h-3 w-3" />
-                    <span>Copy</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
+            </>
+          )}
         </div>
       </div>
     </div>

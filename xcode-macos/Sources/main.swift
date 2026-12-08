@@ -4,15 +4,20 @@ import WebKit
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
-    private var bridgeProcess: Process?
-    private let bridgeURL = URL(string: "http://127.0.0.1:8765/")!
+    private var engineProcess: Process?
+    private let appURL = URL(string: "http://127.0.0.1:8765/")!
     private let healthURL = URL(string: "http://127.0.0.1:8765/api/health")!
+
+    private var appSupportDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("AppleDFU Workbench", isDirectory: true)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
         setupWindow()
-        startLocalBridgeIfNeeded()
-        loadWorkbenchWhenReady()
+        bootstrapAndStartEmbeddedEngine()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -20,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let proc = bridgeProcess, proc.isRunning {
+        if let proc = engineProcess, proc.isRunning {
             proc.terminate()
             proc.waitUntilExit()
         }
@@ -39,6 +44,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.center()
 
         let config = WKWebViewConfiguration()
+        // Identify native standalone desktop mode so the UI never shows browser/terminal bridge prompts
+        let desktopMarker = WKUserScript(
+            source: "window.__APPLEDFU_DESKTOP__ = true; window.__APPLEDFU_RUNTIME__ = 'xcode';",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        config.userContentController.addUserScript(desktopMarker)
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
         webView = WKWebView(frame: contentRect, configuration: config)
@@ -50,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        showStartupSplash()
+        showSplash(status: "Initializing embedded workbench runtime...")
     }
 
     private func setupMainMenu() {
@@ -82,7 +94,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         webView.reload()
     }
 
-    private func showStartupSplash() {
+    private func escapeHtml(_ raw: String) -> String {
+        return raw
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private func showSplash(status: String) {
+        let safeStatus = escapeHtml(status)
         let html = """
         <!doctype html>
         <html>
@@ -108,87 +128,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
               background: #FFFFFF;
               border: 1px solid #DCE2EB;
               border-radius: 10px;
-              padding: 28px 36px;
+              padding: 30px 38px;
+              width: 440px;
               text-align: center;
               box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
             }
-            .title { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
-            .sub { font-size: 13px; color: #475569; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+            .spinner {
+              width: 24px;
+              height: 24px;
+              border: 2.5px solid rgba(37, 99, 235, 0.25);
+              border-top-color: #2563EB;
+              border-radius: 50%;
+              margin: 0 auto 16px auto;
+              animation: spin 0.85s linear infinite;
+            }
+            @keyframes spin { to { transform: rotate(360deg); } }
+            .title { font-size: 16px; font-weight: 600; margin-bottom: 8px; }
+            .sub {
+              font-size: 12px;
+              color: #475569;
+              font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+              line-height: 1.5;
+            }
           </style>
         </head>
         <body>
           <div class="card">
+            <div class="spinner"></div>
             <div class="title">AppleDFU &amp; Serial Workbench</div>
-            <div class="sub">Starting local macOS hardware bridge on 127.0.0.1:8765...</div>
+            <div id="status" class="sub">\(safeStatus)</div>
           </div>
         </body>
         </html>
         """
-        webView.loadHTMLString(html, baseURL: nil)
+        DispatchQueue.main.async {
+            self.webView.loadHTMLString(html, baseURL: nil)
+        }
     }
 
-    private func resolveSavedWorkspaceURL() -> URL? {
-        if let envRoot = ProcessInfo.processInfo.environment["APPLEDFU_WORKSPACE"], !envRoot.isEmpty {
-            let url = URL(fileURLWithPath: envRoot)
-            if FileManager.default.fileExists(atPath: url.path) {
-                return url
-            }
+    private func updateSplashStatus(_ status: String) {
+        let safe = status
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+            .replacingOccurrences(of: "\n", with: " ")
+        DispatchQueue.main.async {
+            self.webView.evaluateJavaScript(
+                "var el = document.getElementById('status'); if (el) el.textContent = '\(safe)';",
+                completionHandler: nil
+            )
         }
-        if let resURL = Bundle.main.resourceURL {
-            let marker = resURL.appendingPathComponent("workspace_path.txt")
-            if let raw = try? String(contentsOf: marker, encoding: .utf8) {
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) {
-                    return URL(fileURLWithPath: trimmed)
-                }
-            }
-        }
-        return nil
     }
 
-    private func resolveBridgePaths() -> (script: URL, distDir: URL?, workDir: URL)? {
+    private func resolveEngineResources() -> (script: URL, bootstrap: URL?, distDir: URL?, baseDir: URL)? {
         let fm = FileManager.default
         if let resURL = Bundle.main.resourceURL {
             let bundledScript = resURL.appendingPathComponent("backend/server.py")
+            let bundledBootstrap = resURL.appendingPathComponent("backend/bootstrap_runtime.sh")
             let bundledDist = resURL.appendingPathComponent("dist")
             if fm.fileExists(atPath: bundledScript.path) {
-                let dist = fm.fileExists(atPath: bundledDist.appendingPathComponent("index.html").path) ? bundledDist : nil
-                let workspace = resolveSavedWorkspaceURL() ?? resURL
-                return (bundledScript, dist, workspace)
-            }
-        }
-        if let ws = resolveSavedWorkspaceURL() {
-            let script = ws.appendingPathComponent("backend/server.py")
-            let dist = ws.appendingPathComponent("dist")
-            if fm.fileExists(atPath: script.path) {
-                return (script, fm.fileExists(atPath: dist.appendingPathComponent("index.html").path) ? dist : nil, ws)
+                return (
+                    bundledScript,
+                    fm.fileExists(atPath: bundledBootstrap.path) ? bundledBootstrap : nil,
+                    fm.fileExists(atPath: bundledDist.appendingPathComponent("index.html").path) ? bundledDist : nil,
+                    resURL
+                )
             }
         }
         return nil
     }
 
-    private func resolvePythonBinary(workDir: URL) -> URL {
-        let fm = FileManager.default
-        var candidates: [String] = []
-
-        if let ws = resolveSavedWorkspaceURL() {
-            candidates.append(ws.appendingPathComponent("venv/bin/python").path)
-            candidates.append(ws.appendingPathComponent("backend/.venv/bin/python").path)
-            candidates.append(ws.appendingPathComponent(".venv/bin/python").path)
-        }
-        candidates.append(workDir.appendingPathComponent("venv/bin/python").path)
-        candidates.append(workDir.appendingPathComponent("backend/.venv/bin/python").path)
-        candidates.append("/opt/homebrew/bin/python3")
-        candidates.append("/usr/local/bin/python3")
-        candidates.append("/usr/bin/python3")
-
-        for path in candidates where fm.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
-        }
-        return URL(fileURLWithPath: "/usr/bin/python3")
-    }
-
-    private func isBridgeAliveSync() -> Bool {
+    private func isEngineAliveSync() -> Bool {
         let sem = DispatchSemaphore(value: 0)
         var alive = false
         var req = URLRequest(url: healthURL)
@@ -203,88 +212,174 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return alive
     }
 
-    private func startLocalBridgeIfNeeded() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            if self.isBridgeAliveSync() {
-                return
-            }
-            guard let paths = self.resolveBridgePaths() else {
-                return
-            }
+    private func runBootstrapIfNeeded(bootstrapURL: URL, dataDir: URL) {
+        let fm = FileManager.default
+        let venvPython = dataDir.appendingPathComponent("venv/bin/python")
+        let needsPrepare = !fm.isExecutableFile(atPath: venvPython.path)
 
-            let pythonURL = self.resolvePythonBinary(workDir: paths.workDir)
+        if !needsPrepare {
+            return
+        }
+
+        updateSplashStatus("First-time setup: installing embedded app runtime...")
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [bootstrapURL.path, "--prepare-runtime"]
+        var env = ProcessInfo.processInfo.environment
+        env["APPLEDFU_DATA_DIR"] = dataDir.path
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(env["PATH"] ?? "")"
+        proc.environment = env
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { return }
+            if let text = String(data: data, encoding: .utf8) {
+                let lastLine = text
+                    .split(separator: "\n")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .last(where: { !$0.isEmpty })
+                if let line = lastLine {
+                    self?.updateSplashStatus(line)
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            updateSplashStatus("Continuing with system Python runtime...")
+        }
+        pipe.fileHandleForReading.readabilityHandler = nil
+    }
+
+    private func triggerFirstRunToolsInstallIfNeeded(bootstrapURL: URL, dataDir: URL) {
+        let fm = FileManager.default
+        let marker = dataDir.appendingPathComponent(".tools_initialized_v1")
+        if fm.fileExists(atPath: marker.path) {
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
             let proc = Process()
-            proc.executableURL = pythonURL
-            proc.arguments = [paths.script.path]
-            proc.currentDirectoryURL = paths.workDir
-
+            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+            proc.arguments = [bootstrapURL.path, "--tools-only"]
             var env = ProcessInfo.processInfo.environment
-            env["APPLEDFU_HOST"] = "127.0.0.1"
-            env["APPLEDFU_PORT"] = "8765"
-            if let distDir = paths.distDir {
-                env["APPLEDFU_DIST_DIR"] = distDir.path
-            }
-            let existingPath = env["PATH"] ?? "/usr/bin:/bin"
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
+            env["APPLEDFU_DATA_DIR"] = dataDir.path
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(env["PATH"] ?? "")"
             proc.environment = env
-
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
-
             do {
                 try proc.run()
-                self.bridgeProcess = proc
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 {
+                    try? "ok\n".write(to: marker, atomically: true, encoding: .utf8)
+                }
             } catch {
-                // Handled gracefully by loadWorkbenchWhenReady fallback
+                // User can re-run from inside the App Tools manager anytime
             }
         }
     }
 
-    private func loadWorkbenchWhenReady() {
+    private func resolvePythonBinary(dataDir: URL) -> URL {
+        let fm = FileManager.default
+        let candidates = [
+            dataDir.appendingPathComponent("venv/bin/python").path,
+            "/opt/homebrew/opt/python@3.12/bin/python3.12",
+            "/usr/local/opt/python@3.12/bin/python3.12",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+        ]
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return URL(fileURLWithPath: "/usr/bin/python3")
+    }
+
+    private func bootstrapAndStartEmbeddedEngine() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            let fm = FileManager.default
+            let dataDir = self.appSupportDir
+            try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+
+            guard let resources = self.resolveEngineResources() else {
+                self.updateSplashStatus("App bundle resources missing.")
+                return
+            }
+
+            if !self.isEngineAliveSync() {
+                if let bootstrap = resources.bootstrap {
+                    self.runBootstrapIfNeeded(bootstrapURL: bootstrap, dataDir: dataDir)
+                }
+
+                self.updateSplashStatus("Starting built-in USB & DFU hardware engine...")
+                let pythonURL = self.resolvePythonBinary(dataDir: dataDir)
+                let proc = Process()
+                proc.executableURL = pythonURL
+                proc.arguments = [resources.script.path]
+                proc.currentDirectoryURL = resources.baseDir
+
+                var env = ProcessInfo.processInfo.environment
+                env["APPLEDFU_HOST"] = "127.0.0.1"
+                env["APPLEDFU_PORT"] = "8765"
+                env["APPLEDFU_DATA_DIR"] = dataDir.path
+                if let distDir = resources.distDir {
+                    env["APPLEDFU_DIST_DIR"] = distDir.path
+                }
+                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(env["PATH"] ?? "")"
+                proc.environment = env
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+
+                do {
+                    try proc.run()
+                    self.engineProcess = proc
+                } catch {
+                    self.updateSplashStatus("Could not launch embedded runtime.")
+                }
+            }
+
             var ready = false
-            for _ in 0..<28 {
-                if self.isBridgeAliveSync() {
+            for _ in 0..<40 {
+                if self.isEngineAliveSync() {
                     ready = true
                     break
                 }
-                Thread.sleep(forTimeInterval: 0.35)
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+
+            if let bootstrap = resources.bootstrap {
+                self.triggerFirstRunToolsInstallIfNeeded(bootstrapURL: bootstrap, dataDir: dataDir)
             }
 
             DispatchQueue.main.async {
                 if ready {
-                    self.webView.load(URLRequest(url: self.bridgeURL))
+                    self.webView.load(URLRequest(url: self.appURL))
                     return
                 }
-                if let resURL = Bundle.main.resourceURL {
-                    let distIndex = resURL.appendingPathComponent("dist/index.html")
-                    if FileManager.default.fileExists(atPath: distIndex.path) {
-                        self.webView.loadFileURL(distIndex, allowingReadAccessTo: resURL.appendingPathComponent("dist"))
-                        return
-                    }
+                if let distDir = resources.distDir {
+                    let indexURL = distDir.appendingPathComponent("index.html")
+                    self.webView.loadFileURL(indexURL, allowingReadAccessTo: distDir)
+                    return
                 }
-                self.webView.load(URLRequest(url: self.bridgeURL))
+                self.webView.load(URLRequest(url: self.appURL))
             }
         }
     }
 
+    // Keep ALL navigation strictly inside the app window — never launch Safari or Chrome
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        if let url = navigationAction.request.url,
-           let scheme = url.scheme?.lowercased(),
-           (scheme == "http" || scheme == "https"),
-           let host = url.host?.lowercased(),
-           host != "127.0.0.1",
-           host != "localhost" {
-            NSWorkspace.shared.open(url)
-            decisionHandler(.cancel)
-            return
-        }
         decisionHandler(.allow)
     }
 
@@ -294,8 +389,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            NSWorkspace.shared.open(url)
+        if let reqURL = navigationAction.request.url {
+            webView.load(URLRequest(url: reqURL))
         }
         return nil
     }

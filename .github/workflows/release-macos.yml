@@ -1,20 +1,99 @@
-name: Release macOS App
+name: Auto-Version & Release macOS App
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      bump_mode:
+        description: "Version increment type (minor: 2.0.0 -> 2.1.0, patch: 2.0.0 -> 2.0.1, major: 2.0.0 -> 3.0.0)"
+        required: false
+        default: "minor"
+        type: choice
+        options:
+          - minor
+          - patch
+          - major
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  publish-macos:
-    runs-on: macos-latest
+  auto-version:
+    runs-on: ubuntu-latest
+    # Skip auto-bumping if this push is already a release bot commit or a manual v* tag
+    if: >-
+      !startsWith(github.ref, 'refs/tags/v') &&
+      !startsWith(github.event.head_commit.message, 'chore(release):') &&
+      github.actor != 'github-actions[bot]'
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+      should_release: ${{ steps.bump.outputs.should_release }}
     steps:
-      - name: Checkout repository
+      - name: Checkout full Git history & tags
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Assign next unique version number & sync all app manifests
+        id: bump
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          DISPATCH_MODE: ${{ github.event.inputs.bump_mode }}
+        run: |
+          set -euo pipefail
+          MODE="${DISPATCH_MODE:-minor}"
+          if [[ "${COMMIT_MSG}" == *"[major]"* ]]; then
+            MODE="major"
+          elif [[ "${COMMIT_MSG}" == *"[patch]"* ]]; then
+            MODE="patch"
+          fi
+
+          NEW_VERSION="$(node scripts/bump-version.mjs "${MODE}")"
+          TAG_NAME="v${NEW_VERSION}"
+          echo "Assigned new unique version: ${NEW_VERSION} (${TAG_NAME})"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add version.json package.json src/version.ts src-tauri/tauri.conf.json src-tauri/Cargo.toml xcode-macos/Info.plist
+          git commit -m "chore(release): ${TAG_NAME} [skip ci]"
+          git tag -a "${TAG_NAME}" -m "Release ${TAG_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          git push origin "${TAG_NAME}"
+
+          echo "version=${NEW_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "should_release=true" >> "${GITHUB_OUTPUT}"
+
+  publish-macos:
+    needs: [auto-version]
+    runs-on: macos-latest
+    if: >-
+      always() && (
+        startsWith(github.ref, 'refs/tags/v') ||
+        (needs.auto-version.result == 'success' && needs.auto-version.outputs.should_release == 'true')
+      )
+    steps:
+      - name: Checkout tagged release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.auto-version.outputs.tag || github.ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,7 +114,18 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build universal macOS .app, .dmg & updater manifest
+      - name: Determine Tauri updater signing mode
+        id: signing
+        env:
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [[ "${HAS_KEY}" == "true" ]]; then
+            echo "extra_args=" >> "${GITHUB_OUTPUT}"
+          else
+            echo "extra_args=--config {\"bundle\":{\"createUpdaterArtifacts\":false}}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build universal macOS .app, .dmg & publish GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -44,7 +134,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "AppleDFU Workbench v__VERSION__"
-          releaseBody: "macOS Universal (.dmg & .app) build with signed Tauri updater manifest (`latest.json`)."
+          releaseBody: "Automated macOS Universal (.dmg & .app) release for v__VERSION__."
           releaseDraft: false
           prerelease: false
-          args: --target universal-apple-darwin
+          args: --target universal-apple-darwin ${{ steps.signing.outputs.extra_args }}

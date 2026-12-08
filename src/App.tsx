@@ -79,6 +79,10 @@ const WS_BASE = CONFIGURED_BRIDGE_URL
 
 const DISPLAY_BRIDGE_URL = CONFIGURED_BRIDGE_URL || 'http://127.0.0.1:8765';
 
+const IS_DESKTOP_APP =
+  typeof window !== 'undefined' &&
+  ('__APPLEDFU_DESKTOP__' in window || '__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+
 const MAX_SERIAL_FRAMES = 2500;
 
 interface ToastMessage {
@@ -427,7 +431,7 @@ export function App() {
     if (bridgeOnline) return;
     const interval = window.setInterval(() => {
       void probeBridge();
-    }, 6000);
+    }, IS_DESKTOP_APP ? 1200 : 6000);
     return () => window.clearInterval(interval);
   }, [bridgeOnline, probeBridge]);
 
@@ -1897,7 +1901,7 @@ export function App() {
             </div>
           </div>
 
-          {/* App Updates & Desktop Release Manager */}
+          {/* App Updates & Built-In Helper Tools */}
           <button
             type="button"
             onClick={() => setUpdateModalOpen(true)}
@@ -1905,17 +1909,21 @@ export function App() {
           >
             <span className="inline-flex items-center gap-2 truncate">
               <Package className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
-              <span className="truncate">Updates &amp; macOS App</span>
+              <span className="truncate">
+                {IS_DESKTOP_APP ? 'Helper Tools & Updates' : 'Updates & macOS App'}
+              </span>
             </span>
             <span className="font-mono text-[10px] text-[var(--wb-text-muted)] tabular-nums shrink-0">
               v{APP_VERSION}
             </span>
           </button>
 
-          {/* Bridge Connection Summary */}
+          {/* Engine / Bridge Connection Summary */}
           <div className="space-y-2 border-t border-[var(--wb-border)] pt-3">
             <div className="flex items-center justify-between text-xs">
-              <span className="text-[var(--wb-text-muted)]">Hardware Bridge</span>
+              <span className="text-[var(--wb-text-muted)]">
+                {IS_DESKTOP_APP ? 'Built-In Engine' : 'Hardware Bridge'}
+              </span>
               <span
                 className={`font-mono font-semibold ${
                   bridgeOnline
@@ -1925,12 +1933,22 @@ export function App() {
                       : 'text-amber-700 dark:text-amber-400'
                 }`}
               >
-                {bridgeOnline ? 'ONLINE' : previewMode ? 'PREVIEW' : 'OFFLINE'}
+                {bridgeOnline
+                  ? IS_DESKTOP_APP
+                    ? 'READY'
+                    : 'ONLINE'
+                  : previewMode
+                    ? 'PREVIEW'
+                    : IS_DESKTOP_APP
+                      ? 'STARTING'
+                      : 'OFFLINE'}
               </span>
             </div>
-            <div className="font-mono text-[11px] text-[var(--wb-text-muted)] truncate">
-              {DISPLAY_BRIDGE_URL}
-            </div>
+            {!IS_DESKTOP_APP && (
+              <div className="font-mono text-[11px] text-[var(--wb-text-muted)] truncate">
+                {DISPLAY_BRIDGE_URL}
+              </div>
+            )}
             {!bridgeOnline && (
               <button
                 type="button"
@@ -1941,7 +1959,7 @@ export function App() {
                 className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] transition-colors"
               >
                 <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
-                <span>Connect Local Bridge</span>
+                <span>{IS_DESKTOP_APP ? 'Reconnect Engine' : 'Connect Local Bridge'}</span>
               </button>
             )}
           </div>
@@ -2288,6 +2306,7 @@ export function App() {
           apiBaseUrl={DISPLAY_BRIDGE_URL}
           lastError={lastBridgeError}
           isProbing={isProbing}
+          isDesktopApp={IS_DESKTOP_APP}
           onRetry={() => void probeBridge()}
           onEnterPreview={enterPreviewMode}
           onDismiss={() => setOverlayDismissed(true)}
@@ -2305,6 +2324,10 @@ export function App() {
       <AppUpdateModal
         open={updateModalOpen}
         onClose={() => setUpdateModalOpen(false)}
+        apiBase={API_BASE}
+        bridgeOnline={bridgeOnline}
+        isDesktopApp={IS_DESKTOP_APP}
+        onToolsUpdated={() => void probeBridge()}
       />
     </div>
   );
