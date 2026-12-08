@@ -170,7 +170,6 @@ fn main() {
     let setup_slot = Arc::clone(&slot);
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(EngineProcess(slot))
         .setup(move |app| {

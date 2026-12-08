@@ -358,19 +358,19 @@ if [[ "${BUILD_VSCODE}" -eq 1 ]]; then
   fi
   log_ok "Rust ready: $(rustc --version)"
 
-  # Run Tauri build (disable updater artifact signing locally unless TAURI_SIGNING_PRIVATE_KEY is set)
-  TAURI_EXTRA_ARGS=()
-  if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
-    TAURI_EXTRA_ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+  # Generate macOS .icns icon set from src-tauri/icons/icon.png if needed
+  if [[ -f "${ROOT_DIR}/src-tauri/icons/icon.png" && ! -f "${ROOT_DIR}/src-tauri/icons/icon.icns" ]]; then
+    log_info "Generating macOS app icon set (.icns)..."
+    (cd "${ROOT_DIR}" && npx --yes @tauri-apps/cli@^2 icon src-tauri/icons/icon.png) >/dev/null 2>&1 || true
   fi
 
   log_info "Running Tauri v2 production bundle build (first compile takes ~1-2 min)..."
   TAURI_OK=0
-  if (cd "${ROOT_DIR}" && npx --yes @tauri-apps/cli build --bundles app,dmg "${TAURI_EXTRA_ARGS[@]}"); then
+  if (cd "${ROOT_DIR}" && npx --yes @tauri-apps/cli@^2 build --bundles app,dmg); then
     TAURI_OK=1
   else
     log_warn "Tauri DMG bundler hit a macOS Finder prompt; retrying .app bundle only and packaging DMG via hdiutil..."
-    if (cd "${ROOT_DIR}" && npx --yes @tauri-apps/cli build --bundles app "${TAURI_EXTRA_ARGS[@]}"); then
+    if (cd "${ROOT_DIR}" && npx --yes @tauri-apps/cli@^2 build --bundles app); then
       TAURI_OK=1
     fi
   fi

@@ -99,7 +99,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Install Rust stable with Apple Silicon & Intel targets
         uses: dtolnay/rust-toolchain@stable
@@ -108,33 +107,30 @@ jobs:
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
+        continue-on-error: true
         with:
           workspaces: "./src-tauri -> target"
 
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Determine Tauri updater signing mode
-        id: signing
-        env:
-          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+      - name: Install frontend dependencies & Tauri v2 CLI
         run: |
-          if [[ "${HAS_KEY}" == "true" ]]; then
-            echo "extra_args=" >> "${GITHUB_OUTPUT}"
+          if [ -f package-lock.json ]; then
+            npm ci
           else
-            echo "extra_args=--config {\"bundle\":{\"createUpdaterArtifacts\":false}}" >> "${GITHUB_OUTPUT}"
+            npm install --no-audit --no-fund
           fi
+          npm install --no-save @tauri-apps/cli@^2
+
+      - name: Generate macOS app icon set (.icns)
+        run: npx tauri icon src-tauri/icons/icon.png
 
       - name: Build universal macOS .app, .dmg & publish GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
           releaseName: "AppleDFU Workbench v__VERSION__"
-          releaseBody: "Automated macOS Universal (.dmg & .app) release for v__VERSION__."
+          releaseBody: "Automated macOS Universal (.dmg & .app) release for v__VERSION__. Open **Helper Tools & Updates** inside AppleDFU Workbench to download and install automatically."
           releaseDraft: false
           prerelease: false
-          args: --target universal-apple-darwin ${{ steps.signing.outputs.extra_args }}
+          args: --target universal-apple-darwin
