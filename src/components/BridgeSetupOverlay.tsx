@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   Check,
   Copy,
-  Cpu,
   Eye,
   RefreshCw,
   Terminal,
@@ -10,6 +9,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { AppGlassLogo } from './GlassIcons';
 
 interface BridgeSetupOverlayProps {
   apiBaseUrl: string;
@@ -46,13 +46,15 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
 
   if (isDesktopApp) {
     return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-4">
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-4"
+        role="dialog"
+        aria-modal="true"
+      >
         <div className="animate-modal-enter w-full max-w-md rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] shadow-2xl overflow-hidden">
           <div className="flex items-start justify-between border-b border-[var(--wb-border)] px-5 py-4">
             <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-md border border-blue-600/30 bg-blue-600/10 text-blue-600 dark:text-blue-400">
-                <Cpu className="h-4 w-4" />
-              </div>
+              <AppGlassLogo size="md" />
               <div>
                 <h2 className="text-sm font-semibold text-[var(--wb-text)]">
                   Starting Built-In Hardware Engine
@@ -106,19 +108,26 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-4"
+      role="dialog"
+      aria-modal="true"
+    >
       <div className="animate-modal-enter w-full max-w-2xl rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] shadow-2xl">
         {/* Header */}
         <div className="flex items-start justify-between border-b border-[var(--wb-border)] px-6 py-4">
-          <div>
-            <div className="flex items-center gap-2 text-xs font-mono text-amber-700 dark:text-amber-400">
-              <span>Local macOS Bridge Unreachable</span>
-              <span className="text-[var(--wb-border-strong)]">·</span>
-              <span className="text-[var(--wb-text-muted)]">{apiBaseUrl}</span>
+          <div className="flex items-start gap-3">
+            <AppGlassLogo size="md" className="mt-0.5" />
+            <div>
+              <div className="flex items-center gap-2 text-xs font-mono text-amber-700 dark:text-amber-400">
+                <span>Local macOS Bridge Unreachable</span>
+                <span className="text-[var(--wb-border-strong)]">·</span>
+                <span className="text-[var(--wb-text-muted)]">{apiBaseUrl}</span>
+              </div>
+              <h2 className="mt-1 text-lg font-semibold text-[var(--wb-text)]">
+                Connect Local macOS Hardware Bridge
+              </h2>
             </div>
-            <h2 className="mt-1 text-lg font-semibold text-[var(--wb-text)]">
-              Connect Local macOS Hardware Bridge
-            </h2>
           </div>
           <button
             type="button"

@@ -15,16 +15,20 @@
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="apple-touch-icon" href="/favicon.png" />
     <script>
       (function () {
         try {
           var saved = localStorage.getItem('appledfu_theme');
-          if (saved === 'dark') {
-            document.documentElement.classList.add('dark');
-          } else {
-            document.documentElement.classList.remove('dark');
-          }
-        } catch (e) {}
+          if (!saved) saved = 'glass-light';
+          var isDark = saved === 'dark' || saved === 'glass-dark';
+          var isGlass = saved === 'glass-light' || saved === 'glass-dark';
+          document.documentElement.classList.toggle('dark', isDark);
+          document.documentElement.classList.toggle('wb-glass', isGlass);
+        } catch (e) {
+          document.documentElement.classList.add('wb-glass');
+        }
       })();
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />

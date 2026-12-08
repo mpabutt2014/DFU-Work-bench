@@ -7,7 +7,6 @@ import {
   Download,
   ExternalLink,
   GitBranch,
-  Package,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -17,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { AppUpdateStatus } from '../types';
 import { APP_VERSION } from '../version';
+import { AppGlassLogo } from './GlassIcons';
 
 export { APP_VERSION };
 const REPO_STORAGE_KEY = 'appledfu_github_repo';
@@ -343,9 +343,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-4 shrink-0">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md border border-blue-600/30 bg-blue-600/10 text-blue-600 dark:text-blue-400">
-              <Package className="h-4 w-4" />
-            </div>
+            <AppGlassLogo size="md" />
             <div>
               <h2
                 id="app-updates-modal-title"

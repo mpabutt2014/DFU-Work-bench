@@ -58,7 +58,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         webView.uiDelegate = self
         webView.autoresizingMask = [.width, .height]
 
-        window.contentView = webView
+        // Cross-OS vibrancy backdrop (macOS 12 Monterey through macOS 26 Tahoe)
+        let visualEffect = NSVisualEffectView(frame: contentRect)
+        visualEffect.autoresizingMask = [.width, .height]
+        visualEffect.material = .underWindowBackground
+        visualEffect.blendingMode = .behindWindow
+        visualEffect.state = .active
+        visualEffect.addSubview(webView)
+
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.contentView = visualEffect
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
@@ -115,35 +125,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
               display: flex;
               align-items: center;
               justify-content: center;
-              background: #F4F6F9;
+              background:
+                radial-gradient(620px circle at 12% 10%, rgba(56, 189, 248, 0.22), transparent 62%),
+                radial-gradient(560px circle at 88% 16%, rgba(99, 102, 241, 0.16), transparent 60%),
+                linear-gradient(155deg, #EEF4FB 0%, #E6EEF8 55%, #ECF2FA 100%);
               color: #0F172A;
               font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
             }
-            @media (prefers-color-scheme: dark) {
-              body { background: #0C0F14; color: #F1F5F9; }
-              .card { background: #141923 !important; border-color: #2A3548 !important; }
-              .sub { color: #94A3B8 !important; }
-            }
             .card {
-              background: #FFFFFF;
-              border: 1px solid #DCE2EB;
-              border-radius: 10px;
-              padding: 30px 38px;
+              background: rgba(255, 255, 255, 0.92);
+              border: 1px solid rgba(15, 23, 42, 0.12);
+              border-radius: 16px;
+              padding: 32px 40px;
               width: 440px;
               text-align: center;
-              box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+              box-shadow:
+                inset 0 1px 0 rgba(255, 255, 255, 0.88),
+                0 18px 42px -16px rgba(15, 23, 42, 0.2);
+            }
+            @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+              .card {
+                background: rgba(255, 255, 255, 0.68);
+                -webkit-backdrop-filter: blur(22px) saturate(175%);
+                backdrop-filter: blur(22px) saturate(175%);
+              }
+            }
+            @media (prefers-color-scheme: dark) {
+              body {
+                background:
+                  radial-gradient(640px circle at 12% 10%, rgba(56, 189, 248, 0.22), transparent 60%),
+                  radial-gradient(580px circle at 88% 18%, rgba(59, 130, 246, 0.18), transparent 60%),
+                  linear-gradient(155deg, #070B14 0%, #0C1322 55%, #09101D 100%);
+                color: #F1F5F9;
+              }
+              .card {
+                background: rgba(16, 24, 38, 0.92);
+                border-color: rgba(148, 163, 184, 0.24);
+                box-shadow:
+                  inset 0 1px 0 rgba(255, 255, 255, 0.14),
+                  0 22px 52px -18px rgba(0, 0, 0, 0.65);
+              }
+              @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+                .card {
+                  background: rgba(16, 24, 38, 0.66);
+                }
+              }
+              .sub { color: #94A3B8; }
+            }
+            @media (prefers-reduced-transparency: reduce) {
+              .card {
+                -webkit-backdrop-filter: none !important;
+                backdrop-filter: none !important;
+                background: #FFFFFF;
+              }
+              @media (prefers-color-scheme: dark) {
+                .card { background: #141923; }
+              }
+            }
+            .logo {
+              width: 48px;
+              height: 48px;
+              margin: 0 auto 14px auto;
+              border-radius: 13px;
+              overflow: hidden;
+              box-shadow:
+                inset 0 1px 0 rgba(255, 255, 255, 0.6),
+                0 10px 24px -8px rgba(37, 99, 235, 0.45);
             }
             .spinner {
-              width: 24px;
-              height: 24px;
-              border: 2.5px solid rgba(37, 99, 235, 0.25);
+              width: 20px;
+              height: 20px;
+              border: 2px solid rgba(37, 99, 235, 0.24);
               border-top-color: #2563EB;
               border-radius: 50%;
-              margin: 0 auto 16px auto;
+              margin: 14px auto 0 auto;
               animation: spin 0.85s linear infinite;
             }
             @keyframes spin { to { transform: rotate(360deg); } }
-            .title { font-size: 16px; font-weight: 600; margin-bottom: 8px; }
+            .title { font-size: 16px; font-weight: 600; margin-bottom: 6px; letter-spacing: -0.01em; }
             .sub {
               font-size: 12px;
               color: #475569;
@@ -154,9 +213,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         </head>
         <body>
           <div class="card">
-            <div class="spinner"></div>
+            <div class="logo">
+              <svg viewBox="0 0 64 64" width="48" height="48" fill="none">
+                <defs>
+                  <linearGradient id="sp-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#60A5FA"/>
+                    <stop offset="50%" stop-color="#2563EB"/>
+                    <stop offset="100%" stop-color="#0F172A"/>
+                  </linearGradient>
+                  <linearGradient id="sp-slab" x1="12" y1="10" x2="52" y2="54" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.58"/>
+                    <stop offset="100%" stop-color="#BFDBFE" stop-opacity="0.16"/>
+                  </linearGradient>
+                </defs>
+                <rect width="64" height="64" rx="14" fill="url(#sp-bg)"/>
+                <rect x="8" y="8" width="48" height="48" rx="11" fill="url(#sp-slab)" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="1.2"/>
+                <rect x="21" y="21" width="22" height="22" rx="4.5" fill="#F8FAFC" fill-opacity="0.92"/>
+                <path d="M33.2 26.2L28.8 32.5h3.1l-1.1 5.3 4.4-6.3h-3.1l1.1-5.3z" fill="#1D4ED8"/>
+              </svg>
+            </div>
             <div class="title">AppleDFU &amp; Serial Workbench</div>
             <div id="status" class="sub">\(safeStatus)</div>
+            <div class="spinner"></div>
           </div>
         </body>
         </html>

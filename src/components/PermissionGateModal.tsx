@@ -3,13 +3,13 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  Lock,
   RefreshCw,
   Settings,
   ShieldCheck,
   X,
 } from 'lucide-react';
 import type { PermissionCheckItem, PermissionDiagnosticReport } from '../types';
+import { GlassWorkbenchIcon } from './GlassIcons';
 
 interface PermissionGateModalProps {
   open: boolean;
@@ -114,19 +114,7 @@ export const PermissionGateModal: React.FC<PermissionGateModalProps> = ({
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-4 shrink-0">
           <div className="flex items-center gap-3">
-            <div
-              className={`flex h-9 w-9 items-center justify-center rounded-md border ${
-                requiredReady
-                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                  : 'border-blue-600/35 bg-blue-600/10 text-blue-600 dark:text-blue-400'
-              }`}
-            >
-              {requiredReady ? (
-                <ShieldCheck className="h-5 w-5" />
-              ) : (
-                <Lock className="h-5 w-5" />
-              )}
-            </div>
+            <GlassWorkbenchIcon name="permissions" active={requiredReady} size="md" />
             <div>
               <h2
                 id="permission-gate-title"

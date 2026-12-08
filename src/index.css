@@ -8,8 +8,12 @@
 }
 
 /* ==========================================================================
-   Dual Theme Semantic Tokens
-   Light Lab (:root) & Dark Titanium (.dark)
+   Universal Semantic Theme Tokens
+   1. Classic Solid Themes: Light Lab (:root) & Dark Titanium (.dark)
+   2. Cross-OS Liquid Glass Themes: Glass Light (.wb-glass) & Glass Dark (.wb-glass.dark)
+      - Full progressive enhancement for macOS 12–26 & older/newer WebKit:
+        base high-opacity frosted fallback -> hardware backdrop-filter blur ->
+        automatic @media (prefers-reduced-transparency: reduce) downgrade.
    ========================================================================== */
 :root {
   color-scheme: light;
@@ -33,6 +37,9 @@
   --wb-scroll-track: #eef2f7;
   --wb-scroll-thumb: #cbd5e1;
   --wb-scroll-thumb-hover: #94a3b8;
+  --wb-glass-highlight: rgba(255, 255, 255, 0.85);
+  --wb-glass-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --wb-glass-blur: 0px;
 }
 
 .dark {
@@ -57,6 +64,98 @@
   --wb-scroll-track: #0b0d11;
   --wb-scroll-thumb: #262d3b;
   --wb-scroll-thumb-hover: #3b465c;
+  --wb-glass-highlight: rgba(255, 255, 255, 0.1);
+  --wb-glass-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  --wb-glass-blur: 0px;
+}
+
+/* Cross-OS Glass Light (Base high-contrast translucent fallback for older OS / no blur) */
+.wb-glass {
+  --wb-canvas: #e9eff7;
+  --wb-sidebar: rgba(244, 248, 253, 0.92);
+  --wb-surface: rgba(255, 255, 255, 0.9);
+  --wb-surface-alt: rgba(241, 246, 252, 0.88);
+  --wb-elevated: rgba(255, 255, 255, 0.96);
+  --wb-border: rgba(148, 163, 184, 0.34);
+  --wb-border-strong: rgba(100, 116, 139, 0.42);
+  --wb-text: #0b1324;
+  --wb-text-secondary: #2c3b52;
+  --wb-text-muted: #52627a;
+  --wb-grid-bg: rgba(241, 246, 252, 0.68);
+  --wb-grid-line: rgba(100, 116, 139, 0.18);
+  --wb-scroll-track: rgba(226, 234, 244, 0.55);
+  --wb-scroll-thumb: rgba(148, 163, 184, 0.6);
+  --wb-scroll-thumb-hover: rgba(100, 116, 139, 0.8);
+  --wb-glass-highlight: rgba(255, 255, 255, 0.92);
+  --wb-glass-inner-border: rgba(255, 255, 255, 0.68);
+  --wb-glass-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.8) inset,
+    0 8px 24px -10px rgba(15, 23, 42, 0.12),
+    0 2px 6px -2px rgba(15, 23, 42, 0.06);
+  --wb-glass-blur: 20px;
+}
+
+/* Cross-OS Glass Dark (Obsidian Titanium Glass — safe base fallback + optical dark compensation) */
+.wb-glass.dark {
+  --wb-canvas: #080c14;
+  --wb-sidebar: rgba(13, 19, 30, 0.9);
+  --wb-surface: rgba(17, 24, 38, 0.88);
+  --wb-surface-alt: rgba(13, 19, 31, 0.84);
+  --wb-elevated: rgba(26, 36, 54, 0.92);
+  --wb-border: rgba(148, 163, 184, 0.2);
+  --wb-border-strong: rgba(148, 163, 184, 0.34);
+  --wb-text: #f3f7fc;
+  --wb-text-secondary: #cbd5e4;
+  --wb-text-muted: #93a3ba;
+  --wb-grid-bg: rgba(12, 18, 28, 0.72);
+  --wb-grid-line: rgba(148, 163, 184, 0.16);
+  --wb-scroll-track: rgba(11, 16, 26, 0.7);
+  --wb-scroll-thumb: rgba(100, 116, 139, 0.45);
+  --wb-scroll-thumb-hover: rgba(148, 163, 184, 0.68);
+  --wb-glass-highlight: rgba(255, 255, 255, 0.16);
+  --wb-glass-inner-border: rgba(255, 255, 255, 0.1);
+  --wb-glass-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.14) inset,
+    0 12px 30px -12px rgba(0, 0, 0, 0.56),
+    0 2px 8px -2px rgba(0, 0, 0, 0.32);
+  --wb-glass-blur: 22px;
+}
+
+/* Progressive Enhancement: Activate true Liquid Glass blur on any OS supporting backdrop-filter
+   (macOS 12 Monterey through macOS 26 Tahoe, modern Safari/WKWebView/Chromium/Firefox) */
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .wb-glass {
+    --wb-sidebar: rgba(246, 250, 255, 0.66);
+    --wb-surface: rgba(255, 255, 255, 0.66);
+    --wb-surface-alt: rgba(244, 248, 254, 0.56);
+    --wb-elevated: rgba(255, 255, 255, 0.84);
+  }
+
+  .wb-glass.dark {
+    --wb-sidebar: rgba(13, 19, 31, 0.64);
+    --wb-surface: rgba(18, 26, 41, 0.6);
+    --wb-surface-alt: rgba(13, 19, 31, 0.52);
+    --wb-elevated: rgba(28, 39, 59, 0.78);
+  }
+}
+
+/* Accessibility & Old-OS Reduce Transparency compliance */
+@media (prefers-reduced-transparency: reduce) {
+  .wb-glass {
+    --wb-sidebar: #eef3fa;
+    --wb-surface: #ffffff;
+    --wb-surface-alt: #f5f8fc;
+    --wb-elevated: #ffffff;
+    --wb-glass-blur: 0px;
+  }
+
+  .wb-glass.dark {
+    --wb-sidebar: #0e1420;
+    --wb-surface: #141c2b;
+    --wb-surface-alt: #101724;
+    --wb-elevated: #1c2638;
+    --wb-glass-blur: 0px;
+  }
 }
 
 @layer base {
@@ -70,6 +169,27 @@
     -moz-osx-font-smoothing: grayscale;
     transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
       color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  /* Optical atmospheric refraction canvas behind Liquid Glass surfaces */
+  .wb-glass body {
+    background-color: #e9eff7;
+    background-image:
+      radial-gradient(ellipse 72% 55% at 12% 4%, rgba(37, 99, 235, 0.14) 0%, rgba(37, 99, 235, 0) 64%),
+      radial-gradient(ellipse 62% 52% at 92% 14%, rgba(14, 165, 233, 0.13) 0%, rgba(14, 165, 233, 0) 62%),
+      radial-gradient(ellipse 68% 58% at 52% 98%, rgba(148, 163, 184, 0.2) 0%, rgba(148, 163, 184, 0) 68%),
+      linear-gradient(165deg, #f1f5fb 0%, #e5ecf6 52%, #edf2f9 100%);
+    background-attachment: fixed;
+  }
+
+  .wb-glass.dark body {
+    background-color: #080c14;
+    background-image:
+      radial-gradient(ellipse 70% 54% at 10% 6%, rgba(37, 99, 235, 0.22) 0%, rgba(37, 99, 235, 0) 62%),
+      radial-gradient(ellipse 58% 50% at 90% 16%, rgba(14, 165, 233, 0.14) 0%, rgba(14, 165, 233, 0) 60%),
+      radial-gradient(ellipse 64% 55% at 48% 100%, rgba(51, 65, 85, 0.28) 0%, rgba(15, 23, 42, 0) 68%),
+      linear-gradient(165deg, #070b12 0%, #0b111d 52%, #080d16 100%);
+    background-attachment: fixed;
   }
 
   h1,
@@ -93,6 +213,7 @@
     transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
       border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
       color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+      box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1),
       transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
       opacity 150ms cubic-bezier(0.16, 1, 0.3, 1);
   }
@@ -111,11 +232,149 @@
   }
 }
 
+/* ==========================================================================
+   Cross-OS Liquid Glass Surface Primitives (Safe on Old & New macOS)
+   ========================================================================== */
+.wb-glass aside,
+.wb-glass header,
+.wb-glass main section,
+.wb-glass [role="dialog"] > div,
+.wb-glass .wb-glass-surface {
+  -webkit-backdrop-filter: blur(var(--wb-glass-blur)) saturate(175%);
+  backdrop-filter: blur(var(--wb-glass-blur)) saturate(175%);
+  box-shadow: var(--wb-glass-shadow);
+}
+
+.wb-glass aside {
+  border-right-color: var(--wb-border);
+}
+
+.wb-glass header {
+  background-color: var(--wb-sidebar);
+  border-bottom-color: var(--wb-border);
+}
+
+.wb-glass main section {
+  border-radius: 0.75rem;
+}
+
+.wb-glass .wb-glass-nav-active {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.88) 0%,
+    rgba(241, 246, 254, 0.76) 100%
+  );
+  border-color: rgba(37, 99, 235, 0.28);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 4px 14px -6px rgba(37, 99, 235, 0.22);
+}
+
+.wb-glass.dark .wb-glass-nav-active {
+  background: linear-gradient(
+    180deg,
+    rgba(36, 52, 78, 0.78) 0%,
+    rgba(22, 33, 52, 0.72) 100%
+  );
+  border-color: rgba(96, 165, 250, 0.34);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 6px 18px -8px rgba(0, 0, 0, 0.55);
+}
+
+/* Glass-Effect Icon Tile Shell (works in all themes, enhanced refraction in .wb-glass) */
+.wb-glass-icon-tile {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.5rem;
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.86) 0%,
+    rgba(226, 236, 250, 0.56) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 2px 6px -2px rgba(15, 23, 42, 0.14);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.dark .wb-glass-icon-tile {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: linear-gradient(
+    155deg,
+    rgba(45, 60, 88, 0.68) 0%,
+    rgba(19, 27, 42, 0.74) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 3px 10px -3px rgba(0, 0, 0, 0.5);
+}
+
+.wb-glass-icon-tile::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    140deg,
+    rgba(255, 255, 255, 0.42) 0%,
+    rgba(255, 255, 255, 0.08) 42%,
+    transparent 44%
+  );
+  pointer-events: none;
+}
+
+.dark .wb-glass-icon-tile::after {
+  background: linear-gradient(
+    140deg,
+    rgba(255, 255, 255, 0.2) 0%,
+    rgba(255, 255, 255, 0.04) 42%,
+    transparent 44%
+  );
+}
+
+.wb-glass-icon-tile[data-active="true"] {
+  border-color: rgba(37, 99, 235, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 4px 12px -4px rgba(37, 99, 235, 0.32);
+}
+
+.dark .wb-glass-icon-tile[data-active="true"] {
+  border-color: rgba(96, 165, 250, 0.48);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 4px 14px -4px rgba(59, 130, 246, 0.36);
+}
+
+/* Liquid Glass App Logo Frame */
+.wb-logo-frame {
+  position: relative;
+  border-radius: 22%;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 4px 12px -3px rgba(37, 99, 235, 0.24),
+    0 1px 3px rgba(15, 23, 42, 0.14);
+}
+
+.dark .wb-logo-frame {
+  border-color: rgba(148, 197, 255, 0.32);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 6px 16px -4px rgba(0, 0, 0, 0.65),
+    0 0 0 1px rgba(59, 130, 246, 0.18);
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-/* Precision engineering schematic grid background (dual-theme) */
+/* Precision engineering schematic grid background (dual-theme + glass compatible) */
 .schematic-grid {
   background-color: var(--wb-grid-bg);
   background-image:
@@ -232,7 +491,7 @@
 
 ::-webkit-scrollbar-thumb {
   background: var(--wb-scroll-thumb);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {

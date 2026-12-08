@@ -31,6 +31,7 @@ import type {
   WorkbenchPage,
 } from '../types';
 import { formatDateShort } from '../data/dfuPorts';
+import { GlassWorkbenchIcon } from './GlassIcons';
 
 interface InfoPullerPageProps {
   health: BridgeHealth | null;
@@ -458,13 +459,16 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
-        <div className="max-w-2xl">
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
-            Hardware Info Puller
-          </h1>
-          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-            Run a one-click 4-stage diagnostic sequence across DFU/Recovery, Normal mode, USB-C Serial UART, and your local ECID cache to extract serial numbers and SecureROM telemetry.
-          </p>
+        <div className="flex items-start gap-3 max-w-2xl">
+          <GlassWorkbenchIcon name="info-puller" active size="md" className="mt-0.5" />
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
+              Hardware Info Puller
+            </h1>
+            <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
+              Run a one-click 4-stage diagnostic sequence across DFU/Recovery, Normal mode, USB-C Serial UART, and your local ECID cache to extract serial numbers and SecureROM telemetry.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">

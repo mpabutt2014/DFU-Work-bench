@@ -1,22 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  BookOpen,
   CheckCircle2,
-  Cpu,
-  HardDrive,
-  History,
   Menu,
   Moon,
-  Package,
   RefreshCw,
-  SearchCheck,
-  ShieldCheck,
   Sun,
-  Terminal,
-  Usb,
   X,
-  Zap,
 } from 'lucide-react';
 import type {
   BridgeHealth,
@@ -58,6 +48,7 @@ import { DfuPortGuideView } from './components/DfuPortGuideView';
 import { EraseConfirmModal } from './components/EraseConfirmModal';
 import { APP_VERSION, AppUpdateModal } from './components/AppUpdateModal';
 import { PermissionGateModal } from './components/PermissionGateModal';
+import { AppGlassLogo, GlassWorkbenchIcon, type GlassIconName } from './components/GlassIcons';
 
 const CONFIGURED_BRIDGE_URL = (import.meta.env.VITE_BRIDGE_URL as string | undefined)?.trim();
 
@@ -133,24 +124,32 @@ export function App() {
   const [activePage, setActivePage] = useState<WorkbenchPage>('active-target');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [theme, setTheme] = useState<WorkbenchTheme>(() => {
-    if (typeof window === 'undefined') return 'light';
+    if (typeof window === 'undefined') return 'glass-light';
     try {
-      return window.localStorage.getItem('appledfu_theme') === 'dark' ? 'dark' : 'light';
+      const saved = window.localStorage.getItem('appledfu_theme');
+      if (saved === 'glass-light' || saved === 'glass-dark' || saved === 'light' || saved === 'dark') {
+        return saved;
+      }
+      return 'glass-light';
     } catch {
-      return 'light';
+      return 'glass-light';
     }
   });
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
 
+  const isDarkTheme = theme === 'dark' || theme === 'glass-dark';
+  const isGlassTheme = theme === 'glass-light' || theme === 'glass-dark';
+
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.classList.toggle('dark', isDarkTheme);
+    document.documentElement.classList.toggle('wb-glass', isGlassTheme);
     try {
       window.localStorage.setItem('appledfu_theme', theme);
     } catch {
       // Ignore storage errors in sandboxed iframes
     }
-  }, [theme]);
+  }, [theme, isDarkTheme, isGlassTheme]);
 
   const [bridgeOnline, setBridgeOnline] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
@@ -2025,19 +2024,19 @@ export function App() {
   const navItems: Array<{
     id: WorkbenchPage;
     label: string;
-    icon: React.ComponentType<{ className?: string }>;
+    glassIcon: GlassIconName;
     meta?: string;
   }> = [
     {
       id: 'active-target',
       label: 'Active USB Target',
-      icon: Usb,
+      glassIcon: 'usb-target',
       meta: activeDevice ? activeDevice.mode : undefined,
     },
     {
       id: 'info-puller',
       label: 'Info Puller',
-      icon: SearchCheck,
+      glassIcon: 'info-puller',
       meta: infoPullState.running
         ? 'PULL'
         : infoPullState.report?.detected
@@ -2047,44 +2046,46 @@ export function App() {
     {
       id: 'dfu-restore',
       label: 'DFU & Firmware Restore',
-      icon: Zap,
+      glassIcon: 'dfu-restore',
       meta: activeJob?.status === 'running' ? `${activeJob.progressPercent}%` : undefined,
     },
     {
       id: 'ipsw-manager',
       label: 'Local IPSW Manager',
-      icon: HardDrive,
+      glassIcon: 'ipsw-manager',
       meta: ipswStatus ? String(ipswStatus.files.length) : undefined,
     },
     {
       id: 'serial-console',
       label: 'USB-C Serial Console',
-      icon: Terminal,
+      glassIcon: 'serial-console',
       meta: serialActive ? 'LIVE' : undefined,
     },
     {
       id: 'ecid-sessions',
       label: 'ECID Sessions & Logs',
-      icon: History,
+      glassIcon: 'ecid-sessions',
       meta: dbRecords.length > 0 ? String(dbRecords.length) : undefined,
     },
     {
       id: 'dfu-guide',
       label: 'DFU Port & Cable Guide',
-      icon: BookOpen,
+      glassIcon: 'dfu-guide',
     },
   ];
 
   const showSetupOverlay = !bridgeOnline && !overlayDismissed && !previewMode;
 
   return (
-    <div className="min-h-screen bg-[var(--wb-canvas)] text-[var(--wb-text)] flex transition-colors duration-200">
+    <div
+      className={`min-h-screen text-[var(--wb-text)] flex transition-colors duration-200 ${
+        isGlassTheme ? 'bg-transparent' : 'bg-[var(--wb-canvas)]'
+      }`}
+    >
       {/* Sidebar Navigation (Desktop) */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-[var(--wb-border)] bg-[var(--wb-sidebar)] transition-colors duration-200">
-        <div className="flex items-center gap-2.5 border-b border-[var(--wb-border)] px-5 py-4">
-          <div className="flex h-8 w-8 items-center justify-center rounded-md border border-blue-600/30 bg-blue-600/10 text-blue-600 dark:border-blue-400/35 dark:bg-blue-500/15 dark:text-blue-400 shrink-0">
-            <Cpu className="h-4 w-4" />
-          </div>
+        <div className="flex items-center gap-3 border-b border-[var(--wb-border)] px-4 py-3.5">
+          <AppGlassLogo size="md" />
           <div className="min-w-0">
             <div className="text-sm font-semibold tracking-tight text-[var(--wb-text)] truncate">
               AppleDFU Workbench
@@ -2095,29 +2096,22 @@ export function App() {
           </div>
         </div>
 
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
+        <nav className="flex-1 overflow-y-auto px-3 py-3.5 space-y-1">
           {navItems.map((item) => {
-            const Icon = item.icon;
             const active = activePage === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => setActivePage(item.id)}
-                className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-xs font-medium transition-colors duration-150 ${
+                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors duration-150 ${
                   active
-                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)] shadow-xs'
+                    ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)] shadow-xs'
                     : 'text-[var(--wb-text-secondary)] border border-transparent hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)]'
                 }`}
               >
                 <span className="flex items-center gap-2.5 truncate">
-                  <Icon
-                    className={`h-4 w-4 shrink-0 ${
-                      active
-                        ? 'text-blue-600 dark:text-blue-400'
-                        : 'text-[var(--wb-text-muted)]'
-                    }`}
-                  />
+                  <GlassWorkbenchIcon name={item.glassIcon} active={active} size="sm" />
                   <span className="truncate">{item.label}</span>
                 </span>
                 {item.meta && (
@@ -2141,41 +2135,70 @@ export function App() {
         </nav>
 
         {/* Bottom Theme Switcher, App Updates & Bridge Summary */}
-        <div className="border-t border-[var(--wb-border)] p-4 space-y-3">
-          {/* Dual Theme Segmented Switcher */}
+        <div className="border-t border-[var(--wb-border)] p-3.5 space-y-2.5">
+          {/* 4-Mode Cross-OS Theme Switcher (Liquid Glass + Classic Solid) */}
           <div className="space-y-1.5">
-            <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
-              Workbench Theme
+            <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
+              <span>Workbench Theme</span>
+              <span className="font-mono text-[9px] tracking-normal normal-case opacity-80">
+                {isGlassTheme ? 'Liquid Glass' : 'Classic Solid'}
+              </span>
             </div>
             <div
-              className="grid grid-cols-2 gap-1 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-0.5"
+              className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1"
               role="group"
               aria-label="Theme switcher"
             >
               <button
                 type="button"
-                aria-pressed={theme === 'light'}
-                onClick={() => setTheme('light')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  theme === 'light'
-                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border)]'
-                    : 'text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
+                aria-pressed={theme === 'glass-light'}
+                onClick={() => setTheme('glass-light')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  theme === 'glass-light'
+                    ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border-strong)]'
+                    : 'border border-transparent text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
                 }`}
               >
-                <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <GlassWorkbenchIcon name="theme-glass-light" active={theme === 'glass-light'} size="xs" />
+                <span>Glass Light</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={theme === 'glass-dark'}
+                onClick={() => setTheme('glass-dark')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  theme === 'glass-dark'
+                    ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border-strong)]'
+                    : 'border border-transparent text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
+                }`}
+              >
+                <GlassWorkbenchIcon name="theme-glass-dark" active={theme === 'glass-dark'} size="xs" />
+                <span>Glass Dark</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={theme === 'light'}
+                onClick={() => setTheme('light')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  theme === 'light'
+                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border)]'
+                    : 'border border-transparent text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
+                }`}
+              >
+                <Sun className="h-3 w-3 text-amber-600 dark:text-amber-400 shrink-0" />
                 <span>Light Lab</span>
               </button>
               <button
                 type="button"
                 aria-pressed={theme === 'dark'}
                 onClick={() => setTheme('dark')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
                   theme === 'dark'
                     ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border)]'
-                    : 'text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
+                    : 'border border-transparent text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
                 }`}
               >
-                <Moon className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                <Moon className="h-3 w-3 text-blue-600 dark:text-blue-400 shrink-0" />
                 <span>Titanium</span>
               </button>
             </div>
@@ -2190,15 +2213,13 @@ export function App() {
                 setPermModalOpen(true);
                 void fetchPermissions(false);
               }}
-              className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] transition-colors"
+              className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2.5 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] transition-colors"
             >
               <span className="inline-flex items-center gap-2 truncate">
-                <ShieldCheck
-                  className={`h-3.5 w-3.5 shrink-0 ${
-                    permReport?.requiredReady !== false
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-amber-600 dark:text-amber-400'
-                  }`}
+                <GlassWorkbenchIcon
+                  name="permissions"
+                  active={permReport?.requiredReady !== false}
+                  size="xs"
                 />
                 <span className="truncate">macOS Permissions</span>
               </span>
@@ -2222,10 +2243,10 @@ export function App() {
           <button
             type="button"
             onClick={() => setUpdateModalOpen(true)}
-            className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] transition-colors"
+            className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2.5 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] transition-colors"
           >
             <span className="inline-flex items-center gap-2 truncate">
-              <Package className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+              <GlassWorkbenchIcon name="updates" size="xs" />
               <span className="truncate">
                 {IS_DESKTOP_APP ? 'Helper Tools & Updates' : 'Updates & macOS App'}
               </span>
@@ -2236,7 +2257,7 @@ export function App() {
           </button>
 
           {/* Engine / Bridge Connection Summary */}
-          <div className="space-y-2 border-t border-[var(--wb-border)] pt-3">
+          <div className="space-y-2 border-t border-[var(--wb-border)] pt-2.5">
             <div className="flex items-center justify-between text-xs">
               <span className="text-[var(--wb-text-muted)]">
                 {IS_DESKTOP_APP ? 'Built-In Engine' : 'Hardware Bridge'}
@@ -2290,9 +2311,14 @@ export function App() {
             className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
             onClick={() => setMobileNavOpen(false)}
           />
-          <aside className="relative z-50 w-68 bg-[var(--wb-sidebar)] border-r border-[var(--wb-border)] flex flex-col animate-modal-enter">
+          <aside className="relative z-50 w-72 bg-[var(--wb-sidebar)] border-r border-[var(--wb-border)] flex flex-col animate-modal-enter">
             <div className="flex items-center justify-between border-b border-[var(--wb-border)] px-4 py-3.5">
-              <span className="text-sm font-semibold text-[var(--wb-text)]">AppleDFU Workbench</span>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AppGlassLogo size="sm" />
+                <span className="text-sm font-semibold text-[var(--wb-text)] truncate">
+                  AppleDFU Workbench
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
@@ -2304,7 +2330,6 @@ export function App() {
             </div>
             <nav className="flex-1 overflow-y-auto p-3 space-y-1">
               {navItems.map((item) => {
-                const Icon = item.icon;
                 const active = activePage === item.id;
                 return (
                   <button
@@ -2314,19 +2339,13 @@ export function App() {
                       setActivePage(item.id);
                       setMobileNavOpen(false);
                     }}
-                    className={`flex w-full items-center gap-2.5 rounded-md px-3 py-2.5 text-xs font-medium transition-colors ${
+                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors ${
                       active
-                        ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)]'
-                        : 'text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)]'
+                        ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)]'
+                        : 'border border-transparent text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)]'
                     }`}
                   >
-                    <Icon
-                      className={`h-4 w-4 ${
-                        active
-                          ? 'text-blue-600 dark:text-blue-400'
-                          : 'text-[var(--wb-text-muted)]'
-                      }`}
-                    />
+                    <GlassWorkbenchIcon name={item.glassIcon} active={active} size="sm" />
                     <span>{item.label}</span>
                   </button>
                 );
@@ -2334,29 +2353,53 @@ export function App() {
             </nav>
 
             <div className="border-t border-[var(--wb-border)] p-3 space-y-2.5">
-              <div className="grid grid-cols-2 gap-1 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-0.5">
+              <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1">
+                <button
+                  type="button"
+                  onClick={() => setTheme('glass-light')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium whitespace-nowrap ${
+                    theme === 'glass-light'
+                      ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)]'
+                      : 'border border-transparent text-[var(--wb-text-muted)]'
+                  }`}
+                >
+                  <GlassWorkbenchIcon name="theme-glass-light" active={theme === 'glass-light'} size="xs" />
+                  <span>Glass Light</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTheme('glass-dark')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium whitespace-nowrap ${
+                    theme === 'glass-dark'
+                      ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)]'
+                      : 'border border-transparent text-[var(--wb-text-muted)]'
+                  }`}
+                >
+                  <GlassWorkbenchIcon name="theme-glass-dark" active={theme === 'glass-dark'} size="xs" />
+                  <span>Glass Dark</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setTheme('light')}
-                  className={`inline-flex items-center justify-center gap-1 rounded px-2 py-1.5 text-[11px] font-medium ${
+                  className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
                     theme === 'light'
                       ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border)]'
-                      : 'text-[var(--wb-text-muted)]'
+                      : 'border border-transparent text-[var(--wb-text-muted)]'
                   }`}
                 >
-                  <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  <Sun className="h-3 w-3 text-amber-600 dark:text-amber-400" />
                   <span>Light Lab</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setTheme('dark')}
-                  className={`inline-flex items-center justify-center gap-1 rounded px-2 py-1.5 text-[11px] font-medium ${
+                  className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
                     theme === 'dark'
                       ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border)]'
-                      : 'text-[var(--wb-text-muted)]'
+                      : 'border border-transparent text-[var(--wb-text-muted)]'
                   }`}
                 >
-                  <Moon className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <Moon className="h-3 w-3 text-blue-600 dark:text-blue-400" />
                   <span>Titanium</span>
                 </button>
               </div>
@@ -2366,10 +2409,10 @@ export function App() {
                   setMobileNavOpen(false);
                   setUpdateModalOpen(true);
                 }}
-                className="flex w-full items-center justify-between rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)]"
+                className="flex w-full items-center justify-between rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2.5 py-2 text-xs font-medium text-[var(--wb-text-secondary)]"
               >
                 <span className="inline-flex items-center gap-2">
-                  <Package className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <GlassWorkbenchIcon name="updates" size="xs" />
                   <span>Updates &amp; macOS App</span>
                 </span>
                 <span className="font-mono text-[10px]">v{APP_VERSION}</span>
@@ -2439,15 +2482,25 @@ export function App() {
             )}
             <button
               type="button"
-              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+              onClick={() =>
+                setTheme((prev) =>
+                  prev === 'glass-light'
+                    ? 'glass-dark'
+                    : prev === 'glass-dark'
+                      ? 'glass-light'
+                      : prev === 'light'
+                        ? 'dark'
+                        : 'light'
+                )
+              }
               className="lg:hidden rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1.5 text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]"
-              title={`Switch to ${theme === 'light' ? 'Dark Titanium' : 'Light Lab'} theme`}
+              title={`Switch to ${isDarkTheme ? 'Light' : 'Dark'} ${isGlassTheme ? 'Glass' : 'Solid'} theme`}
               aria-label="Toggle theme"
             >
-              {theme === 'light' ? (
-                <Moon className="h-4 w-4" />
-              ) : (
+              {isDarkTheme ? (
                 <Sun className="h-4 w-4 text-amber-400" />
+              ) : (
+                <Moon className="h-4 w-4" />
               )}
             </button>
           </div>

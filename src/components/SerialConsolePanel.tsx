@@ -12,6 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { GlassWorkbenchIcon } from './GlassIcons';
 import type {
   ConnectedDevice,
   SavedSerialLogFile,
@@ -155,13 +156,16 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
-            USB-C Boot Serial &amp; UART Console
-          </h1>
-          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-            Trigger 1.2V SBU1/SBU2 debug UART via macvdmtool, stream iBoot/BridgeOS/XNU logs, and send live UART commands.
-          </p>
+        <div className="flex items-start gap-3">
+          <GlassWorkbenchIcon name="serial-console" active size="md" className="mt-0.5" />
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
+              USB-C Boot Serial &amp; UART Console
+            </h1>
+            <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
+              Trigger 1.2V SBU1/SBU2 debug UART via macvdmtool, stream iBoot/BridgeOS/XNU logs, and send live UART commands.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 font-mono text-xs">

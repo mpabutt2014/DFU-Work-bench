@@ -365,7 +365,7 @@ export interface InfoPullLiveState {
   error: string | null;
 }
 
-export type WorkbenchTheme = 'light' | 'dark';
+export type WorkbenchTheme = 'glass-light' | 'glass-dark' | 'light' | 'dark';
 
 export interface AppUpdateStatus {
   currentVersion: string;

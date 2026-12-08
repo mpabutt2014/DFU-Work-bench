@@ -9,6 +9,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { DFU_PORT_SPECS, type DfuPortSpec } from '../data/dfuPorts';
+import { GlassWorkbenchIcon } from './GlassIcons';
 
 export const DfuPortGuideView: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string>(DFU_PORT_SPECS[0].id);
@@ -21,13 +22,16 @@ export const DfuPortGuideView: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="border-b border-[var(--wb-border)] pb-4">
-        <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
-          Interactive Mac DFU Port Locator &amp; Cable Reference
-        </h1>
-        <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-          Select any Apple Silicon or Intel T2 Mac model to locate its exact BootROM DFU USB-C receptacle, required IPSW architecture, and manual key fallback.
-        </p>
+      <div className="flex items-start gap-3 border-b border-[var(--wb-border)] pb-4">
+        <GlassWorkbenchIcon name="dfu-guide" active size="md" className="mt-0.5" />
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
+            Interactive Mac DFU Port Locator &amp; Cable Reference
+          </h1>
+          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
+            Select any Apple Silicon or Intel T2 Mac model to locate its exact BootROM DFU USB-C receptacle, required IPSW architecture, and manual key fallback.
+          </p>
+        </div>
       </div>
 
       {/* Interactive Model Selector + Chassis Schematic */}

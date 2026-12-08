@@ -28,6 +28,7 @@ import type {
   WorkbenchPage,
 } from '../types';
 import { formatBytes, formatDateShort } from '../data/dfuPorts';
+import { GlassWorkbenchIcon } from './GlassIcons';
 
 interface ActiveUsbTargetPageProps {
   health: BridgeHealth | null;
@@ -197,13 +198,16 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
-            Active USB Target &amp; Bus Topology
-          </h1>
-          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-            Real-time USB-C / SecureROM signal path, BootROM register telemetry, and per-ECID session tracking.
-          </p>
+        <div className="flex items-start gap-3">
+          <GlassWorkbenchIcon name="usb-target" active size="md" className="mt-0.5" />
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
+              Active USB Target &amp; Bus Topology
+            </h1>
+            <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
+              Real-time USB-C / SecureROM signal path, BootROM register telemetry, and per-ECID session tracking.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { DeviceDbRecord, EcidLogMode } from '../types';
 import { formatBytes, formatDateShort } from '../data/dfuPorts';
+import { GlassWorkbenchIcon } from './GlassIcons';
 
 interface RepairLogbookViewProps {
   records: DeviceDbRecord[];
@@ -109,13 +110,16 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
-            ECID Sessions &amp; Repair Log Archive
-          </h1>
-          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-            Persistent ECID-to-Serial database with individual timestamped attempt logs, pass/fail verdicts, and decoded DFU faults.
-          </p>
+        <div className="flex items-start gap-3">
+          <GlassWorkbenchIcon name="ecid-sessions" active size="md" className="mt-0.5" />
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
+              ECID Sessions &amp; Repair Log Archive
+            </h1>
+            <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
+              Persistent ECID-to-Serial database with individual timestamped attempt logs, pass/fail verdicts, and decoded DFU faults.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

@@ -26,6 +26,7 @@ import type {
   WorkbenchSettings,
 } from '../types';
 import { formatBytes, formatDateShort } from '../data/dfuPorts';
+import { GlassWorkbenchIcon } from './GlassIcons';
 
 interface IpswManagerPageProps {
   activeDevice: ConnectedDevice | null;
@@ -166,13 +167,16 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
-            Autonomous IPSW Firmware Analyzer &amp; Cache
-          </h1>
-          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-            Automatically pulls local Finder &amp; Apple Configurator firmwares, checks authentic signed Apple servers, and downloads the exact latest build in the background when a device connects.
-          </p>
+        <div className="flex items-start gap-3">
+          <GlassWorkbenchIcon name="ipsw-manager" active size="md" className="mt-0.5" />
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
+              Autonomous IPSW Firmware Analyzer &amp; Cache
+            </h1>
+            <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
+              Automatically pulls local Finder &amp; Apple Configurator firmwares, checks authentic signed Apple servers, and downloads the exact latest build in the background when a device connects.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

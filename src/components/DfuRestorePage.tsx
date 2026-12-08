@@ -20,6 +20,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
+import { GlassWorkbenchIcon } from './GlassIcons';
 import type {
   BridgeHealth,
   ConnectedDevice,
@@ -425,13 +426,16 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
-            DFU, Recovery &amp; Firmware Restore
-          </h1>
-          <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-            Switch target boot states (DFU, Recovery, Restart), inspect live MacBook DFU hardware telemetry, and execute Revive or Erase &amp; Restore.
-          </p>
+        <div className="flex items-start gap-3">
+          <GlassWorkbenchIcon name="dfu-restore" active size="md" className="mt-0.5" />
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
+              DFU, Recovery &amp; Firmware Restore
+            </h1>
+            <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
+              Switch target boot states (DFU, Recovery, Restart), inspect live MacBook DFU hardware telemetry, and execute Revive or Erase &amp; Restore.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
