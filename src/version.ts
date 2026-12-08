@@ -1,4 +1,4 @@
 // Auto-synced by scripts/bump-version.mjs on every GitHub push.
 // Do not edit manually; update version.json or run `npm run version:bump`.
-export const APP_VERSION = '2.0.0';
-export const APP_BUILD = 200;
+export const APP_VERSION = '2.1.0';
+export const APP_BUILD = 210;
