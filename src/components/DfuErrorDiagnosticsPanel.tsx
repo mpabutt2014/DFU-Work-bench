@@ -231,7 +231,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
                 Interactive Bench Triage Checklist
               </div>
               <ul className="space-y-2">
-                {selected.actions.map((step, idx) => {
+                {(Array.isArray(selected.actions) ? selected.actions : []).map((step, idx) => {
                   const key = `${selected.code}-${idx}`;
                   const done = !!checkedSteps[key];
                   return (

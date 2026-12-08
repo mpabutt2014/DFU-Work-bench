@@ -137,8 +137,9 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
 
     let highestMatchedIndex = -1;
 
-    for (const rawLine of activeJob.logs) {
-      const parsed = extractLogTimestampAndBody(rawLine);
+    const safeLogs = Array.isArray(activeJob.logs) ? activeJob.logs : [];
+    for (const rawLine of safeLogs) {
+      const parsed = extractLogTimestampAndBody(String(rawLine ?? ''));
       // Match from most specific / latest stage down to earliest so combined lines attribute cleanly
       let matchedAny = false;
       for (let i = RESTORE_STAGES.length - 1; i >= 0; i -= 1) {
@@ -170,9 +171,10 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
     }
 
     // 2. Also incorporate current activeJob.stage string and overall progressPercent
+    const stageStr = String(activeJob.stage ?? '');
     let stageIndexFromName = -1;
     for (let i = RESTORE_STAGES.length - 1; i >= 0; i -= 1) {
-      if (RESTORE_STAGES[i].stagePattern.test(activeJob.stage)) {
+      if (RESTORE_STAGES[i].stagePattern.test(stageStr)) {
         stageIndexFromName = i;
         break;
       }

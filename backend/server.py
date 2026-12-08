@@ -1498,6 +1498,20 @@ def walk_usb_items(nodes: list[dict[str, Any]], out: list[dict[str, Any]]) -> No
 
 
 async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
+    # CRITICAL: Never run invasive USB queries (irecovery -q / cfgutil list / ideviceinfo)
+    # while cfgutil or idevicerestore is actively flashing a device — doing so steals the USB
+    # interface handle right at the ~52% DFU -> RestoreOS reboot handoff and stalls restores.
+    active_job = state.get("active_job")
+    if (
+        active_job
+        and active_job.get("status") == "running"
+        and active_job.get("mode") in ("revive", "restore")
+        and state.get("active_proc") is not None
+    ):
+        existing_devices = state.get("devices") or []
+        if existing_devices:
+            return existing_devices
+
     discovered: dict[str, dict[str, Any]] = {}
     now = utc_now_iso()
 
@@ -2510,7 +2524,11 @@ async def emit_job_log(
             state["active_job"]["toolUsed"] = tool_used
         if diagnosis is not None:
             state["active_job"]["diagnosis"] = diagnosis
-        state["active_job"]["logs"].append(f"[{payload['timestamp']}] {message}")
+        logs_buf = state["active_job"].setdefault("logs", [])
+        logs_buf.append(f"[{payload['timestamp']}] {message}")
+        # Cap in-memory job log ring buffer so job_snapshot never balloons WKWebView memory
+        if len(logs_buf) > 350:
+            del logs_buf[:-350]
     await hub.broadcast("logs", payload)
 
 
@@ -6102,21 +6120,30 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                limit=1024 * 1024,
             )
             state["active_proc"] = proc
             assert proc.stdout is not None
             current_stage = "Sending iBSS"
             current_pct = 18
 
-            while True:
-                raw_line = await proc.stdout.readline()
-                if not raw_line:
-                    break
-                text = raw_line.decode("utf-8", errors="replace").strip()
+            # Stream chunks split on BOTH \r and \n so cfgutil/idevicerestore progress bars
+            # (which often emit >64KB of \r-delimited updates around 50-55% without a \n)
+            # NEVER trigger asyncio LimitOverrunError or flood WKWebView with thousands of frames/sec.
+            stream_buf = bytearray()
+            last_progress_emit_ts = 0.0
+            last_emitted_pct = -1
+
+            async def _handle_output_line(raw_text: str) -> None:
+                nonlocal current_stage, current_pct, last_progress_emit_ts, last_emitted_pct
+                text = raw_text.strip()
                 if not text:
-                    continue
+                    return
+                if len(text) > 1200:
+                    text = text[:1200] + "…"
                 low = text.lower()
-                if "ibss" in low or "sending" in low and current_pct < 24:
+                prev_stage = current_stage
+                if "ibss" in low or ("sending" in low and current_pct < 24):
                     current_stage, current_pct = "Sending iBSS", max(current_pct, 24)
                 elif "ibec" in low or "apticket" in low or "tss" in low or "restoreos" in low:
                     current_stage, current_pct = "Sending iBEC", max(current_pct, 42)
@@ -6126,12 +6153,65 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     current_stage, current_pct = "Restoring Filesystem", max(current_pct, 78)
                 elif "verify" in low or "seal" in low or "unmount" in low:
                     current_stage, current_pct = "Verifying APFS Seal", max(current_pct, 92)
-                pct_match = re.search(r"(\d{1,3})\s*%", text)
+
+                pct_match = re.search(r"(\d{1,3})(?:\.\d+)?\s*%", text)
+                is_pure_progress_bar = bool(pct_match) and (
+                    "[=" in text
+                    or "====" in text
+                    or "...." in text
+                    or (len(text) < 90 and not any(k in low for k in ("error", "fail", "panic", "warn", "amrestore", "complete", "verdict")))
+                )
                 if pct_match:
                     parsed_pct = int(pct_match.group(1))
                     if 0 <= parsed_pct <= 99:
                         current_pct = max(current_pct, parsed_pct)
+
+                now_m = time.monotonic()
+                if (
+                    is_pure_progress_bar
+                    and current_stage == prev_stage
+                    and current_pct == last_emitted_pct
+                    and (now_m - last_progress_emit_ts) < 0.35
+                ):
+                    return
+                if is_pure_progress_bar:
+                    last_progress_emit_ts = now_m
+                    last_emitted_pct = current_pct
+
+                # Keep in-memory verdict buffer bounded while full log stays on disk
+                if len(captured_lines) > 4000:
+                    del captured_lines[:1000]
                 await _record_line(tool_used, text, current_stage, current_pct)
+
+            while True:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    if stream_buf:
+                        await _handle_output_line(stream_buf.decode("utf-8", errors="replace"))
+                        stream_buf.clear()
+                    break
+                stream_buf.extend(chunk)
+                # Flush on either \n or \r, or if a runaway line exceeds 8KB without delimiter
+                while True:
+                    nl_idx = stream_buf.find(b"\n")
+                    cr_idx = stream_buf.find(b"\r")
+                    if nl_idx == -1 and cr_idx == -1:
+                        if len(stream_buf) >= 8192:
+                            part = bytes(stream_buf[:4096])
+                            del stream_buf[:4096]
+                            await _handle_output_line(part.decode("utf-8", errors="replace"))
+                            continue
+                        break
+                    if nl_idx == -1:
+                        sep_idx = cr_idx
+                    elif cr_idx == -1:
+                        sep_idx = nl_idx
+                    else:
+                        sep_idx = min(nl_idx, cr_idx)
+                    raw_segment = bytes(stream_buf[:sep_idx])
+                    del stream_buf[: sep_idx + 1]
+                    if raw_segment:
+                        await _handle_output_line(raw_segment.decode("utf-8", errors="replace"))
 
             rc = await proc.wait()
             stop_console_tap.set()

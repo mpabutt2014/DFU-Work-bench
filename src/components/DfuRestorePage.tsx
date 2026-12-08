@@ -319,7 +319,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
         key: 'serial',
         label: 'Hardware Serial Number',
         value: activeDevice.serialNumber || 'Not read in DFU yet — click Edit to cache',
-        secondary: `Origin: ${activeDevice.serialSource.toUpperCase()} (persisted by ECID)`,
+        secondary: `Origin: ${String(activeDevice.serialSource || 'unknown').toUpperCase()} (persisted by ECID)`,
         source: 'ideviceinfo / ECID Local DB',
         copyable: Boolean(activeDevice.serialNumber),
         editableSerial: true,
@@ -488,7 +488,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                         : 'text-[var(--wb-text-muted)]'
                 }`}
               >
-                {activeDevice ? `${activeDevice.mode.toUpperCase()} MODE` : 'NO TARGET'}
+                {activeDevice ? `${String(activeDevice.mode || 'DFU').toUpperCase()} MODE` : 'NO TARGET'}
               </span>
             </div>
 
@@ -985,7 +985,8 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
           )}
 
           <div className="max-h-56 overflow-auto bg-[var(--wb-terminal)] p-4 font-mono text-[11px] leading-relaxed text-slate-200 space-y-1">
-            {activeJob.logs.map((line, i) => {
+            {(Array.isArray(activeJob.logs) ? activeJob.logs : []).map((rawLine, i) => {
+              const line = String(rawLine ?? '');
               const isErr = /error|fail|panic|amrestore/i.test(line) && !/0 errors|err=0/i.test(line);
               const isPass = /verdict:\s*passed|completed cleanly|restarted cleanly/i.test(line);
               return (
@@ -1038,7 +1039,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                   (activeJob.status === 'running' && pct >= st.thresholdPct + 15));
               const isFailedHere =
                 activeJob?.status === 'failed' &&
-                activeJob.diagnosis?.stage.toLowerCase().includes(st.id.slice(0, 3));
+                String(activeJob.diagnosis?.stage ?? '').toLowerCase().includes(st.id.slice(0, 3));
               const isActive =
                 activeJob?.status === 'running' &&
                 pct >= st.thresholdPct &&

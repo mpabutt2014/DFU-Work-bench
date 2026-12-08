@@ -659,6 +659,69 @@ export function App() {
       }
     });
 
+    // Coalesce rapid job_log and serial frames (100ms batch window) so high-throughput cfgutil/idevicerestore
+    // output during RestoreOS transfer (~50-55%) never overwhelms WKWebView memory or freezes React.
+    let pendingJobUpdate: {
+      jobId: string;
+      ecid?: string;
+      mode?: RestoreJobState['mode'];
+      stage?: string;
+      progressPercent?: number;
+      toolUsed?: string;
+      status: RestoreJobState['status'];
+      verdict?: RestoreJobState['verdict'];
+      attemptLogFile?: string;
+      failureReason?: string;
+      diagnosis?: DfuErrorDiagnosis | null;
+      updatedAt: string;
+      lines: string[];
+    } | null = null;
+    let jobFlushTimer: number | null = null;
+
+    const flushPendingJobUpdate = () => {
+      jobFlushTimer = null;
+      const batch = pendingJobUpdate;
+      pendingJobUpdate = null;
+      if (!batch || !alive) return;
+
+      setActiveJob((prev) => {
+        const sameJob = Boolean(prev && prev.jobId === batch.jobId);
+        const prevLogs = sameJob && Array.isArray(prev?.logs) ? prev.logs : [];
+        const mergedLogs = [...prevLogs, ...batch.lines].slice(-300);
+        const rawPct = batch.progressPercent ?? (sameJob ? prev?.progressPercent : 0) ?? 0;
+        const safePct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, Math.round(rawPct))) : 0;
+        return {
+          jobId: batch.jobId,
+          ecid: batch.ecid ?? prev?.ecid ?? '',
+          mode: batch.mode ?? prev?.mode ?? 'revive',
+          stage: batch.stage ?? prev?.stage ?? 'Running',
+          progressPercent: safePct,
+          toolUsed: batch.toolUsed ?? prev?.toolUsed ?? 'cfgutil',
+          status: batch.status,
+          verdict: batch.verdict ?? (sameJob ? prev?.verdict ?? null : null),
+          attemptLogFile: batch.attemptLogFile ?? (sameJob ? prev?.attemptLogFile ?? null : null),
+          failureReason: batch.failureReason ?? (sameJob ? prev?.failureReason ?? null : null),
+          diagnosis: batch.diagnosis !== undefined ? batch.diagnosis : sameJob ? prev?.diagnosis ?? null : null,
+          logs: mergedLogs,
+          updatedAt: batch.updatedAt,
+        };
+      });
+    };
+
+    let pendingSerialBatch: SerialLogFrame[] = [];
+    let serialFlushTimer: number | null = null;
+
+    const flushPendingSerial = () => {
+      serialFlushTimer = null;
+      if (!alive || pendingSerialBatch.length === 0) return;
+      const batch = pendingSerialBatch;
+      pendingSerialBatch = [];
+      setSerialFrames((prev) => {
+        const next = [...prev, ...batch];
+        return next.length > MAX_SERIAL_FRAMES ? next.slice(-MAX_SERIAL_FRAMES) : next;
+      });
+    };
+
     openSocket('/ws/logs', (msg) => {
       if (msg.type === 'info_pull_progress') {
         const pullId = String(msg.pullId ?? '');
@@ -677,9 +740,24 @@ export function App() {
         });
         return;
       }
-      if (msg.type === 'job_snapshot' && msg.job) {
-        const job = msg.job as RestoreJobState;
-        setActiveJob({ ...job, updatedAt: new Date().toISOString() });
+      if (msg.type === 'job_snapshot' && msg.job && typeof msg.job === 'object') {
+        const rawJob = msg.job as Partial<RestoreJobState>;
+        const rawPct = Number(rawJob.progressPercent ?? 0);
+        setActiveJob({
+          jobId: String(rawJob.jobId ?? 'job'),
+          ecid: String(rawJob.ecid ?? ''),
+          mode: (rawJob.mode as RestoreJobState['mode']) ?? 'revive',
+          stage: String(rawJob.stage ?? 'Running'),
+          progressPercent: Number.isFinite(rawPct) ? Math.min(100, Math.max(0, Math.round(rawPct))) : 0,
+          toolUsed: String(rawJob.toolUsed ?? 'cfgutil'),
+          status: (rawJob.status as RestoreJobState['status']) ?? 'running',
+          verdict: rawJob.verdict ?? null,
+          attemptLogFile: rawJob.attemptLogFile ?? null,
+          failureReason: rawJob.failureReason ?? null,
+          diagnosis: rawJob.diagnosis ?? null,
+          logs: Array.isArray(rawJob.logs) ? rawJob.logs.map((l) => String(l)).slice(-300) : [],
+          updatedAt: new Date().toISOString(),
+        });
         return;
       }
       if (msg.type === 'job_log') {
@@ -694,27 +772,45 @@ export function App() {
           typeof msg.failureReason === 'string' ? msg.failureReason : undefined;
         const diagnosis = (msg.diagnosis as DfuErrorDiagnosis | null | undefined) ?? undefined;
 
-        setActiveJob((prev) => {
-          const sameJob = prev && prev.jobId === jobId;
-          const prevLogs = sameJob ? prev.logs : [];
-          return {
+        if (!pendingJobUpdate || pendingJobUpdate.jobId !== jobId) {
+          pendingJobUpdate = {
             jobId,
-            ecid: String(msg.ecid ?? prev?.ecid ?? ''),
-            mode: (msg.mode as RestoreJobState['mode']) ?? prev?.mode ?? 'revive',
-            stage: String(msg.stage ?? prev?.stage ?? 'Running'),
-            progressPercent: Number(msg.progressPercent ?? prev?.progressPercent ?? 0),
-            toolUsed: String(msg.toolUsed ?? prev?.toolUsed ?? 'cfgutil'),
+            ecid: msg.ecid ? String(msg.ecid) : undefined,
+            mode: (msg.mode as RestoreJobState['mode']) ?? undefined,
+            stage: msg.stage ? String(msg.stage) : undefined,
+            progressPercent: msg.progressPercent !== undefined ? Number(msg.progressPercent) : undefined,
+            toolUsed: msg.toolUsed ? String(msg.toolUsed) : undefined,
             status,
-            verdict: verdict ?? (sameJob ? prev.verdict : null),
-            attemptLogFile: attemptLogFile ?? (sameJob ? prev.attemptLogFile : null),
-            failureReason: failureReason ?? (sameJob ? prev.failureReason : null),
-            diagnosis: diagnosis !== undefined ? diagnosis : sameJob ? prev.diagnosis : null,
-            logs: [...prevLogs.slice(-300), line],
+            verdict,
+            attemptLogFile,
+            failureReason,
+            diagnosis,
             updatedAt: ts,
+            lines: [line],
           };
-        });
+        } else {
+          if (msg.ecid) pendingJobUpdate.ecid = String(msg.ecid);
+          if (msg.mode) pendingJobUpdate.mode = msg.mode as RestoreJobState['mode'];
+          if (msg.stage) pendingJobUpdate.stage = String(msg.stage);
+          if (msg.progressPercent !== undefined) pendingJobUpdate.progressPercent = Number(msg.progressPercent);
+          if (msg.toolUsed) pendingJobUpdate.toolUsed = String(msg.toolUsed);
+          pendingJobUpdate.status = status;
+          if (verdict !== undefined) pendingJobUpdate.verdict = verdict;
+          if (attemptLogFile !== undefined) pendingJobUpdate.attemptLogFile = attemptLogFile;
+          if (failureReason !== undefined) pendingJobUpdate.failureReason = failureReason;
+          if (diagnosis !== undefined) pendingJobUpdate.diagnosis = diagnosis;
+          pendingJobUpdate.updatedAt = ts;
+          pendingJobUpdate.lines.push(line);
+          if (pendingJobUpdate.lines.length > 300) {
+            pendingJobUpdate.lines = pendingJobUpdate.lines.slice(-300);
+          }
+        }
 
         if (status === 'completed' || status === 'failed') {
+          if (jobFlushTimer !== null) {
+            window.clearTimeout(jobFlushTimer);
+          }
+          flushPendingJobUpdate();
           void fetchDbRecords();
           void fetchDevices();
           void fetchIpswStatus(undefined, false);
@@ -723,31 +819,38 @@ export function App() {
           } else if (verdict === 'failed') {
             showToast('error', `VERDICT: FAILED — ${failureReason || String(msg.message ?? 'Operation failed.')}`);
           }
+        } else if (jobFlushTimer === null) {
+          jobFlushTimer = window.setTimeout(flushPendingJobUpdate, 100);
         }
       }
     });
 
     openSocket('/ws/serial', (msg) => {
-      if (msg.type === 'serial_line') {
+      if (msg.type === 'serial_line' || msg.type === 'serial_frame') {
         const frame: SerialLogFrame = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: String(msg.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`),
           timestamp: String(msg.timestamp ?? new Date().toISOString()),
           source: (msg.source as SerialLogFrame['source']) ?? 'uart',
           line: String(msg.line ?? ''),
           severity: (msg.severity as SerialLogFrame['severity']) ?? 'info',
-          matchedTags: (msg.matchedTags as string[]) ?? [],
+          matchedTags: Array.isArray(msg.matchedTags) ? (msg.matchedTags as string[]) : [],
           activeLogFile: (msg.activeLogFile as string | null) ?? null,
         };
         if (frame.activeLogFile) setActiveLogFile(frame.activeLogFile);
-        setSerialFrames((prev) => {
-          const next = [...prev, frame];
-          return next.length > MAX_SERIAL_FRAMES ? next.slice(-MAX_SERIAL_FRAMES) : next;
-        });
+        pendingSerialBatch.push(frame);
+        if (pendingSerialBatch.length > MAX_SERIAL_FRAMES) {
+          pendingSerialBatch = pendingSerialBatch.slice(-MAX_SERIAL_FRAMES);
+        }
+        if (serialFlushTimer === null) {
+          serialFlushTimer = window.setTimeout(flushPendingSerial, 120);
+        }
       }
     });
 
     return () => {
       alive = false;
+      if (jobFlushTimer !== null) window.clearTimeout(jobFlushTimer);
+      if (serialFlushTimer !== null) window.clearTimeout(serialFlushTimer);
       sockets.forEach((s) => s.close());
     };
   }, [bridgeOnline, probeBridge, fetchDbRecords, fetchDevices, fetchIpswStatus, showToast]);

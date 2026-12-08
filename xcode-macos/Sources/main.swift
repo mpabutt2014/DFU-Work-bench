@@ -374,6 +374,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
+    // Auto-recover if macOS ever terminates the WKWebView renderer process under memory pressure
+    // (e.g. during a long DFU restore) — reloads immediately and re-attaches to the live backend job.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self = self else { return }
+            self.webView.load(URLRequest(url: self.appURL))
+        }
+    }
+
     // Keep ALL navigation strictly inside the app window — never launch Safari or Chrome
     func webView(
         _ webView: WKWebView,
