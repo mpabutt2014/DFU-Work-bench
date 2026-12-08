@@ -1,5 +1,5 @@
 import React, { useId, useState } from 'react';
-import appGlassLogoSrc from '../assets/images/appledfu_glass_logo_1796732736115.jpg';
+import { APP_GLASS_LOGO_DATA_URI } from '../assets/appGlassLogoData';
 
 export type GlassIconName =
   | 'usb-target'
@@ -28,7 +28,7 @@ const LOGO_SIZE_CLASSES: Record<NonNullable<AppGlassLogoProps['size']>, string> 
 
 /**
  * Brand-new Liquid Glass AppleDFU Workbench App Logo.
- * Uses the high-resolution generated optical glass icon with a zero-broken-image refractive SVG fallback.
+ * Uses the embedded high-resolution optical glass icon with a zero-broken-image refractive SVG fallback.
  */
 export const AppGlassLogo: React.FC<AppGlassLogoProps> = ({ size = 'md', className = '' }) => {
   const [imgFailed, setImgFailed] = useState(false);
@@ -41,7 +41,7 @@ export const AppGlassLogo: React.FC<AppGlassLogoProps> = ({ size = 'md', classNa
     >
       {!imgFailed ? (
         <img
-          src={appGlassLogoSrc}
+          src={APP_GLASS_LOGO_DATA_URI}
           alt="AppleDFU Workbench Liquid Glass Logo"
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
