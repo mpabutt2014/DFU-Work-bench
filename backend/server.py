@@ -12,6 +12,7 @@ Includes:
 from __future__ import annotations
 
 import asyncio
+import getpass
 import glob
 import hashlib
 import json
@@ -19,6 +20,7 @@ import os
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -58,6 +60,10 @@ IPSW_META_FILE = IPSW_CACHE_DIR / ".cache_index.json"
 SERIAL_LOGS_DIR = DATA_DIR / "serial_logs"
 VERSION_FILE = ROOT_DIR / "version.json"
 BOOTSTRAP_SCRIPT = Path(__file__).resolve().parent / "bootstrap_runtime.sh"
+PRIVILEGED_MACVDM_DIR = Path("/usr/local/libexec/appledfu")
+PRIVILEGED_MACVDM_BIN = PRIVILEGED_MACVDM_DIR / "macvdmtool"
+SUDOERS_RULE_PATH = Path("/etc/sudoers.d/appledfu-workbench")
+USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 
 
 def _load_app_version() -> str:
@@ -1200,6 +1206,15 @@ async def run_macvdmtool(
         cmd_args = ["reboot"]
     else:
         return 1, "", "Unsupported macvdmtool subcommand."
+
+    # 1. Prefer the one-time permanently authorized root-owned macvdmtool (ZERO password prompts)
+    if IS_MACOS and PRIVILEGED_MACVDM_BIN.is_file() and SUDOERS_RULE_PATH.exists():
+        rc_sudo, out_sudo, err_sudo = await run_cmd(
+            ["/usr/bin/sudo", "-n", str(PRIVILEGED_MACVDM_BIN), *cmd_args],
+            timeout=15.0,
+        )
+        if rc_sudo == 0 or "password is required" not in (err_sudo + out_sudo).lower():
+            return rc_sudo, out_sudo, err_sudo
 
     rc, out, err = await run_cmd([binary, *cmd_args], timeout=15.0)
     if rc == 0 or not use_elevation or not IS_MACOS:
@@ -2755,6 +2770,396 @@ async def download_github_dmg_in_app(req: DmgDownloadRequest) -> dict[str, Any]:
         "savedPath": str(target_path),
         "sizeBytes": total_bytes,
         "opened": opened,
+    }
+
+
+# ------------------------------------------------------------------------------
+# Consolidated One-Time macOS Permission Diagnostics & Permanent Authorization
+# ------------------------------------------------------------------------------
+SETTINGS_PANE_URLS: dict[str, str] = {
+    "full_disk_access": "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+    "usb_accessories": "x-apple.systempreferences:com.apple.preference.security?Privacy",
+    "privacy_root": "x-apple.systempreferences:com.apple.preference.security?Privacy",
+}
+
+
+class OpenSettingsRequest(BaseModel):
+    pane: Literal["full_disk_access", "usb_accessories", "privacy_root"] = "full_disk_access"
+
+
+def _check_full_disk_access() -> tuple[bool, str]:
+    if not IS_MACOS:
+        return True, "Simulated Lab mode (Full Disk Access applies to macOS hosts)."
+    probe_dirs = [
+        HOME_DIR / "Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware",
+        HOME_DIR / "Library/Containers/com.apple.configurator.ui/Data/Library/Caches/Firmware",
+        HOME_DIR / "Library/Application Support/com.apple.TCC",
+    ]
+    saw_existing = False
+    for p in probe_dirs:
+        if not p.exists():
+            continue
+        saw_existing = True
+        try:
+            os.listdir(p)
+            return True, f"Readable: {p.name}"
+        except PermissionError:
+            return False, f"macOS privacy protection blocked reading {p}. Enable Full Disk Access once in System Settings."
+        except OSError:
+            continue
+    if not saw_existing:
+        return True, "No restricted Apple Configurator cache folders present yet."
+    return False, "Enable Full Disk Access once in macOS System Settings to scan Apple Configurator firmware caches."
+
+
+async def _check_vdm_permanent_auth() -> tuple[str, str]:
+    if not IS_MACOS:
+        return "granted", "Simulated Lab mode (AppleHPM USB-C VDM runs on Apple Silicon macOS)."
+    if platform.machine().lower() != "arm64":
+        return "not_applicable", "Intel Host Mac detected — AppleHPM USB-C VDM is Apple Silicon only (use keyboard DFU sequence)."
+
+    src_bin = resolve_tool_binary("macvdmtool")
+    if not src_bin and not PRIVILEGED_MACVDM_BIN.is_file():
+        return "missing_tool", "macvdmtool is not built yet — Grant All Permissions will compile and permanently authorize it automatically."
+
+    if PRIVILEGED_MACVDM_BIN.is_file() and SUDOERS_RULE_PATH.exists():
+        try:
+            st = PRIVILEGED_MACVDM_BIN.stat()
+            if st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+                rc, _, _ = await run_cmd(
+                    ["/usr/bin/sudo", "-n", "-l", str(PRIVILEGED_MACVDM_BIN), "dfu"],
+                    timeout=3.0,
+                )
+                if rc == 0:
+                    return (
+                        "granted",
+                        "Permanent passwordless authorization active for DFU, Reboot, and Serial VDM signals (zero future password prompts).",
+                    )
+        except OSError:
+            pass
+
+    return (
+        "needs_approval",
+        "One-time Mac administrator authorization required so DFU, Reboot, and Serial USB-C signals run silently forever without re-prompting.",
+    )
+
+
+async def diagnose_all_permissions() -> dict[str, Any]:
+    tools_map = _current_tools_map()
+    items: list[dict[str, Any]] = []
+
+    # 1. Permanent USB-C DFU / VDM / Reboot Root Authorization
+    vdm_status, vdm_detail = await _check_vdm_permanent_auth()
+    items.append(
+        {
+            "id": "vdm_root_auth",
+            "title": "USB-C DFU, Reboot & Serial Signal Authorization",
+            "scope": "Enter DFU Mode, Restart Target, USB-C Serial Trigger (macvdmtool)",
+            "required": IS_MACOS and platform.machine().lower() == "arm64",
+            "status": vdm_status,
+            "canAutoGrant": True,
+            "settingsPane": None,
+            "detail": vdm_detail,
+        }
+    )
+
+    # 2. USB Bus, DFU & Recovery Mode Probing
+    if IS_MACOS:
+        rc_usb, _, err_usb = await run_cmd(["/usr/sbin/system_profiler", "SPUSBDataType", "-json"], timeout=4.0)
+        has_dfu_tool = any(
+            tools_map.get(k) for k in ("cfgutil", "irecovery", "idevicerestore", "ideviceinfo")
+        )
+        if rc_usb == 0 and has_dfu_tool:
+            usb_status = "granted"
+            usb_detail = "USB bus enumeration and Apple DFU/Recovery tools (cfgutil / irecovery / libimobiledevice) are ready."
+        elif rc_usb != 0:
+            usb_status = "needs_approval"
+            usb_detail = f"USB bus query returned error ({err_usb.strip() or rc_usb}). Ensure USB accessories are allowed in macOS Privacy & Security."
+        else:
+            usb_status = "missing_tool"
+            usb_detail = "Apple DFU/Recovery CLI tools (libirecovery / libimobiledevice) are missing — Grant All Permissions will install them inside the app."
+    else:
+        usb_status = "granted"
+        usb_detail = "Simulated Lab mode active (USB bus & DFU/Recovery probes ready)."
+
+    items.append(
+        {
+            "id": "usb_dfu_recovery",
+            "title": "USB Bus, Recovery Mode & Firmware Restore Tools",
+            "scope": "Live USB Detection, Info Puller, Enter Recovery, Revive & Restore",
+            "required": True,
+            "status": usb_status,
+            "canAutoGrant": True,
+            "settingsPane": "usb_accessories" if usb_status == "needs_approval" else None,
+            "detail": usb_detail,
+        }
+    )
+
+    # 3. USB-C Serial Debug Console (/dev/cu.* & pyserial)
+    serial_ports = detect_serial_ports()
+    if tools_map.get("pyserial"):
+        serial_status = "granted"
+        serial_detail = (
+            f"pyserial ready; detected {len(serial_ports)} serial endpoint(s) ({', '.join(serial_ports[:2])})."
+            if serial_ports
+            else "pyserial ready; waiting for USB-C debug cable (/dev/cu.debug-console)."
+        )
+    else:
+        serial_status = "missing_tool"
+        serial_detail = "pyserial module missing from embedded runtime — will be verified automatically."
+
+    items.append(
+        {
+            "id": "serial_uart",
+            "title": "USB-C Serial UART Debug Console Access",
+            "scope": "115200-baud UART Boot Logs & Serial Info Puller (/dev/cu.*)",
+            "required": True,
+            "status": serial_status,
+            "canAutoGrant": True,
+            "settingsPane": None,
+            "detail": serial_detail,
+        }
+    )
+
+    # 4. Local App Support Storage, Downloads & External Drives
+    storage_ok = True
+    storage_notes: list[str] = []
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        probe_file = DATA_DIR / ".perm_probe"
+        probe_file.write_text("ok", encoding="utf-8")
+        probe_file.unlink(missing_ok=True)
+        storage_notes.append("App Support writable")
+    except OSError as exc:
+        storage_ok = False
+        storage_notes.append(f"App Support error: {exc}")
+
+    try:
+        downloads_dir = HOME_DIR / "Downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        os.listdir(downloads_dir)
+        storage_notes.append("Downloads accessible")
+    except OSError:
+        storage_ok = False
+        storage_notes.append("Downloads folder requires macOS approval")
+
+    items.append(
+        {
+            "id": "app_storage_downloads",
+            "title": "App Storage, ECID Database & Downloads Access",
+            "scope": "Persistent ECID Repair Logs, IPSW Cache & In-App .dmg Updates",
+            "required": True,
+            "status": "granted" if storage_ok else "needs_approval",
+            "canAutoGrant": True,
+            "settingsPane": None,
+            "detail": " · ".join(storage_notes),
+        }
+    )
+
+    # 5. Helper Binary Executability & Quarantine Clearance
+    quarantined: list[str] = []
+    if IS_MACOS and TOOLS_DIR.is_dir():
+        for bin_path in TOOLS_DIR.iterdir():
+            if not bin_path.is_file():
+                continue
+            rc_x, out_x, _ = await run_cmd(["/usr/bin/xattr", "-p", "com.apple.quarantine", str(bin_path)], timeout=2.0)
+            if rc_x == 0 and out_x.strip():
+                quarantined.append(bin_path.name)
+
+    items.append(
+        {
+            "id": "helper_tools_quarantine",
+            "title": "Helper Binary Execution & Gatekeeper Clearance",
+            "scope": "Allows bundled DFU/USB/Serial binaries to run silently inside the app",
+            "required": True,
+            "status": "needs_approval" if quarantined else "granted",
+            "canAutoGrant": True,
+            "settingsPane": None,
+            "detail": (
+                f"Quarantine flag detected on: {', '.join(quarantined)}"
+                if quarantined
+                else "All bundled helper binaries are executable and cleared for silent launch."
+            ),
+        }
+    )
+
+    # 6. Full Disk Access (Apple Configurator / Finder IPSW Caches)
+    fda_ok, fda_detail = _check_full_disk_access()
+    items.append(
+        {
+            "id": "full_disk_access",
+            "title": "Full Disk Access (Apple Configurator & Finder Firmware Caches)",
+            "scope": "Auto-pulls cached IPSWs from Apple Configurator without re-downloading",
+            "required": False,
+            "status": "granted" if fda_ok else "needs_settings_toggle",
+            "canAutoGrant": False,
+            "settingsPane": "full_disk_access" if not fda_ok else None,
+            "detail": fda_detail,
+        }
+    )
+
+    required_ready = all(
+        item["status"] in ("granted", "not_applicable") for item in items if item["required"]
+    )
+    all_ready = all(item["status"] in ("granted", "not_applicable") for item in items)
+
+    return {
+        "platform": platform.system(),
+        "arch": platform.machine(),
+        "isMacOS": IS_MACOS,
+        "requiredReady": required_ready,
+        "allReady": all_ready,
+        "needsSetupGate": not required_ready,
+        "permanentVdmActive": vdm_status in ("granted", "not_applicable"),
+        "items": items,
+        "timestamp": utc_now_iso(),
+    }
+
+
+@app.get("/api/permissions/diagnose")
+async def api_diagnose_permissions() -> dict[str, Any]:
+    return await diagnose_all_permissions()
+
+
+@app.post("/api/permissions/open-settings")
+async def api_open_macos_settings(req: OpenSettingsRequest) -> dict[str, Any]:
+    url = SETTINGS_PANE_URLS.get(req.pane)
+    if not url:
+        raise HTTPException(status_code=400, detail="Unsupported System Settings pane.")
+    if IS_MACOS:
+        try:
+            subprocess.Popen(["/usr/bin/open", url])
+            return {"ok": True, "opened": True, "pane": req.pane}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not open System Settings: {exc}")
+    return {"ok": True, "opened": False, "pane": req.pane}
+
+
+@app.post("/api/permissions/grant-all")
+async def api_grant_all_permissions() -> dict[str, Any]:
+    logs: list[str] = []
+
+    if not IS_MACOS:
+        report = await diagnose_all_permissions()
+        return {
+            "ok": True,
+            "logs": ["Simulated Lab mode: all virtual hardware permissions are active."],
+            "report": report,
+        }
+
+    # 1. Ensure embedded helper tools (libirecovery, libimobiledevice, macvdmtool, cfgutil) are present
+    tools_now = _current_tools_map()
+    needs_tools = (
+        (platform.machine().lower() == "arm64" and not tools_now.get("macvdmtool") and not PRIVILEGED_MACVDM_BIN.is_file())
+        or not (tools_now.get("irecovery") or tools_now.get("cfgutil"))
+    )
+    if needs_tools and BOOTSTRAP_SCRIPT.is_file():
+        logs.append("Installing missing macOS USB/DFU helper tools inside app...")
+        env = os.environ.copy()
+        env["APPLEDFU_DATA_DIR"] = str(DATA_DIR)
+        env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '/usr/bin:/bin')}"
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/bash",
+            str(BOOTSTRAP_SCRIPT),
+            "--tools-only",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env,
+        )
+        out_b, _ = await proc.communicate()
+        for line in out_b.decode("utf-8", errors="replace").splitlines()[-8:]:
+            if line.strip():
+                logs.append(line.strip())
+
+    # 2. Trigger one-time macOS folder approvals (Downloads & Removable Volumes) in the same pass
+    for folder in (HOME_DIR / "Downloads", Path("/Volumes")):
+        try:
+            if folder.exists():
+                os.listdir(folder)
+        except OSError:
+            pass
+
+    # 3. Single consolidated macOS Administrator Authorization to install root-owned macvdmtool +
+    #    locked-down /etc/sudoers.d/appledfu-workbench rule + quarantine clearance (never prompts again)
+    username = getpass.getuser()
+    if not USERNAME_RE.match(username):
+        raise HTTPException(status_code=400, detail="Unsupported macOS username format for sudoers rule.")
+
+    macvdm_src = resolve_tool_binary("macvdmtool")
+    if not macvdm_src and PRIVILEGED_MACVDM_BIN.is_file():
+        macvdm_src = str(PRIVILEGED_MACVDM_BIN)
+
+    vdm_status_now, _ = await _check_vdm_permanent_auth()
+    needs_admin_setup = vdm_status_now != "granted"
+
+    if needs_admin_setup:
+        setup_lines = [
+            "#!/bin/bash",
+            "set -euo pipefail",
+        ]
+        if TOOLS_DIR.is_dir():
+            setup_lines.append(f"/usr/bin/xattr -dr com.apple.quarantine {shlex.quote(str(TOOLS_DIR))} 2>/dev/null || true")
+            setup_lines.append(f"/bin/chmod -R a+rX {shlex.quote(str(TOOLS_DIR))} 2>/dev/null || true")
+
+        if macvdm_src and Path(macvdm_src).is_file():
+            safe_src = str(Path(macvdm_src).resolve())
+            setup_lines.extend(
+                [
+                    f"/bin/mkdir -p {shlex.quote(str(PRIVILEGED_MACVDM_DIR))}",
+                    f"/bin/cp -f {shlex.quote(safe_src)} {shlex.quote(str(PRIVILEGED_MACVDM_BIN))}",
+                    f"/usr/sbin/chown root:wheel {shlex.quote(str(PRIVILEGED_MACVDM_BIN))}",
+                    f"/bin/chmod 0755 {shlex.quote(str(PRIVILEGED_MACVDM_BIN))}",
+                    f"/usr/bin/xattr -d com.apple.quarantine {shlex.quote(str(PRIVILEGED_MACVDM_BIN))} 2>/dev/null || true",
+                    f"cat <<'EOF' > {shlex.quote(str(SUDOERS_RULE_PATH))}.tmp",
+                    (
+                        f"{username} ALL=(root) NOPASSWD: "
+                        f"{PRIVILEGED_MACVDM_BIN} dfu, "
+                        f"{PRIVILEGED_MACVDM_BIN} reboot, "
+                        f"{PRIVILEGED_MACVDM_BIN} serial, "
+                        f"{PRIVILEGED_MACVDM_BIN} reboot serial"
+                    ),
+                    "EOF",
+                    f"/usr/sbin/visudo -cf {shlex.quote(str(SUDOERS_RULE_PATH))}.tmp",
+                    f"/usr/sbin/chown root:wheel {shlex.quote(str(SUDOERS_RULE_PATH))}.tmp",
+                    f"/bin/chmod 0440 {shlex.quote(str(SUDOERS_RULE_PATH))}.tmp",
+                    f"/bin/mv -f {shlex.quote(str(SUDOERS_RULE_PATH))}.tmp {shlex.quote(str(SUDOERS_RULE_PATH))}",
+                ]
+            )
+
+        tmp_script_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile("w", prefix="appledfu_perm_", suffix=".sh", delete=False) as tf:
+                tf.write("\n".join(setup_lines) + "\n")
+                tmp_script_path = Path(tf.name)
+            os.chmod(tmp_script_path, 0o700)
+
+            applescript = (
+                "on run argv\n"
+                '  do shell script "/bin/bash " & (quoted form of item 1 of argv) with administrator privileges\n'
+                "end run"
+            )
+            logs.append("Requesting single one-time macOS administrator authorization...")
+            rc, out, err = await run_cmd(
+                ["/usr/bin/osascript", "-e", applescript, "--", str(tmp_script_path)],
+                timeout=90.0,
+            )
+            if rc != 0:
+                reason = (err or out).strip() or f"Authorization exited with code {rc}."
+                logs.append(f"Authorization cancelled or failed: {reason}")
+                report = await diagnose_all_permissions()
+                return {"ok": False, "error": reason, "logs": logs, "report": report}
+            logs.append("Permanent least-privilege DFU/Reboot/Serial authorization installed cleanly.")
+        finally:
+            if tmp_script_path is not None:
+                tmp_script_path.unlink(missing_ok=True)
+    else:
+        logs.append("Permanent DFU/Reboot/Serial authorization is already active.")
+
+    report = await diagnose_all_permissions()
+    return {
+        "ok": bool(report["requiredReady"]),
+        "logs": logs,
+        "report": report,
     }
 
 

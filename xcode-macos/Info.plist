@@ -26,6 +26,16 @@
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>AppleDFU Workbench needs one-time permission to authorize USB-C DFU and Serial hardware signals so it does not prompt you again.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>AppleDFU Workbench communicates privately with its built-in USB, DFU, and Serial hardware engine on this Mac.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>AppleDFU Workbench saves downloaded macOS firmware updates and diagnostic logs to your Downloads folder.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>AppleDFU Workbench can scan and save IPSW firmware files and ECID repair logs in your Documents folder.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>AppleDFU Workbench can scan external USB drives for offline Apple IPSW firmware archives.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

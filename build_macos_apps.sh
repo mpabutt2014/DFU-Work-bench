@@ -320,8 +320,12 @@ if [[ "${BUILD_XCODE}" -eq 1 ]]; then
     done
   fi
 
-  # Ad-hoc sign so macOS Gatekeeper lets it run locally without a paid Apple Developer account
-  codesign --force --deep --sign - "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true
+  # Ad-hoc sign with macOS USB, Serial UART, and AppleEvents entitlements so permissions work seamlessly
+  if [[ -f "${ROOT_DIR}/xcode-macos/AppleDFUWorkbench.entitlements" ]]; then
+    codesign --force --deep --entitlements "${ROOT_DIR}/xcode-macos/AppleDFUWorkbench.entitlements" --sign - "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true
+  else
+    codesign --force --deep --sign - "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true
+  fi
 
   XCODE_DMG_FINAL="${OUT_DIR}/AppleDFU-Workbench-Xcode-v${APP_VERSION}.dmg"
   log_info "Packaging Xcode installer DMG..."

@@ -11,6 +11,7 @@ import {
   Package,
   RefreshCw,
   SearchCheck,
+  ShieldCheck,
   Sun,
   Terminal,
   Usb,
@@ -28,6 +29,7 @@ import type {
   InfoPullProbeKey,
   InfoPullStageResult,
   IpswStatusResponse,
+  PermissionDiagnosticReport,
   RestoreJobState,
   SavedSerialLogFile,
   SerialBaudRate,
@@ -54,6 +56,7 @@ import { RepairLogbookView } from './components/RepairLogbookView';
 import { DfuPortGuideView } from './components/DfuPortGuideView';
 import { EraseConfirmModal } from './components/EraseConfirmModal';
 import { APP_VERSION, AppUpdateModal } from './components/AppUpdateModal';
+import { PermissionGateModal } from './components/PermissionGateModal';
 
 const CONFIGURED_BRIDGE_URL = (import.meta.env.VITE_BRIDGE_URL as string | undefined)?.trim();
 
@@ -171,6 +174,15 @@ export function App() {
   const [useElevation, setUseElevation] = useState(false);
   const [activeJob, setActiveJob] = useState<RestoreJobState | null>(null);
   const [eraseModalOpen, setEraseModalOpen] = useState(false);
+
+  const [permReport, setPermReport] = useState<PermissionDiagnosticReport | null>(null);
+  const [permModalOpen, setPermModalOpen] = useState(false);
+  const [permBlocking, setPermBlocking] = useState(false);
+  const [permChecking, setPermChecking] = useState(false);
+  const [permGranting, setPermGranting] = useState(false);
+  const [permGrantLogs, setPermGrantLogs] = useState<string[]>([]);
+  const [permError, setPermError] = useState<string | null>(null);
+  const permCheckedOnBootRef = useRef(false);
 
   const [serialFrames, setSerialFrames] = useState<SerialLogFrame[]>([]);
   const [serialActive, setSerialActive] = useState(false);
@@ -435,6 +447,84 @@ export function App() {
     return () => window.clearInterval(interval);
   }, [bridgeOnline, probeBridge]);
 
+  const fetchPermissions = useCallback(
+    async (autoGateIfNeeded = false) => {
+      if (!bridgeOnline) return;
+      setPermChecking(true);
+      try {
+        const res = await fetch(`${API_BASE}/api/permissions/diagnose`);
+        if (!res.ok) return;
+        const data = (await res.json()) as PermissionDiagnosticReport;
+        setPermReport(data);
+        setPermError(null);
+        if (autoGateIfNeeded && data.needsSetupGate) {
+          setPermBlocking(true);
+          setPermModalOpen(true);
+        }
+      } catch {
+        // Ignore transient permission check error
+      } finally {
+        setPermChecking(false);
+      }
+    },
+    [bridgeOnline]
+  );
+
+  const handleGrantAllPermissions = useCallback(async () => {
+    setPermGranting(true);
+    setPermError(null);
+    setPermGrantLogs(['Starting one-time consolidated macOS permission setup...']);
+    try {
+      const res = await fetch(`${API_BASE}/api/permissions/grant-all`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        detail?: string;
+        logs?: string[];
+        report?: PermissionDiagnosticReport;
+      };
+      if (data.logs && data.logs.length > 0) {
+        setPermGrantLogs(data.logs);
+      }
+      if (data.report) {
+        setPermReport(data.report);
+      }
+      if (!res.ok || data.ok === false) {
+        setPermError(data.error || data.detail || 'One or more permissions still require approval.');
+      } else {
+        setPermBlocking(false);
+        showToast(
+          'success',
+          'All required macOS DFU, Recovery, and Serial permissions are permanently authorized.'
+        );
+        void probeBridge();
+      }
+    } catch (err) {
+      setPermError(
+        err instanceof Error ? err.message : 'Failed to run one-time permission setup.'
+      );
+    } finally {
+      setPermGranting(false);
+    }
+  }, [probeBridge, showToast]);
+
+  const handleOpenPermissionSettings = useCallback(
+    async (pane: 'full_disk_access' | 'usb_accessories' | 'privacy_root') => {
+      try {
+        await fetch(`${API_BASE}/api/permissions/open-settings`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pane }),
+        });
+      } catch {
+        // Ignore
+      }
+    },
+    []
+  );
+
   // Initial live data load once bridge connects
   useEffect(() => {
     if (!bridgeOnline) return;
@@ -442,6 +532,10 @@ export function App() {
     void fetchDbRecords();
     void fetchIpswStatus(undefined, false);
     void fetchSerialPortsAndLogs();
+    if (!permCheckedOnBootRef.current) {
+      permCheckedOnBootRef.current = true;
+      void fetchPermissions(true);
+    }
 
     if (!autoScanTriggeredRef.current) {
       autoScanTriggeredRef.current = true;
@@ -1901,6 +1995,43 @@ export function App() {
             </div>
           </div>
 
+          {/* One-Time macOS Permissions Status */}
+          {bridgeOnline && (
+            <button
+              type="button"
+              onClick={() => {
+                setPermBlocking(false);
+                setPermModalOpen(true);
+                void fetchPermissions(false);
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] transition-colors"
+            >
+              <span className="inline-flex items-center gap-2 truncate">
+                <ShieldCheck
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    permReport?.requiredReady !== false
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                />
+                <span className="truncate">macOS Permissions</span>
+              </span>
+              <span
+                className={`font-mono text-[10px] font-semibold shrink-0 ${
+                  permReport?.requiredReady !== false
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {permReport
+                  ? permReport.requiredReady
+                    ? 'READY'
+                    : 'SETUP'
+                  : '...'}
+              </span>
+            </button>
+          )}
+
           {/* App Updates & Built-In Helper Tools */}
           <button
             type="button"
@@ -2327,7 +2458,27 @@ export function App() {
         apiBase={API_BASE}
         bridgeOnline={bridgeOnline}
         isDesktopApp={IS_DESKTOP_APP}
-        onToolsUpdated={() => void probeBridge()}
+        onToolsUpdated={() => {
+          void probeBridge();
+          void fetchPermissions(false);
+        }}
+      />
+
+      <PermissionGateModal
+        open={permModalOpen}
+        blocking={permBlocking}
+        report={permReport}
+        isChecking={permChecking}
+        isGranting={permGranting}
+        grantLogs={permGrantLogs}
+        errorMessage={permError}
+        onGrantAll={handleGrantAllPermissions}
+        onRecheck={() => fetchPermissions(false)}
+        onOpenSettings={handleOpenPermissionSettings}
+        onClose={() => {
+          setPermBlocking(false);
+          setPermModalOpen(false);
+        }}
       />
     </div>
   );

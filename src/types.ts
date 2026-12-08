@@ -350,6 +350,36 @@ export interface AppUpdateStatus {
   isTauriRuntime: boolean;
 }
 
+export type PermissionItemStatus =
+  | 'granted'
+  | 'needs_approval'
+  | 'needs_settings_toggle'
+  | 'missing_tool'
+  | 'not_applicable';
+
+export interface PermissionCheckItem {
+  id: string;
+  title: string;
+  scope: string;
+  required: boolean;
+  status: PermissionItemStatus;
+  canAutoGrant: boolean;
+  settingsPane: 'full_disk_access' | 'usb_accessories' | 'privacy_root' | null;
+  detail: string;
+}
+
+export interface PermissionDiagnosticReport {
+  platform: string;
+  arch: string;
+  isMacOS: boolean;
+  requiredReady: boolean;
+  allReady: boolean;
+  needsSetupGate: boolean;
+  permanentVdmActive: boolean;
+  items: PermissionCheckItem[];
+  timestamp: string;
+}
+
 export type WorkbenchPage =
   | 'active-target'
   | 'info-puller'
@@ -358,3 +388,4 @@ export type WorkbenchPage =
   | 'serial-console'
   | 'ecid-sessions'
   | 'dfu-guide';
+
