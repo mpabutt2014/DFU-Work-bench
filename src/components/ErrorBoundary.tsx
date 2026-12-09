@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, RefreshCw } from './Icons';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -114,13 +114,17 @@ export class ErrorBoundary extends React.Component<
         aria-live="assertive"
         className="min-h-screen w-full bg-[var(--wb-canvas)] text-[var(--wb-text)] flex items-center justify-center p-6"
       >
-        <div className="w-full max-w-xl rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] p-6 shadow-xl space-y-4">
+        <div className="wb-glass-surface relative w-full max-w-xl rounded-2xl border border-white/15 bg-[var(--wb-surface)] p-6 shadow-2xl space-y-4 overflow-hidden">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/30 to-transparent"
+          />
           <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-400">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-amber-500/40 bg-amber-500/15 text-amber-300">
               <AlertTriangle className="h-5 w-5" />
             </div>
             <div className="min-w-0">
-              <h1 className="text-base font-semibold text-[var(--wb-text)]">
+              <h1 className="text-base font-semibold text-slate-100">
                 Workbench Display Recovered From an Error
               </h1>
               <p className="mt-1 text-xs text-[var(--wb-text-secondary)] leading-relaxed">
@@ -129,17 +133,17 @@ export class ErrorBoundary extends React.Component<
             </div>
           </div>
 
-          <div className="rounded-md border border-red-600/30 bg-red-500/10 p-3 font-mono text-xs text-red-900 dark:text-red-300 break-words">
+          <div className="rounded-lg border border-red-500/35 bg-red-500/12 p-3 font-mono text-xs text-red-300 break-words">
             {this.state.errorMessage}
           </div>
 
           {hasTrace && (
-            <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] overflow-hidden">
+            <div className="rounded-lg border border-white/10 bg-[var(--wb-surface-alt)] overflow-hidden">
               <button
                 type="button"
                 onClick={() => this.setState((prev) => ({ showDetails: !prev.showDetails }))}
                 aria-expanded={this.state.showDetails}
-                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:bg-[var(--wb-elevated)] transition-colors"
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-[var(--wb-text-secondary)] hover:bg-white/5 transition-colors"
               >
                 <span className="inline-flex items-center gap-1.5">
                   {this.state.showDetails ? (
@@ -154,7 +158,7 @@ export class ErrorBoundary extends React.Component<
                 </span>
               </button>
               {this.state.showDetails && (
-                <div className="border-t border-[var(--wb-border)] bg-[var(--wb-terminal)] p-3 max-h-56 overflow-auto font-mono text-[11px] text-slate-200 space-y-3 whitespace-pre-wrap break-words">
+                <div className="border-t border-white/10 bg-[var(--wb-terminal)] p-3 max-h-56 overflow-auto font-mono text-[11px] text-slate-200 space-y-3 whitespace-pre-wrap break-words">
                   {this.state.errorStack && (
                     <div>
                       <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-1">
@@ -177,7 +181,7 @@ export class ErrorBoundary extends React.Component<
           )}
 
           {retriesExhausted && (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+            <div className="rounded-lg border border-amber-500/35 bg-amber-500/12 px-3 py-2 text-xs text-amber-200">
               In-place recovery failed {MAX_RETRIES} times consecutively. Perform a full reconnect reload below to reset the view state.
             </div>
           )}
@@ -186,12 +190,12 @@ export class ErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={() => void this.handleCopyReport()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[var(--wb-surface-alt)] px-3 py-2 text-xs font-medium text-slate-100 hover:bg-white/8"
             >
               {this.state.copiedReport ? (
                 <>
-                  <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span className="text-emerald-700 dark:text-emerald-300">Report Copied</span>
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">Report Copied</span>
                 </>
               ) : (
                 <>
@@ -211,7 +215,7 @@ export class ErrorBoundary extends React.Component<
                     ? 'Maximum in-place retries reached — use Reconnect & Resume instead.'
                     : `Attempt ${this.state.retryCount + 1} of ${MAX_RETRIES}`
                 }
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3.5 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[var(--wb-surface-alt)] px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-white/8 disabled:opacity-40"
               >
                 <span>
                   {retriesExhausted
@@ -222,7 +226,7 @@ export class ErrorBoundary extends React.Component<
               <button
                 type="button"
                 onClick={this.handleReload}
-                className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 border border-cyan-400/30"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>Reconnect &amp; Resume Live Restore</span>

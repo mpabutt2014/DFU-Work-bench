@@ -597,3 +597,368 @@ def test_panic_analyze_findings_include_frontend_contract_fields(client):
     for f in findings:
         assert isinstance(f["likelyCause"], str) and f["likelyCause"]
         assert isinstance(f["actions"], list) and len(f["actions"]) >= 1
+
+
+# ------------------------------------------------------------------------------
+# 8. Architecture-Aware Workflow Profiles & Strict Command/Firmware Guardrails
+# ------------------------------------------------------------------------------
+def test_build_device_workflow_profile_intel_t2(server_mod, monkeypatch):
+    monkeypatch.setattr(server_mod, "HOST_IS_APPLE_SILICON", True)
+    t2_dev = {
+        "ecid": "0x001C88407F2A0918",
+        "architecture": "ibridge_t2",
+        "mode": "DFU",
+        "productType": "iBridge2,14",
+        "modelName": 'Apple T2 Security Chip (MacBook Pro 16" 2019)',
+        "chipFamily": "Apple T2 (iBridgeOS)",
+        "chipId": "0x8012",
+    }
+    prof = server_mod.build_device_workflow_profile(t2_dev)
+    assert prof["profileId"] == "intel_t2"
+    assert prof["displayName"] == "Intel Mac + Apple T2 (bridgeOS)"
+    assert prof["shortBadge"] == "INTEL T2 · bridgeOS"
+    assert prof["firmwareClassLabel"] == "iBridgeOS (bridgeOS .ipsw)"
+    assert prof["requiredFirmwareKind"] == "ibridge"
+    assert prof["hostIsAppleSilicon"] is True
+    assert "bridgeOS" in prof["reviveEffect"]
+    assert "Cmd+R" in prof["postRestoreNote"]
+    assert "front-left" in prof["dfuPortHint"].lower()
+    assert "3 seconds" in prof["keyComboHint"]
+    assert len(prof["technicianChecklist"]) >= 4
+
+    cmds = prof["supportedCommands"]
+    assert cmds["enterDfuVdm"] is False
+    assert cmds["enterRecovery"] is False
+    assert cmds["restart"] is True
+    assert cmds["revive"] is True
+    assert cmds["restore"] is True
+    assert cmds["uart1v2Serial"] is False
+    assert cmds["idevicesyslog"] is False
+
+    reasons = prof["blockedCommandReasons"]
+    assert "enterDfuVdm" in reasons and "T2" in reasons["enterDfuVdm"]
+    assert "enterRecovery" in reasons
+    assert "uart1v2Serial" in reasons
+    assert "idevicesyslog" in reasons
+
+    stage_keys = [s["key"] for s in prof["stages"]]
+    assert stage_keys == ["securerom", "ibss", "sep", "filesystem", "seal"]
+    assert [s["thresholdPct"] for s in prof["stages"]] == [5, 25, 50, 72, 92]
+
+
+def test_build_device_workflow_profile_apple_silicon_arm64_and_x86_hosts(server_mod, monkeypatch):
+    m4_air = {
+        "architecture": "apple_silicon",
+        "mode": "DFU",
+        "productType": "Mac16,12",
+        "modelName": 'MacBook Air 13" (M4, 2025)',
+        "chipFamily": "Apple M4",
+        "chipId": "0x8132",
+    }
+    monkeypatch.setattr(server_mod, "HOST_IS_APPLE_SILICON", True)
+    prof_arm = server_mod.build_device_workflow_profile(m4_air)
+    assert prof_arm["profileId"] == "apple_silicon"
+    assert prof_arm["requiredFirmwareKind"] == "universal_mac"
+    assert prof_arm["hostIsAppleSilicon"] is True
+    assert prof_arm["supportedCommands"]["enterDfuVdm"] is True
+    assert prof_arm["supportedCommands"]["uart1v2Serial"] is True
+    assert prof_arm["supportedCommands"]["enterRecovery"] is False
+    assert prof_arm["supportedCommands"]["idevicesyslog"] is False
+    assert "FRONT left-side" in prof_arm["dfuPortHint"]
+    assert [s["key"] for s in prof_arm["stages"]] == ["securerom", "ibss", "ibec", "sep", "filesystem", "seal"]
+
+    # Base M4 14" MacBook Pro (Mac16,1) must also warn about FRONT left-side port
+    base_m4_mbp = dict(m4_air, productType="Mac16,1", modelName='MacBook Pro 14" (M4, 2024)')
+    assert "FRONT left-side" in server_mod.build_device_workflow_profile(base_m4_mbp)["dfuPortHint"]
+
+    # Mac Studio & Mac mini M4 dynamic DFU port hints
+    studio = dict(m4_air, productType="Mac14,14", modelName="Mac Studio (M2 Ultra, 2023)")
+    assert "10Gb" in server_mod.build_device_workflow_profile(studio)["dfuPortHint"]
+    mini_m4 = dict(m4_air, productType="Mac16,10", modelName="Mac mini (M4, 2024)")
+    assert "CENTER rear" in server_mod.build_device_workflow_profile(mini_m4)["dfuPortHint"]
+
+    # On an Intel host (x86_64), AppleHPM VDM DFU and 1.2V UART must be disabled with reasons
+    monkeypatch.setattr(server_mod, "HOST_IS_APPLE_SILICON", False)
+    prof_x86 = server_mod.build_device_workflow_profile(m4_air)
+    assert prof_x86["hostIsAppleSilicon"] is False
+    assert prof_x86["supportedCommands"]["enterDfuVdm"] is False
+    assert prof_x86["supportedCommands"]["uart1v2Serial"] is False
+    assert prof_x86["supportedCommands"]["revive"] is True
+    assert prof_x86["supportedCommands"]["restore"] is True
+    assert "enterDfuVdm" in prof_x86["blockedCommandReasons"]
+    assert "uart1v2Serial" in prof_x86["blockedCommandReasons"]
+
+
+def test_build_device_workflow_profile_ios_normal_vs_dfu(server_mod):
+    ios_normal = {
+        "architecture": "ios",
+        "mode": "Normal",
+        "productType": "iPhone16,2",
+        "modelName": "iPhone 15 Pro Max",
+    }
+    p_norm = server_mod.build_device_workflow_profile(ios_normal)
+    assert p_norm["profileId"] == "ios"
+    assert p_norm["requiredFirmwareKind"] == "ios"
+    assert p_norm["supportedCommands"]["enterDfuVdm"] is False
+    assert p_norm["supportedCommands"]["uart1v2Serial"] is False
+    assert p_norm["supportedCommands"]["enterRecovery"] is True
+    assert p_norm["supportedCommands"]["idevicesyslog"] is True
+    assert p_norm["supportedCommands"]["restart"] is True
+
+    ios_dfu = dict(ios_normal, mode="DFU")
+    p_dfu = server_mod.build_device_workflow_profile(ios_dfu)
+    assert p_dfu["supportedCommands"]["enterRecovery"] is False
+    assert p_dfu["supportedCommands"]["idevicesyslog"] is False
+    assert "enterRecovery" in p_dfu["blockedCommandReasons"]
+    assert "idevicesyslog" in p_dfu["blockedCommandReasons"]
+
+
+def test_demo_devices_preflight_and_pull_info_attach_workflow_profiles(client):
+    r_dev = client.get("/api/devices")
+    assert r_dev.status_code == 200
+    devices = r_dev.json()["devices"]
+    assert len(devices) >= 2
+    profiles_by_id = {d["workflowProfile"]["profileId"]: d for d in devices}
+    assert "apple_silicon" in profiles_by_id
+    assert "intel_t2" in profiles_by_id
+    assert profiles_by_id["apple_silicon"]["chipId"] == "0x6041"
+    assert "M4 Max" in profiles_by_id["apple_silicon"]["modelName"]
+    assert profiles_by_id["intel_t2"]["productType"] == "iBridge2,14"
+    assert profiles_by_id["intel_t2"]["chipId"] == "0x8012"
+
+    t2_ecid = profiles_by_id["intel_t2"]["ecid"]
+    r_pre = client.get("/api/device/preflight", params={"ecid": t2_ecid})
+    assert r_pre.status_code == 200
+    assert r_pre.json()["workflowProfile"]["profileId"] == "intel_t2"
+
+    r_pull = client.post("/api/device/pull-info", json={"ecid": t2_ecid})
+    assert r_pull.status_code == 200
+    pull_data = r_pull.json()
+    assert pull_data["workflowProfile"]["profileId"] == "intel_t2"
+    stage_by_id = {s["id"]: s for s in pull_data["stages"]}
+    assert stage_by_id["normal_usb"]["status"] == "skipped"
+    assert "not applicable for Mac DFU target" in stage_by_id["normal_usb"]["summary"]
+    assert stage_by_id["serial_uart"]["status"] == "skipped"
+    assert "Intel T2 does not expose 1.2V SBU UART" in stage_by_id["serial_uart"]["summary"]
+
+
+def test_restore_hard_rejects_cross_architecture_ipsws(server_mod, client):
+    ipsw_dir = server_mod.IPSW_CACHE_DIR
+    umac = _make_valid_ipsw(ipsw_dir / "UniversalMac_15.2_24C101_Restore.ipsw", "Mac16,5", "15.2", "24C101")
+    ibridge = _make_valid_ipsw(ipsw_dir / "iBridge2,14_8.5_21P5072_Restore.ipsw", "iBridge2,14", "8.5", "21P5072")
+    ios_fw = _make_valid_ipsw(ipsw_dir / "iPhone16,2_18.1_22B83_Restore.ipsw", "iPhone16,2", "18.1", "22B83")
+
+    t2_ecid = "0x001C88407F2A0918"
+    as_ecid = "0x000F9210A47B1104"
+
+    # 1. UniversalMac IPSW on Intel T2 target MUST hard-reject with HTTP 400 (even with autoSelectLatest=True)
+    r1 = client.post(
+        "/api/ipsw/restore",
+        json={"ecid": t2_ecid, "ipswFilename": umac.name, "mode": "revive", "autoSelectLatest": True},
+    )
+    assert r1.status_code == 400
+    assert "ibridge" in r1.json()["detail"].lower()
+
+    # 2. iBridge IPSW on Apple Silicon target MUST hard-reject with HTTP 400
+    r2 = client.post(
+        "/api/ipsw/restore",
+        json={"ecid": as_ecid, "ipswFilename": ibridge.name, "mode": "revive", "autoSelectLatest": True},
+    )
+    assert r2.status_code == 400
+    assert "universal_mac" in r2.json()["detail"].lower()
+
+    # 3. iOS IPSW on Intel T2 or Apple Silicon Mac MUST hard-reject with HTTP 400
+    r3 = client.post("/api/ipsw/restore", json={"ecid": t2_ecid, "ipswFilename": ios_fw.name, "mode": "revive"})
+    assert r3.status_code == 400
+    r4 = client.post("/api/ipsw/restore", json={"ecid": as_ecid, "ipswFilename": ios_fw.name, "mode": "revive"})
+    assert r4.status_code == 400
+
+    # 4. AUTO selection for Intel T2 with ONLY UniversalMac cached must NOT select UniversalMac
+    ibridge.unlink()
+    server_mod.load_ipsw_cache_list(force=True)
+    t2_dev = {"ecid": t2_ecid, "productType": "iBridge2,14", "requiredFirmwareKind": "ibridge"}
+    assert server_mod.select_best_ipsw_for_device(server_mod.load_ipsw_cache_list(force=True), t2_dev) is None
+
+
+def test_enter_dfu_hard_rejects_vdm_on_intel_t2_and_intel_host(server_mod, client, monkeypatch):
+    vdm_called = False
+
+    async def fake_vdm(*_args, **_kwargs):
+        nonlocal vdm_called
+        vdm_called = True
+        return 0, "ok", ""
+
+    monkeypatch.setattr(server_mod, "run_macvdmtool", fake_vdm)
+
+    # Intel T2 target in demo mode -> HTTP 400, macvdmtool never invoked
+    t2_ecid = "0x001C88407F2A0918"
+    r_t2 = client.post("/api/device/enter-dfu", json={"ecid": t2_ecid})
+    assert r_t2.status_code == 400
+    assert "t2" in r_t2.json()["detail"].lower()
+    assert vdm_called is False
+
+    # Live mode on Intel host (HOST_IS_APPLE_SILICON=False) -> HTTP 400, macvdmtool never invoked
+    server_mod.state["demo_mode"] = False
+    server_mod.state["devices"] = [
+        {
+            "ecid": "0x000F9210A47B1104",
+            "architecture": "apple_silicon",
+            "mode": "Normal",
+            "productType": "Mac16,5",
+            "chipId": "0x6041",
+        }
+    ]
+    monkeypatch.setattr(server_mod, "HOST_IS_APPLE_SILICON", False)
+    r_x86 = client.post("/api/device/enter-dfu", json={"ecid": "0x000F9210A47B1104"})
+    assert r_x86.status_code == 400
+    assert "apple silicon host" in r_x86.json()["detail"].lower()
+    assert vdm_called is False
+
+
+def test_enter_recovery_hard_rejects_intel_t2_and_apple_silicon(server_mod, client, monkeypatch):
+    cmd_calls: list[list[str]] = []
+
+    async def fake_run_cmd(args, timeout=10.0):
+        cmd_calls.append(list(args))
+        return 0, "", ""
+
+    monkeypatch.setattr(server_mod, "run_cmd", fake_run_cmd)
+
+    r_t2 = client.post("/api/device/recovery", json={"ecid": "0x001C88407F2A0918"})
+    assert r_t2.status_code == 400
+    assert "ideviceenterrecovery" in r_t2.json()["detail"].lower()
+
+    r_as = client.post("/api/device/recovery", json={"ecid": "0x000F9210A47B1104"})
+    assert r_as.status_code == 400
+    assert "ideviceenterrecovery" in r_as.json()["detail"].lower()
+    assert cmd_calls == []
+
+
+def test_serial_start_hard_rejects_uart_on_t2_and_idevicesyslog_on_macs(server_mod, client, monkeypatch):
+    t2_ecid = "0x001C88407F2A0918"
+    as_ecid = "0x000F9210A47B1104"
+
+    # 1.2V UART attach & reboot_serial blocked on Intel T2
+    r1 = client.post("/api/serial/start", json={"mode": "attach", "ecid": t2_ecid})
+    assert r1.status_code == 400
+    assert "uart" in r1.json()["detail"].lower()
+
+    r2 = client.post("/api/serial/start", json={"mode": "reboot_serial", "ecid": t2_ecid})
+    assert r2.status_code == 400
+    assert "uart" in r2.json()["detail"].lower()
+
+    # idevicesyslog blocked on both Intel T2 and Apple Silicon Macs
+    r3 = client.post("/api/serial/start", json={"mode": "idevicesyslog", "ecid": t2_ecid})
+    assert r3.status_code == 400
+    assert "idevicesyslog" in r3.json()["detail"].lower()
+
+    r4 = client.post("/api/serial/start", json={"mode": "idevicesyslog", "ecid": as_ecid})
+    assert r4.status_code == 400
+    assert "idevicesyslog" in r4.json()["detail"].lower()
+
+    # Live mode on Intel host blocks 1.2V UART even for Apple Silicon target
+    server_mod.state["demo_mode"] = False
+    server_mod.state["devices"] = [
+        {
+            "ecid": as_ecid,
+            "architecture": "apple_silicon",
+            "mode": "DFU",
+            "productType": "Mac16,5",
+            "chipId": "0x6041",
+        }
+    ]
+    monkeypatch.setattr(server_mod, "HOST_IS_APPLE_SILICON", False)
+    r5 = client.post("/api/serial/start", json={"mode": "attach", "ecid": as_ecid})
+    assert r5.status_code == 400
+    assert "apple silicon host" in r5.json()["detail"].lower()
+
+
+def test_restart_target_device_strict_toolchain_intel_t2_never_runs_vdm_or_irecovery(server_mod, client, monkeypatch):
+    server_mod.state["demo_mode"] = False
+    t2_ecid = "0x001C88407F2A0918"
+    server_mod.state["devices"] = [
+        {
+            "ecid": t2_ecid,
+            "udid": "00008012-000B41C20E20001E",
+            "architecture": "ibridge_t2",
+            "mode": "Recovery",
+            "productType": "iBridge2,14",
+            "chipId": "0x8012",
+        }
+    ]
+
+    cmd_calls: list[list[str]] = []
+    vdm_calls: list[str] = []
+
+    async def fake_run_cmd(args, timeout=10.0):
+        cmd_calls.append(list(args))
+        return 0, "restarted", ""
+
+    async def fake_vdm(subcmd, use_elevation=True):
+        vdm_calls.append(subcmd)
+        return 0, "", ""
+
+    monkeypatch.setattr(server_mod, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(server_mod, "run_macvdmtool", fake_vdm)
+    monkeypatch.setattr(
+        server_mod,
+        "resolve_tool_binary",
+        lambda name: f"/usr/local/bin/{name}",
+    )
+
+    resp = client.post("/api/device/restart", json={"ecid": t2_ecid})
+    assert resp.status_code == 200
+    assert resp.json()["toolUsed"] == "cfgutil"
+    assert vdm_calls == []
+    assert cmd_calls == [["/usr/local/bin/cfgutil", "-e", t2_ecid, "restart"]]
+
+    # Even when cfgutil fails on Intel T2, MUST NOT fall back to macvdmtool, irecovery, or idevicediagnostics
+    cmd_calls.clear()
+
+    async def failing_run_cmd(args, timeout=10.0):
+        cmd_calls.append(list(args))
+        return 1, "", "cfgutil error"
+
+    monkeypatch.setattr(server_mod, "run_cmd", failing_run_cmd)
+    resp_fail = client.post("/api/device/restart", json={"ecid": t2_ecid})
+    assert resp_fail.status_code == 500
+    assert vdm_calls == []
+    assert cmd_calls == [["/usr/local/bin/cfgutil", "-e", t2_ecid, "restart"]]
+    assert not any("irecovery" in c[0] or "idevicediagnostics" in c[0] for c in cmd_calls)
+
+
+def test_pull_device_info_live_skips_ios_and_uart_for_t2_dfu(server_mod, client, monkeypatch):
+    server_mod.state["demo_mode"] = False
+    server_mod.state["devices"] = []
+    monkeypatch.setattr(server_mod, "IS_MACOS", False)
+    monkeypatch.setattr(server_mod, "detect_serial_ports", lambda: ["/dev/cu.debug-console"])
+
+    cmd_calls: list[list[str]] = []
+
+    async def fake_run_cmd(args, timeout=10.0):
+        cmd_calls.append(list(args))
+        if "-q" in args:
+            return 0, "ECID: 0x001C88407F2A0918\nCPID: 0x8012\nBDID: 0x08\nMODE: DFU\n", ""
+        return 127, "", ""
+
+    monkeypatch.setattr(
+        server_mod,
+        "resolve_tool_binary",
+        lambda name: f"/usr/local/bin/{name}" if name in ("irecovery", "idevice_id", "ideviceinfo") else None,
+    )
+    monkeypatch.setattr(server_mod, "run_cmd", fake_run_cmd)
+
+    resp = client.post(
+        "/api/device/pull-info",
+        json={"probes": {"dfu_recovery": True, "normal_usb": True, "serial_uart": True, "ecid_cache": True}},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["architecture"] == "ibridge_t2"
+    assert body["workflowProfile"]["profileId"] == "intel_t2"
+    stages = {s["id"]: s for s in body["stages"]}
+    assert stages["normal_usb"]["status"] == "skipped"
+    assert "not applicable for Mac DFU target" in stages["normal_usb"]["summary"]
+    assert stages["serial_uart"]["status"] == "skipped"
+    assert "Intel T2 does not expose 1.2V SBU UART" in stages["serial_uart"]["summary"]
+    assert not any("ideviceinfo" in c[0] or "idevice_id" in c[0] for c in cmd_calls)

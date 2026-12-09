@@ -12,7 +12,7 @@ import {
   Upload,
   Wrench,
   X,
-} from 'lucide-react';
+} from './Icons';
 import type { DfuErrorDiagnosis, PanicAnalysisReport } from '../types';
 import { DFU_ERROR_CATALOG, decodeDfuErrorLocally } from '../data/dfuPorts';
 
@@ -27,10 +27,10 @@ const SEVERITY_LABEL: Record<
   DfuErrorDiagnosis['severity'],
   { label: string; color: string }
 > = {
-  hardware: { label: 'Hardware / Board Rail', color: 'text-red-700 dark:text-red-400' },
-  firmware: { label: 'Firmware / Boot Chain', color: 'text-amber-700 dark:text-amber-400' },
-  cable: { label: 'USB-C Bus / Cable', color: 'text-blue-700 dark:text-blue-400' },
-  network: { label: 'Apple TSS / Network', color: 'text-sky-700 dark:text-sky-400' },
+  hardware: { label: 'Hardware / Board Rail', color: 'text-red-400' },
+  firmware: { label: 'Firmware / Boot Chain', color: 'text-amber-400' },
+  cable: { label: 'USB-C Bus / Cable', color: 'text-blue-400' },
+  network: { label: 'Apple TSS / Network', color: 'text-sky-400' },
 };
 
 const PANIC_SEVERITY_STYLE: Record<
@@ -38,15 +38,15 @@ const PANIC_SEVERITY_STYLE: Record<
   { badge: string; border: string }
 > = {
   critical: {
-    badge: 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/40',
+    badge: 'bg-red-500/15 text-red-300 border-red-500/40',
     border: 'border-red-500/40 bg-red-500/5',
   },
   high: {
-    badge: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40',
+    badge: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
     border: 'border-amber-500/35 bg-amber-500/5',
   },
   medium: {
-    badge: 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/40',
+    badge: 'bg-blue-500/15 text-blue-300 border-blue-500/40',
     border: 'border-blue-500/30 bg-blue-500/5',
   },
   info: {
@@ -236,7 +236,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
     <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)]">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-3.5">
         <div className="flex flex-wrap items-center gap-2.5">
-          <Wrench className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+          <Wrench className="h-4 w-4 text-amber-400 shrink-0" />
           <h3 className="text-sm font-semibold text-[var(--wb-text)]">
             Apple DFU Error Diagnostics &amp; Panic Triage
           </h3>
@@ -244,7 +244,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
             <button
               type="button"
               onClick={handleJumpToActiveFault}
-              className="inline-flex items-center gap-1 rounded border border-red-500/40 bg-red-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-red-700 hover:bg-red-500/20 dark:text-red-300 transition-colors"
+              className="inline-flex items-center gap-1 rounded border border-red-500/40 bg-red-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-red-300 hover:bg-red-500/20 transition-colors"
               title="Jump back to active job fault diagnosis"
             >
               <AlertOctagon className="h-3 w-3" />
@@ -346,7 +346,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
                   title={entry.title}
                   className={`rounded border px-2.5 py-1 font-mono text-xs transition-colors whitespace-nowrap shrink-0 ${
                     isActive
-                      ? 'border-amber-600/50 bg-amber-500/15 text-amber-800 dark:border-amber-500/70 dark:text-amber-300 font-semibold'
+                      ? 'border-amber-500/60 bg-amber-500/15 text-amber-300 font-semibold'
                       : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]'
                   }`}
                 >
@@ -359,9 +359,9 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
           {notFoundMsg && (
             <div
               role="status"
-              className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+              className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200"
             >
-              <AlertTriangle className="mt-0.5 h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <AlertTriangle className="mt-0.5 h-4 w-4 text-amber-400 shrink-0" />
               <span>{notFoundMsg}</span>
             </div>
           )}
@@ -372,7 +372,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--wb-border)] pb-3">
                 <div>
                   <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
-                    <span className="font-semibold text-red-700 dark:text-red-400">
+                    <span className="font-semibold text-red-400">
                       ERROR {selected.code}
                     </span>
                     <span className="text-[var(--wb-border-strong)]">·</span>
@@ -393,7 +393,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
                     <div className="text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                       Failing Boot Stage
                     </div>
-                    <div className="mt-0.5 flex items-center gap-1.5 font-mono text-xs text-blue-700 dark:text-blue-300">
+                    <div className="mt-0.5 flex items-center gap-1.5 font-mono text-xs text-blue-300">
                       <Cpu className="h-3.5 w-3.5 shrink-0" />
                       <span>{selected.stage}</span>
                     </div>
@@ -405,8 +405,8 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
                   >
                     {copiedSummary ? (
                       <>
-                        <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                        <span className="text-emerald-700 dark:text-emerald-300">Copied</span>
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        <span className="text-emerald-300">Copied</span>
                       </>
                     ) : (
                       <>
@@ -419,7 +419,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
               </div>
 
               {selected.matchedLine && (
-                <div className="rounded border border-red-600/30 bg-red-500/10 px-3 py-2 font-mono text-[11px] text-red-900 dark:text-red-300 break-all">
+                <div className="rounded border border-red-500/35 bg-red-500/12 px-3 py-2 font-mono text-[11px] text-red-300 break-all">
                   Captured log line: {selected.matchedLine}
                 </div>
               )}
@@ -457,7 +457,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
                           <CheckSquare
                             className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
                               done
-                                ? 'text-emerald-600 dark:text-emerald-400'
+                                ? 'text-emerald-400'
                                 : 'text-[var(--wb-text-muted)]'
                             }`}
                           />
@@ -541,7 +541,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
           {panicError && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-700 dark:text-red-300"
+              className="flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300"
             >
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
               <span>{panicError}</span>
@@ -570,7 +570,7 @@ export const DfuErrorDiagnosticsPanel: React.FC<DfuErrorDiagnosticsPanelProps> =
                 <span
                   className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
                     panicReport.matched
-                      ? 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+                      ? 'border-red-500/40 bg-red-500/12 text-red-300'
                       : 'border-[var(--wb-border)] bg-[var(--wb-surface)] text-[var(--wb-text-muted)]'
                   }`}
                 >

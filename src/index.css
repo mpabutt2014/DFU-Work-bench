@@ -8,162 +8,79 @@
 }
 
 /* ==========================================================================
-   Universal Semantic Theme Tokens
-   1. Classic Solid Themes: Light Lab (:root) & Dark Titanium (.dark)
-   2. Cross-OS Liquid Glass Themes: Glass Light (.wb-glass) & Glass Dark (.wb-glass.dark)
-      - Full progressive enhancement for macOS 12–26 & older/newer WebKit:
-        base high-opacity frosted fallback -> hardware backdrop-filter blur ->
-        automatic @media (prefers-reduced-transparency: reduce) downgrade.
+   Apple Dark Liquid Glass Design System (Single Unified Obsidian Theme)
+   - High-opacity obsidian fallback -> hardware backdrop-filter blur ->
+     automatic @media (prefers-reduced-transparency: reduce) downgrade.
    ========================================================================== */
-:root {
-  color-scheme: light;
-  --wb-canvas: #f5f7fa;
-  --wb-sidebar: #eef2f7;
-  --wb-surface: #ffffff;
-  --wb-surface-alt: #f8fafc;
-  --wb-elevated: #f1f5f9;
-  --wb-terminal: #0e131b;
-  --wb-terminal-header: #141a24;
-  --wb-border: #dce3ec;
-  --wb-border-strong: #c5d0de;
-  --wb-text: #0f172a;
-  --wb-text-secondary: #334155;
-  --wb-text-muted: #64748b;
-  --wb-accent: #2563eb;
-  --wb-copper: #d97706;
-  --wb-emerald: #059669;
-  --wb-grid-bg: #f1f5f9;
-  --wb-grid-line: rgba(148, 163, 184, 0.28);
-  --wb-scroll-track: #eef2f7;
-  --wb-scroll-thumb: #cbd5e1;
-  --wb-scroll-thumb-hover: #94a3b8;
-  --wb-glass-highlight: rgba(255, 255, 255, 0.85);
-  --wb-glass-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --wb-glass-blur: 0px;
-}
-
-.dark {
+:root,
+.dark,
+.wb-liquid-glass {
   color-scheme: dark;
-  --wb-canvas: #0b0d11;
-  --wb-sidebar: #0e1117;
-  --wb-surface: #13171f;
-  --wb-surface-alt: #10141b;
-  --wb-elevated: #1a202b;
-  --wb-terminal: #080a0d;
-  --wb-terminal-header: #10141c;
-  --wb-border: #262d3b;
-  --wb-border-strong: #353f52;
+  --wb-canvas: #050810;
+  --wb-canvas-deep: #080d18;
+  --wb-surface: rgba(13, 19, 32, 0.86);
+  --wb-surface-alt: rgba(18, 26, 44, 0.78);
+  --wb-elevated: rgba(25, 36, 60, 0.9);
+  --wb-sidebar: rgba(8, 12, 22, 0.92);
+  --wb-border: rgba(255, 255, 255, 0.09);
+  --wb-border-strong: rgba(255, 255, 255, 0.16);
   --wb-text: #f1f5f9;
   --wb-text-secondary: #cbd5e1;
-  --wb-text-muted: #94a3b8;
-  --wb-accent: #3b82f6;
-  --wb-copper: #f59e0b;
-  --wb-emerald: #10b981;
-  --wb-grid-bg: #0f131a;
-  --wb-grid-line: rgba(51, 65, 85, 0.34);
-  --wb-scroll-track: #0b0d11;
-  --wb-scroll-thumb: #262d3b;
-  --wb-scroll-thumb-hover: #3b465c;
-  --wb-glass-highlight: rgba(255, 255, 255, 0.1);
-  --wb-glass-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
-  --wb-glass-blur: 0px;
-}
-
-/* Cross-OS Glass Light (Base high-contrast translucent fallback for older OS / no blur) */
-.wb-glass {
-  --wb-canvas: #e9eff7;
-  --wb-sidebar: rgba(244, 248, 253, 0.92);
-  --wb-surface: rgba(255, 255, 255, 0.9);
-  --wb-surface-alt: rgba(241, 246, 252, 0.88);
-  --wb-elevated: rgba(255, 255, 255, 0.96);
-  --wb-border: rgba(148, 163, 184, 0.34);
-  --wb-border-strong: rgba(100, 116, 139, 0.42);
-  --wb-text: #0b1324;
-  --wb-text-secondary: #2c3b52;
-  --wb-text-muted: #52627a;
-  --wb-grid-bg: rgba(241, 246, 252, 0.68);
-  --wb-grid-line: rgba(100, 116, 139, 0.18);
-  --wb-scroll-track: rgba(226, 234, 244, 0.55);
-  --wb-scroll-thumb: rgba(148, 163, 184, 0.6);
-  --wb-scroll-thumb-hover: rgba(100, 116, 139, 0.8);
-  --wb-glass-highlight: rgba(255, 255, 255, 0.92);
-  --wb-glass-inner-border: rgba(255, 255, 255, 0.68);
+  --wb-text-muted: #7c8ea8;
+  --wb-terminal: #03060c;
+  --wb-terminal-header: rgba(10, 15, 26, 0.92);
+  --wb-accent: #38bdf8;
+  --wb-accent-silicon: #38bdf8;
+  --wb-accent-t2: #fbbf24;
+  --wb-copper: #fbbf24;
+  --wb-emerald: #34d399;
+  --wb-grid-bg: rgba(7, 11, 20, 0.72);
+  --wb-grid-line: rgba(148, 163, 184, 0.12);
+  --wb-scroll-track: rgba(5, 8, 16, 0.72);
+  --wb-scroll-thumb: rgba(100, 116, 139, 0.38);
+  --wb-scroll-thumb-hover: rgba(148, 163, 184, 0.62);
+  --wb-glass-highlight: rgba(255, 255, 255, 0.11);
+  --wb-glass-inner-border: rgba(255, 255, 255, 0.09);
   --wb-glass-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.8) inset,
-    0 8px 24px -10px rgba(15, 23, 42, 0.12),
-    0 2px 6px -2px rgba(15, 23, 42, 0.06);
-  --wb-glass-blur: 20px;
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    0 14px 36px -14px rgba(0, 0, 0, 0.68),
+    0 2px 10px -2px rgba(0, 0, 0, 0.42);
+  --wb-glass-blur: 24px;
 }
 
-/* Cross-OS Glass Dark (Obsidian Titanium Glass — safe base fallback + optical dark compensation) */
-.wb-glass.dark {
-  --wb-canvas: #080c14;
-  --wb-sidebar: rgba(13, 19, 30, 0.9);
-  --wb-surface: rgba(17, 24, 38, 0.88);
-  --wb-surface-alt: rgba(13, 19, 31, 0.84);
-  --wb-elevated: rgba(26, 36, 54, 0.92);
-  --wb-border: rgba(148, 163, 184, 0.2);
-  --wb-border-strong: rgba(148, 163, 184, 0.34);
-  --wb-text: #f3f7fc;
-  --wb-text-secondary: #cbd5e4;
-  --wb-text-muted: #93a3ba;
-  --wb-grid-bg: rgba(12, 18, 28, 0.72);
-  --wb-grid-line: rgba(148, 163, 184, 0.16);
-  --wb-scroll-track: rgba(11, 16, 26, 0.7);
-  --wb-scroll-thumb: rgba(100, 116, 139, 0.45);
-  --wb-scroll-thumb-hover: rgba(148, 163, 184, 0.68);
-  --wb-glass-highlight: rgba(255, 255, 255, 0.16);
-  --wb-glass-inner-border: rgba(255, 255, 255, 0.1);
-  --wb-glass-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.14) inset,
-    0 12px 30px -12px rgba(0, 0, 0, 0.56),
-    0 2px 8px -2px rgba(0, 0, 0, 0.32);
-  --wb-glass-blur: 22px;
-}
-
-/* Progressive Enhancement: Activate true Liquid Glass blur on any OS supporting backdrop-filter
-   (macOS 12 Monterey through macOS 26 Tahoe, modern Safari/WKWebView/Chromium/Firefox) */
+/* Progressive Enhancement: Activate true Liquid Glass translucency & blur */
 @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .wb-glass {
-    --wb-sidebar: rgba(246, 250, 255, 0.66);
-    --wb-surface: rgba(255, 255, 255, 0.72);
-    --wb-surface-alt: rgba(244, 248, 254, 0.62);
-    --wb-elevated: rgba(255, 255, 255, 0.86);
-  }
-
-  .wb-glass.dark {
-    --wb-sidebar: rgba(13, 19, 31, 0.64);
-    --wb-surface: rgba(18, 26, 41, 0.68);
-    --wb-surface-alt: rgba(13, 19, 31, 0.58);
-    --wb-elevated: rgba(28, 39, 59, 0.84);
+  :root,
+  .dark,
+  .wb-liquid-glass {
+    --wb-surface: rgba(13, 19, 32, 0.64);
+    --wb-surface-alt: rgba(18, 26, 44, 0.52);
+    --wb-elevated: rgba(25, 36, 60, 0.72);
+    --wb-sidebar: rgba(8, 12, 22, 0.78);
   }
 }
 
-/* Accessibility & Old-OS Reduce Transparency compliance */
+/* Accessibility & Reduce Transparency Compliance */
 @media (prefers-reduced-transparency: reduce) {
-  .wb-glass {
-    --wb-sidebar: #eef3fa;
-    --wb-surface: #ffffff;
-    --wb-surface-alt: #f5f8fc;
-    --wb-elevated: #ffffff;
+  :root,
+  .dark,
+  .wb-liquid-glass {
+    --wb-surface: #0d1320;
+    --wb-surface-alt: #121a2c;
+    --wb-elevated: #19243c;
+    --wb-sidebar: #080c16;
     --wb-glass-blur: 0px;
   }
 
-  .wb-glass.dark {
-    --wb-sidebar: #0e1420;
-    --wb-surface: #141c2b;
-    --wb-surface-alt: #101724;
-    --wb-elevated: #1c2638;
-    --wb-glass-blur: 0px;
-  }
-
-  .wb-glass aside,
-  .wb-glass header,
-  .wb-glass [role="dialog"] > div,
-  .wb-glass .wb-glass-surface,
-  .wb-glass .wb-glass-panel {
+  aside,
+  header,
+  [role="dialog"] > div,
+  .wb-glass-surface,
+  .wb-glass-panel,
+  .wb-glass-card {
     -webkit-backdrop-filter: none !important;
     backdrop-filter: none !important;
+    background-color: #0d1320 !important;
   }
 }
 
@@ -175,49 +92,38 @@
 
   html,
   body {
+    color-scheme: dark;
     background-color: var(--wb-canvas);
     color: var(--wb-text);
     font-family: var(--font-sans);
     letter-spacing: 0.005em;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
-      color 180ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
-  /* Optical atmospheric refraction canvas behind Liquid Glass surfaces.
+  /* GPU-composited fixed ambient optical refraction layer behind Liquid Glass.
      Uses a fixed ::before layer instead of background-attachment: fixed for
      smooth 120Hz scrolling in macOS WKWebView & Safari. */
-  .wb-glass body {
+  body {
     position: relative;
-    background-color: #e9eff7;
+    min-height: 100vh;
+    background-color: #050810;
   }
 
-  .wb-glass body::before {
+  body::before {
     content: "";
     position: fixed;
     inset: 0;
     z-index: -1;
     pointer-events: none;
-    background-color: #e9eff7;
+    transform: translateZ(0);
+    will-change: transform;
+    background-color: #050810;
     background-image:
-      radial-gradient(ellipse 72% 55% at 12% 4%, rgba(37, 99, 235, 0.14) 0%, rgba(37, 99, 235, 0) 64%),
-      radial-gradient(ellipse 62% 52% at 92% 14%, rgba(14, 165, 233, 0.13) 0%, rgba(14, 165, 233, 0) 62%),
-      radial-gradient(ellipse 68% 58% at 52% 98%, rgba(148, 163, 184, 0.2) 0%, rgba(148, 163, 184, 0) 68%),
-      linear-gradient(165deg, #f1f5fb 0%, #e5ecf6 52%, #edf2f9 100%);
-  }
-
-  .wb-glass.dark body {
-    background-color: #080c14;
-  }
-
-  .wb-glass.dark body::before {
-    background-color: #080c14;
-    background-image:
-      radial-gradient(ellipse 70% 54% at 10% 6%, rgba(37, 99, 235, 0.22) 0%, rgba(37, 99, 235, 0) 62%),
-      radial-gradient(ellipse 58% 50% at 90% 16%, rgba(14, 165, 233, 0.14) 0%, rgba(14, 165, 233, 0) 60%),
-      radial-gradient(ellipse 64% 55% at 48% 100%, rgba(51, 65, 85, 0.28) 0%, rgba(15, 23, 42, 0) 68%),
-      linear-gradient(165deg, #070b12 0%, #0b111d 52%, #080d16 100%);
+      radial-gradient(ellipse 68% 52% at 10% 4%, rgba(56, 139, 253, 0.14) 0%, rgba(56, 139, 253, 0) 64%),
+      radial-gradient(ellipse 56% 48% at 92% 14%, rgba(6, 182, 212, 0.09) 0%, rgba(6, 182, 212, 0) 60%),
+      radial-gradient(ellipse 60% 54% at 54% 96%, rgba(99, 102, 241, 0.08) 0%, rgba(99, 102, 241, 0) 68%),
+      linear-gradient(168deg, #050810 0%, #080d18 52%, #050810 100%);
   }
 
   h1,
@@ -236,9 +142,21 @@
     font-variant-numeric: tabular-nums;
   }
 
+  input,
+  select,
+  textarea {
+    color-scheme: dark;
+  }
+
+  select option {
+    background-color: #0d1320;
+    color: #f1f5f9;
+  }
+
   button,
   a {
-    transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    transition:
+      background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
       border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
       color 150ms cubic-bezier(0.16, 1, 0.3, 1),
       box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1),
@@ -261,90 +179,113 @@
 }
 
 /* ==========================================================================
-   Cross-OS Liquid Glass Surface Primitives (Safe on Old & New macOS)
+   Dark Liquid Glass Surface Primitives
    Layered in @layer components so Tailwind utility classes always take priority.
+   NOTE: Never apply backdrop-filter on blanket `main section` so nested fixed
+   overlays/modals are never clipped by an unintended containing block.
    ========================================================================== */
 @layer components {
-  .wb-glass aside,
-  .wb-glass header,
-  .wb-glass [role="dialog"] > div,
-  .wb-glass .wb-glass-surface,
-  .wb-glass .wb-glass-panel {
-    -webkit-backdrop-filter: blur(var(--wb-glass-blur)) saturate(175%);
-    backdrop-filter: blur(var(--wb-glass-blur)) saturate(175%);
+  aside,
+  header,
+  [role="dialog"] > div,
+  .wb-glass-surface,
+  .wb-glass-panel,
+  .wb-glass-card {
+    -webkit-backdrop-filter: blur(var(--wb-glass-blur)) saturate(180%);
+    backdrop-filter: blur(var(--wb-glass-blur)) saturate(180%);
     box-shadow: var(--wb-glass-shadow);
   }
 
-  .wb-glass aside {
+  aside {
+    background-color: var(--wb-sidebar);
     border-right-color: var(--wb-border);
   }
 
-  .wb-glass header {
-    background-color: var(--wb-sidebar);
+  header {
+    background-color: rgba(8, 12, 22, 0.76);
     border-bottom-color: var(--wb-border);
+  }
+
+  .wb-glass-card {
+    background-color: var(--wb-surface);
+    border: 1px solid var(--wb-border);
+    border-radius: 0.875rem;
+    transition:
+      border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+      background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+      box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .wb-glass-card:hover {
+    border-color: var(--wb-border-strong);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.15),
+      0 18px 42px -16px rgba(0, 0, 0, 0.74),
+      0 2px 12px -2px rgba(56, 189, 248, 0.08);
   }
 
   /* Keep main sections clean without blanket backdrop-filter so nested fixed overlays
      are never trapped by an unintended containing block. */
-  .wb-glass main section {
-    border-radius: 0.75rem;
-    box-shadow: var(--wb-glass-shadow);
+  main section {
+    border-radius: 0.875rem;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 12px 30px -14px rgba(0, 0, 0, 0.58);
   }
 
-  .wb-glass .wb-glass-nav-active {
+  /* Sleek translucent Dark Liquid Glass inputs */
+  .wb-glass-input {
+    color-scheme: dark;
+    background-color: rgba(8, 13, 24, 0.72);
+    border: 1px solid var(--wb-border);
+    color: var(--wb-text);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.38);
+  }
+
+  .wb-glass-input:hover {
+    border-color: var(--wb-border-strong);
+  }
+
+  .wb-glass-input:focus {
+    border-color: rgba(56, 189, 248, 0.52);
+    box-shadow:
+      inset 0 1px 2px rgba(0, 0, 0, 0.32),
+      0 0 0 3px rgba(56, 189, 248, 0.14);
+  }
+
+  /* Refractive Sidebar Active Pill */
+  .wb-glass-nav-active {
     background: linear-gradient(
       180deg,
-      rgba(255, 255, 255, 0.88) 0%,
-      rgba(241, 246, 254, 0.76) 100%
+      rgba(30, 44, 70, 0.78) 0%,
+      rgba(16, 25, 42, 0.74) 100%
     );
-    border-color: rgba(37, 99, 235, 0.28);
+    border-color: rgba(56, 189, 248, 0.34);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.95),
-      0 4px 14px -6px rgba(37, 99, 235, 0.22);
+      inset 0 1px 0 rgba(255, 255, 255, 0.15),
+      0 8px 22px -10px rgba(0, 0, 0, 0.7),
+      0 0 16px -6px rgba(56, 189, 248, 0.24);
   }
 
-  .wb-glass.dark .wb-glass-nav-active {
-    background: linear-gradient(
-      180deg,
-      rgba(36, 52, 78, 0.78) 0%,
-      rgba(22, 33, 52, 0.72) 100%
-    );
-    border-color: rgba(96, 165, 250, 0.34);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.16),
-      0 6px 18px -8px rgba(0, 0, 0, 0.55);
-  }
-
-  /* Glass-Effect Icon Tile Shell (works in all themes, enhanced refraction in .wb-glass) */
+  /* Dark Liquid Glass Refractive Obsidian Squircle Medallion */
   .wb-glass-icon-tile {
     position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     border-radius: 0.5rem;
-    border: 1px solid rgba(255, 255, 255, 0.7);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     background: linear-gradient(
       155deg,
-      rgba(255, 255, 255, 0.86) 0%,
-      rgba(226, 236, 250, 0.56) 100%
+      rgba(34, 48, 76, 0.66) 0%,
+      rgba(11, 17, 30, 0.84) 100%
     );
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.92),
-      0 2px 6px -2px rgba(15, 23, 42, 0.14);
+      inset 0 1px 0 rgba(255, 255, 255, 0.17),
+      0 4px 12px -4px rgba(0, 0, 0, 0.62);
     overflow: hidden;
     flex-shrink: 0;
-  }
-
-  .dark .wb-glass-icon-tile {
-    border-color: rgba(255, 255, 255, 0.14);
-    background: linear-gradient(
-      155deg,
-      rgba(45, 60, 88, 0.68) 0%,
-      rgba(19, 27, 42, 0.74) 100%
-    );
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.18),
-      0 3px 10px -3px rgba(0, 0, 0, 0.5);
   }
 
   .wb-glass-icon-tile::after {
@@ -352,58 +293,34 @@
     position: absolute;
     inset: 0;
     background: linear-gradient(
-      140deg,
-      rgba(255, 255, 255, 0.42) 0%,
-      rgba(255, 255, 255, 0.08) 42%,
-      transparent 44%
+      142deg,
+      rgba(255, 255, 255, 0.18) 0%,
+      rgba(255, 255, 255, 0.03) 42%,
+      transparent 45%
     );
     pointer-events: none;
   }
 
-  .dark .wb-glass-icon-tile::after {
-    background: linear-gradient(
-      140deg,
-      rgba(255, 255, 255, 0.2) 0%,
-      rgba(255, 255, 255, 0.04) 42%,
-      transparent 44%
-    );
-  }
-
   .wb-glass-icon-tile[data-active="true"] {
-    border-color: rgba(37, 99, 235, 0.42);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.95),
-      0 4px 12px -4px rgba(37, 99, 235, 0.32);
-  }
-
-  .dark .wb-glass-icon-tile[data-active="true"] {
-    border-color: rgba(96, 165, 250, 0.48);
+    border-color: rgba(56, 189, 248, 0.44);
     box-shadow:
       inset 0 1px 0 rgba(255, 255, 255, 0.24),
-      0 4px 14px -4px rgba(59, 130, 246, 0.36);
+      0 6px 16px -4px rgba(56, 189, 248, 0.28);
   }
 
   /* Liquid Glass App Logo Frame */
   .wb-logo-frame {
     position: relative;
-    border-radius: 22%;
+    border-radius: 24%;
     overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.72);
+    border: 1px solid rgba(125, 211, 252, 0.28);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.9),
-      0 4px 12px -3px rgba(37, 99, 235, 0.24),
-      0 1px 3px rgba(15, 23, 42, 0.14);
+      inset 0 1px 0 rgba(255, 255, 255, 0.26),
+      0 8px 20px -6px rgba(0, 0, 0, 0.72),
+      0 0 0 1px rgba(56, 189, 248, 0.14);
   }
 
-  .dark .wb-logo-frame {
-    border-color: rgba(148, 197, 255, 0.32);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.28),
-      0 6px 16px -4px rgba(0, 0, 0, 0.65),
-      0 0 0 1px rgba(59, 130, 246, 0.18);
-  }
-
-  /* Precision engineering schematic grid background (dual-theme + glass compatible) */
+  /* Precision engineering schematic grid background */
   .schematic-grid {
     background-color: var(--wb-grid-bg);
     background-image:
@@ -481,7 +398,7 @@
   background: linear-gradient(
     90deg,
     transparent,
-    rgba(255, 255, 255, 0.32),
+    rgba(255, 255, 255, 0.28),
     transparent
   );
   animation: wbBarSheen 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
@@ -497,6 +414,7 @@
   body,
   button,
   a,
+  .wb-glass-card,
   .transition-all {
     transition: none !important;
   }
@@ -516,7 +434,7 @@
   }
 }
 
-/* Dual-theme precision scrollbars */
+/* Refined Obsidian Liquid Glass Scrollbars */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
@@ -528,7 +446,7 @@
 
 ::-webkit-scrollbar-thumb {
   background: var(--wb-scroll-thumb);
-  border-radius: 4px;
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {

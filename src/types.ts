@@ -28,6 +28,43 @@ export interface BootromRegisters {
   pwnd?: string;
 }
 
+export interface WorkflowBootStage {
+  id: string;
+  key: 'securerom' | 'ibss' | 'ibec' | 'sep' | 'filesystem' | 'seal';
+  label: string;
+  subtitle: string;
+  thresholdPct: number;
+  failureHints: string[];
+}
+
+export interface DeviceWorkflowProfile {
+  profileId: 'intel_t2' | 'apple_silicon' | 'ios' | 'unknown';
+  displayName: string;
+  shortBadge: string;
+  firmwareClassLabel: string;
+  requiredFirmwareKind: FirmwareKind;
+  hostIsAppleSilicon: boolean;
+  reviveEffect: string;
+  restoreEffect: string;
+  postRestoreNote: string;
+  dfuPortHint: string;
+  keyComboHint: string;
+  hostCompatibilityNote: string;
+  technicianChecklist: string[];
+  supportedCommands: {
+    enterDfuVdm: boolean;
+    enterRecovery: boolean;
+    restart: boolean;
+    revive: boolean;
+    restore: boolean;
+    uart1v2Serial: boolean;
+    idevicesyslog: boolean;
+  };
+  blockedCommandReasons: Record<string, string>;
+  stages: WorkflowBootStage[];
+}
+
+
 export interface DfuErrorDiagnosis {
   code: string;
   domain: string;
@@ -95,6 +132,7 @@ export interface ConnectedDevice {
   lastSessionStatus: SessionOutcome;
   activeSessionLogFile: string;
   sessionLogFiles: SessionLogFileMeta[];
+  workflowProfile?: DeviceWorkflowProfile;
 }
 
 export interface DeviceDbRecord {
@@ -371,6 +409,7 @@ export interface DeviceInfoPullReport {
   rawSources: string[];
   stages: InfoPullStageResult[];
   logs: string[];
+  workflowProfile?: DeviceWorkflowProfile;
 }
 
 export interface InfoPullLiveState {
@@ -398,6 +437,7 @@ export interface PreflightReport {
   freeDiskBytes: number;
   freeDiskGb: number;
   checks: PreflightCheckItem[];
+  workflowProfile?: DeviceWorkflowProfile;
   timestamp: string;
 }
 
@@ -429,7 +469,6 @@ export interface IpswSigningStatus {
   detail: string;
 }
 
-export type WorkbenchTheme = 'glass-light' | 'glass-dark' | 'light' | 'dark';
 
 export interface AppUpdateStatus {
   currentVersion: string;

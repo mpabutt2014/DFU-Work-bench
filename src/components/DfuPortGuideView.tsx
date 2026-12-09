@@ -11,7 +11,7 @@ import {
   Terminal,
   X,
   Zap,
-} from 'lucide-react';
+} from './Icons';
 import type { ConnectedDevice } from '../types';
 import { DFU_PORT_SPECS, type ChassisPortDef, type DfuPortSpec } from '../data/dfuPorts';
 import { GlassWorkbenchIcon } from './GlassIcons';
@@ -245,7 +245,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
           </div>
         </div>
         {activeDevice && autoMatchedId && (
-          <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 font-mono text-xs text-emerald-800 dark:text-emerald-300">
+          <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 font-mono text-xs text-emerald-300">
             Auto-matched connected target: {activeDevice.productType || activeDevice.modelName}
           </div>
         )}
@@ -288,7 +288,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSearch('')}
-                  className="text-blue-600 dark:text-blue-400 underline underline-offset-2"
+                  className="text-blue-400 underline underline-offset-2"
                 >
                   Clear filter
                 </button>
@@ -305,7 +305,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
                     onClick={() => setSelectedId(spec.id)}
                     className={`w-full rounded-md border px-3 py-2.5 text-left transition-colors ${
                       active
-                        ? 'border-blue-600 dark:border-blue-500 bg-blue-600/8 dark:bg-blue-500/12 text-[var(--wb-text)]'
+                        ? 'border-blue-500 bg-blue-500/12 text-[var(--wb-text)]'
                         : 'border-transparent bg-transparent text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)]'
                     }`}
                   >
@@ -313,15 +313,15 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
                       <span className="text-xs font-semibold truncate">{spec.family}</span>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {isConnectedMatch && (
-                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-emerald-700 dark:text-emerald-300">
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-emerald-300">
                             LIVE
                           </span>
                         )}
                         <span
                           className={`font-mono text-[10px] font-semibold ${
                             specT2
-                              ? 'text-amber-700 dark:text-amber-400'
-                              : 'text-blue-700 dark:text-blue-400'
+                              ? 'text-amber-400'
+                              : 'text-blue-400'
                           }`}
                         >
                           {specT2 ? 'T2' : 'M-Series'}
@@ -366,14 +366,14 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
               <span
                 className={
                   isT2
-                    ? 'text-amber-700 dark:text-amber-400 font-semibold'
-                    : 'text-blue-700 dark:text-blue-400 font-semibold'
+                    ? 'text-amber-400 font-semibold'
+                    : 'text-blue-400 font-semibold'
                 }
               >
                 {selected.firmwareRequired}
               </span>
               <span className="text-[var(--wb-border-strong)]">·</span>
-              <span className="text-emerald-700 dark:text-emerald-400">
+              <span className="text-emerald-400">
                 {selected.vdmSupported ? 'VDM Supported' : 'Manual Key Combo'}
               </span>
             </div>
@@ -381,8 +381,8 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
 
           {/* Model-Specific Warning Note (e.g. M4 base MBP false-detection port) */}
           {selected.warningNote && (
-            <div className="border-b border-amber-500/35 bg-amber-500/10 px-5 py-3 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
-              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="border-b border-amber-500/35 bg-amber-500/10 px-5 py-3 flex items-start gap-2.5 text-xs text-amber-200">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
               <div>
                 <span className="font-semibold">Model-Specific Hardware Caution: </span>
                 <span>{selected.warningNote}</span>
@@ -407,15 +407,15 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
               </div>
 
               {/* Machined Aluminum Chassis Edge with SVG Connectors */}
-              <div className="rounded-xl border border-slate-300 bg-slate-200/90 dark:border-slate-700 dark:bg-[#171B24] px-6 py-7 shadow-inner transition-colors">
+              <div className="rounded-xl border border-white/12 bg-[#0d121d]/90 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] px-6 py-7 shadow-inner transition-colors">
                 <div className="flex flex-wrap items-center justify-around gap-5">
                   {selected.ports.map((port) => (
                     <div key={port.id} className="flex flex-col items-center gap-2">
                       <div
                         className={`relative flex items-center justify-center rounded-lg px-2 py-1.5 transition-all ${
                           port.isDfu
-                            ? 'text-amber-600 dark:text-amber-400 ring-2 ring-amber-500/60 bg-amber-500/12 shadow-[0_0_18px_rgba(245,158,11,0.3)]'
-                            : 'text-slate-500 dark:text-slate-400'
+                            ? 'text-amber-400 ring-2 ring-amber-500/60 bg-amber-500/12 shadow-[0_0_18px_rgba(245,158,11,0.3)]'
+                            : 'text-slate-400'
                         }`}
                       >
                         <PortConnectorSvg port={port} />
@@ -424,14 +424,14 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
                         <div
                           className={`font-mono text-xs font-semibold ${
                             port.isDfu
-                              ? 'text-amber-800 dark:text-amber-400'
-                              : 'text-slate-700 dark:text-slate-400'
+                              ? 'text-amber-400'
+                              : 'text-slate-400'
                           }`}
                         >
                           {port.label}
                         </div>
                         {port.isDfu && (
-                          <div className="font-mono text-[10px] uppercase tracking-wider text-amber-700 dark:text-amber-300 font-semibold">
+                          <div className="font-mono text-[10px] uppercase tracking-wider text-amber-300 font-semibold">
                             ▲ DFU / 1.2V UART
                           </div>
                         )}
@@ -447,7 +447,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
           <div className="p-5 grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="space-y-3.5">
               <div className="flex items-start gap-2.5">
-                <Zap className="mt-0.5 h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                <Zap className="mt-0.5 h-4 w-4 text-amber-400 shrink-0" />
                 <div>
                   <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                     Exact DFU Receptacle
@@ -459,7 +459,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
               </div>
 
               <div className="flex items-start gap-2.5">
-                <Cable className="mt-0.5 h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                <Cable className="mt-0.5 h-4 w-4 text-blue-400 shrink-0" />
                 <div>
                   <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                     DFU Restore Cable
@@ -471,7 +471,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
               </div>
 
               <div className="flex items-start gap-2.5">
-                <Terminal className="mt-0.5 h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
+                <Terminal className="mt-0.5 h-4 w-4 text-violet-400 shrink-0" />
                 <div>
                   <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                     1.2V UART / VDM Cable
@@ -497,7 +497,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
               </div>
 
               <div className="flex items-start gap-2.5">
-                <Cpu className="mt-0.5 h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <Cpu className="mt-0.5 h-4 w-4 text-emerald-400 shrink-0" />
                 <div>
                   <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                     Auto-Matched Firmware Class
@@ -520,7 +520,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
       <div className={`grid grid-cols-1 gap-6 ${isDesktopApp ? '' : 'lg:grid-cols-2'}`}>
         <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-5 space-y-3">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            <ShieldCheck className="h-4 w-4 text-emerald-400" />
             <h3 className="text-sm font-semibold text-[var(--wb-text)]">
               USB-C Cable &amp; VDM Hardware Requirements
             </h3>
@@ -533,7 +533,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
               <strong className="text-[var(--wb-text)]">1.2V UART &amp; VDM:</strong> Requires a USB 3.1/3.2 SuperSpeed (5–10 Gbps) or passive Thunderbolt 3/4 cable (&lt;1m) with SBU1/SBU2 pins wired. Apple’s white 2m charge cable lacks SBU1/SBU2 lines and cannot carry 1.2V UART.
             </li>
             <li>
-              <strong className="text-amber-700 dark:text-amber-300">Host Tip:</strong> Use an Apple Silicon host Mac for one-click <span className="font-mono">macvdmtool</span> VDM triggers; Intel host Macs still perform full DFU Revive/Restore via <span className="font-mono">cfgutil</span>.
+              <strong className="text-amber-300">Host Tip:</strong> Use an Apple Silicon host Mac for one-click <span className="font-mono">macvdmtool</span> VDM triggers; Intel host Macs still perform full DFU Revive/Restore via <span className="font-mono">cfgutil</span>.
             </li>
           </ul>
         </section>
@@ -541,7 +541,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
         {!isDesktopApp && (
           <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-5 space-y-3">
             <div className="flex items-center gap-2">
-              <HardDrive className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              <HardDrive className="h-4 w-4 text-blue-400" />
               <h3 className="text-sm font-semibold text-[var(--wb-text)]">
                 macOS Hard-Drive Access for Auto-IPSW Discovery
               </h3>
@@ -550,7 +550,7 @@ export const DfuPortGuideView: React.FC<DfuPortGuideViewProps> = ({
               To automatically detect and pull firmware already downloaded by Apple Configurator or Finder into <span className="font-mono text-[var(--wb-text)]">./ipsw_cache</span>, grant your Terminal app Full Disk Access:
             </p>
             <div className="flex items-start gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3.5 py-2.5 text-xs text-[var(--wb-text-secondary)]">
-              <Info className="mt-0.5 h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+              <Info className="mt-0.5 h-4 w-4 text-blue-400 shrink-0" />
               <span>
                 <strong className="text-[var(--wb-text)]">System Settings → Privacy &amp; Security → Full Disk Access</strong> → enable <strong className="text-[var(--wb-text)]">Terminal</strong> (or iTerm2), then restart <span className="font-mono text-[var(--wb-text)]">./setup_and_run.sh</span>.
               </span>

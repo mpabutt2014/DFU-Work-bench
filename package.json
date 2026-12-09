@@ -19,9 +19,11 @@
     "version:sync": "node scripts/bump-version.mjs --sync-only"
   },
   "dependencies": {
+    "@iconify-icons/solar": "^2.0.10",
+    "@iconify/react": "^6.0.5",
+    "@phosphor-icons/react": "^2.1.10",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
-    "lucide-react": "^0.546.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0"

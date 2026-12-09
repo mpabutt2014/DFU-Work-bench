@@ -58,7 +58,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-slate-950/60 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-slate-950/75 backdrop-blur-md"
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
@@ -71,8 +71,12 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className={`wb-glass-surface animate-modal-enter relative w-full ${maxWidthClass} max-h-[90vh] overflow-y-auto rounded-xl border border-[var(--wb-border-strong)] bg-[var(--wb-elevated)] text-[var(--wb-text)] shadow-2xl focus:outline-none`}
+        className={`wb-glass-surface animate-modal-enter relative w-full ${maxWidthClass} max-h-[90vh] overflow-y-auto rounded-2xl border border-white/15 bg-[var(--wb-elevated)] text-[var(--wb-text)] shadow-[0_24px_64px_-12px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.22)] focus:outline-none`}
       >
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/35 to-transparent z-10"
+        />
         {children}
       </div>
     </div>,

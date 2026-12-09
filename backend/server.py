@@ -170,7 +170,7 @@ ALLOWED_FIRMWARE_HOSTS = ALLOWED_FIRMWARE_CDN_HOSTS | {"api.ipsw.me"}
 
 ECID_RE = re.compile(r"^(?:0x)?([0-9A-Fa-f]{4,32})$")
 IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9,._-]{2,48}$")
-SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,180}$")
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9.,_-]{3,180}$")
 SERIAL_PORT_RE = re.compile(r"^/dev/cu\.[A-Za-z0-9._-]+$")
 SERIAL_NUMBER_RE = re.compile(r"^[A-Za-z0-9-]{4,32}$")
 
@@ -185,6 +185,7 @@ TAG_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 IS_MACOS = platform.system() == "Darwin"
+HOST_IS_APPLE_SILICON = IS_MACOS and platform.machine().lower() in ("arm64", "aarch64")
 HOME_DIR = Path.home()
 
 # Standard macOS firmware cache directories used by Apple Configurator, Finder, and user drives.
@@ -1734,7 +1735,7 @@ APPLE_MODEL_MAP = {
 
 # Hardware Chip ID (CPID) -> (architecture, chipFamily, requiredFirmwareKind, fallbackApiIdentifier)
 CHIP_ID_MAP: dict[str, tuple[str, str, str, str]] = {
-    "0x8012": ("ibridge_t2", "Apple T2 (iBridgeOS)", "ibridge", "iBridge2,1"),
+    "0x8012": ("ibridge_t2", "Apple T2 (iBridgeOS)", "ibridge", "iBridge2,14"),
     "0x8103": ("apple_silicon", "Apple M1", "universal_mac", "MacBookAir10,1"),
     "0x6000": ("apple_silicon", "Apple M1 Pro", "universal_mac", "MacBookPro18,3"),
     "0x6001": ("apple_silicon", "Apple M1 Max", "universal_mac", "MacBookPro18,2"),
@@ -1848,7 +1849,7 @@ def classify_apple_device_hardware(
         arch, family, fw_kind, fallback_id = CHIP_ID_MAP[norm_cpid]
         api_id = ptype if (ptype and ptype not in ("Unknown", "Apple Silicon / T2 Target") and IDENTIFIER_RE.match(ptype)) else fallback_id
         if fw_kind == "ibridge" and not api_id.startswith("iBridge"):
-            api_id = "iBridge2,1"
+            api_id = "iBridge2,14"
         return {
             "architecture": arch,
             "chipFamily": family,
@@ -1857,7 +1858,7 @@ def classify_apple_device_hardware(
         }
 
     if any(ptype.startswith(pref) for pref in T2_INTEL_PREFIXES) or "ibridge" in mlow or "t2" in mlow:
-        api_id = ptype if ptype.startswith("iBridge") else "iBridge2,1"
+        api_id = ptype if ptype.startswith("iBridge") else "iBridge2,14"
         return {
             "architecture": "ibridge_t2",
             "chipFamily": "Apple T2 (iBridgeOS)",
@@ -1866,10 +1867,17 @@ def classify_apple_device_hardware(
         }
 
     if any(ptype.startswith(pref) for pref in APPLE_SILICON_PREFIXES) or any(
-        tok in mlow for tok in ("m1", "m2", "m3", "m4", "apple silicon")
+        tok in mlow for tok in ("m1", "m2", "m3", "m4", "m5", "apple silicon")
     ):
         api_id = ptype if (ptype and ptype not in ("Unknown", "Apple Silicon / T2 Target") and IDENTIFIER_RE.match(ptype)) else "MacBookAir10,1"
-        family = "Apple M1" if "m1" in mlow else "Apple M2" if "m2" in mlow else "Apple M3" if "m3" in mlow else "Apple M4" if "m4" in mlow else "Apple Silicon (M-Series)"
+        family = (
+            "Apple M5" if "m5" in mlow
+            else "Apple M4" if "m4" in mlow
+            else "Apple M3" if "m3" in mlow
+            else "Apple M2" if "m2" in mlow
+            else "Apple M1" if "m1" in mlow
+            else "Apple Silicon (M-Series)"
+        )
         return {
             "architecture": "apple_silicon",
             "chipFamily": family,
@@ -1891,6 +1899,523 @@ def classify_apple_device_hardware(
         "requiredFirmwareKind": "universal_mac",
         "fallbackApiIdentifier": ptype if (ptype and IDENTIFIER_RE.match(ptype)) else "MacBookAir10,1",
     }
+
+
+def _apple_silicon_dfu_port_hint(product_type: str, model_name: str) -> str:
+    """Return model-accurate DFU port guidance for Apple Silicon Macs (including M4/M5 port relocations)."""
+    pt = (product_type or "").strip()
+    mlow = (model_name or "").lower()
+
+    # M4 / M5 MacBook Air moved DFU to the FRONT left-side USB-C port
+    if pt in ("Mac16,12", "Mac16,13") or ("macbook air" in mlow and ("m4" in mlow or "m5" in mlow)):
+        return (
+            "WARNING (M4/M5 MacBook Air): Apple moved the DFU port to the FRONT left-side USB-C port "
+            "(closest to the trackpad/front edge), NOT the rear port beside MagSafe 3."
+        )
+
+    # Base M4 / M5 14" MacBook Pro (Mac16,1) moved DFU to the FRONT left-side USB-C port
+    if pt == "Mac16,1" or (
+        "macbook pro" in mlow
+        and "14" in mlow
+        and ("m4" in mlow or "m5" in mlow)
+        and "m4 pro" not in mlow
+        and "m4 max" not in mlow
+        and "m5 pro" not in mlow
+        and "m5 max" not in mlow
+    ):
+        return (
+            'WARNING (Base M4/M5 14" MacBook Pro): Apple moved the DFU port to the FRONT left-side USB-C port '
+            "(closest to the trackpad), NOT the rear port beside MagSafe 3."
+        )
+
+    # Mac Studio: rightmost rear Thunderbolt port next to 10GbE
+    if pt in ("Mac13,1", "Mac13,2", "Mac14,13", "Mac14,14", "Mac15,14", "Mac16,9") or "mac studio" in mlow:
+        return "Mac Studio: use the rear rightmost Thunderbolt port next to the 10Gb Ethernet port."
+
+    # Mac mini M4 / M4 Pro: center rear Thunderbolt port
+    if pt in ("Mac16,10", "Mac16,11") or ("mac mini" in mlow and ("m4" in mlow or "m5" in mlow)):
+        return "Mac mini (M4/M4 Pro): use the CENTER rear Thunderbolt port (middle of the three rear Thunderbolt ports)."
+
+    # Mac mini M1 / M2
+    if pt in ("Macmini9,1", "Mac14,3", "Mac14,12") or "mac mini" in mlow:
+        return "Mac mini (M1/M2): use the rear Thunderbolt port closest to the Ethernet port."
+
+    # iMac Apple Silicon
+    if pt.startswith("iMac21,") or pt in ("Mac15,4", "Mac15,5", "Mac16,2", "Mac16,3") or "imac" in mlow:
+        return "iMac (Apple Silicon): use the rear Thunderbolt port closest to the power cord."
+
+    # Mac Pro Apple Silicon
+    if pt == "Mac14,8" or "mac pro" in mlow:
+        return "Mac Pro (Apple Silicon): use the rear Thunderbolt port farthest from the power button."
+
+    return (
+        "Apple Silicon MacBooks: use the rear-left USB-C port beside MagSafe 3. "
+        '(Note: M4/M5 MacBook Air and base M4/M5 14" MacBook Pro moved DFU to the FRONT left-side port.)'
+    )
+
+
+def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Build a strict Apple hardware & software diagnostics workflow profile for the connected target.
+    Differentiates Intel Mac + Apple T2 (bridgeOS, CPID 0x8012) vs Apple Silicon (UniversalMac) vs iOS
+    and enforces host-architecture & target-architecture command guardrails.
+    """
+    host_arm64 = bool(HOST_IS_APPLE_SILICON)
+
+    if not device or not isinstance(device, dict):
+        arch = "unknown"
+        mode = "Unknown"
+        ptype = ""
+        mname = ""
+    else:
+        arch = str(device.get("architecture") or "").strip().lower()
+        mode = str(device.get("mode") or "Unknown").strip()
+        ptype = str(device.get("productType") or "").strip()
+        mname = str(device.get("modelName") or "").strip()
+        if arch not in ("ibridge_t2", "apple_silicon", "ios"):
+            hw = classify_apple_device_hardware(device.get("chipId"), ptype, mname)
+            arch = hw["architecture"]
+
+    if arch == "ibridge_t2":
+        return {
+            "profileId": "intel_t2",
+            "displayName": "Intel Mac + Apple T2 (bridgeOS)",
+            "shortBadge": "INTEL T2 · bridgeOS",
+            "firmwareClassLabel": "iBridgeOS (bridgeOS .ipsw)",
+            "requiredFirmwareKind": "ibridge",
+            "hostIsAppleSilicon": host_arm64,
+            "reviveEffect": "Repairs bridgeOS firmware & T2 recovery volume only. Preserves macOS and user data on the internal NVMe SSD.",
+            "restoreEffect": "Re-flashes bridgeOS and erases T2 Secure Enclave keybag + internal SSD encryption keys. Internal macOS volume will be wiped.",
+            "postRestoreNote": "T2 Erase & Restore flashes bridgeOS only — after the Mac reboots, hold Cmd+R (Internet Recovery) or boot a macOS USB installer to reinstall macOS.",
+            "dfuPortHint": 'Intel T2 MacBooks: front-left USB-C port closest to trackpad. T2 Mac mini (2018): rear rightmost TB port closest to HDMI. T2 iMac 27" / iMac Pro: rear rightmost TB port closest to Ethernet.',
+            "keyComboHint": "Power off completely, then hold Power + Right Shift + Left Option + Left Control for 3 seconds (screen stays black).",
+            "hostCompatibilityNote": (
+                "Host is Apple Silicon — fully compatible with cfgutil bridgeOS Revive/Restore. "
+                "AppleHPM VDM DFU and 1.2V SBU UART remain disabled because Intel T2 targets do not support Apple Silicon VDM triggers."
+                if host_arm64
+                else "Host is Intel Mac — fully compatible with cfgutil bridgeOS Revive/Restore over a direct passive USB-C cable."
+            ),
+            "technicianChecklist": [
+                "Verify AC power / battery >20% and confirm CD3215/CD3217 USB-C controller negotiates power cleanly.",
+                "Use an authentic iBridgeOS (.ipsw, ~700 MB) archive ONLY — UniversalMac macOS IPSWs are blocked for Intel T2 Macs.",
+                "Use a direct passive USB-C data cable — avoid active Thunderbolt 3 cables, docks, and external hubs.",
+                "Confirm target is on the designated T2 DFU port (front-left port closest to trackpad on MacBooks) using the 3-second T2 key combo.",
+                "After T2 Erase & Restore, plan to reinstall macOS via Cmd+R (Internet Recovery) or a bootable macOS USB installer.",
+            ],
+            "supportedCommands": {
+                "enterDfuVdm": False,
+                "enterRecovery": False,
+                "restart": True,
+                "revive": True,
+                "restore": True,
+                "uart1v2Serial": False,
+                "idevicesyslog": False,
+            },
+            "blockedCommandReasons": {
+                "enterDfuVdm": "Intel T2 targets do not support AppleHPM USB-PD VDM DFU triggering — use the 3-second T2 hardware key combo.",
+                "enterRecovery": "ideviceenterrecovery is an iOS-only command and is blocked for Intel T2 Macs.",
+                "uart1v2Serial": "Intel T2 Macs do not expose Apple Silicon 1.2V SBU1/SBU2 USB-C UART; blocked to prevent sending unsupported VDM serial signals.",
+                "idevicesyslog": "idevicesyslog is an iOS/iPadOS lockdownd stream and is blocked for Intel T2 DFU Macs.",
+            },
+            "stages": [
+                {
+                    "id": "t2_securerom",
+                    "key": "securerom",
+                    "label": "T2 SecureROM",
+                    "subtitle": "CPID 0x8012 · DFU 0x1227",
+                    "thresholdPct": 5,
+                    "failureHints": [
+                        "Error 9 / 4014: Check CD3215/CD3217 USB-C power rail, direct passive cable, and front-left DFU port.",
+                        "Accept any macOS 'Allow accessory to connect' prompt immediately.",
+                    ],
+                },
+                {
+                    "id": "t2_ibss",
+                    "key": "ibss",
+                    "label": "iBSS / iBEC",
+                    "subtitle": "bridgeOS Stage 1 & 2",
+                    "thresholdPct": 25,
+                    "failureHints": [
+                        "Error 4005 / 4013: USB bulk transfer drop during iBSS/iBEC handoff; inspect USB-C port and T2 DRAM rails.",
+                        "Error 75 / 78: Ensure host Apple Configurator is updated and iBridgeOS IPSW is currently signed.",
+                    ],
+                },
+                {
+                    "id": "t2_sep",
+                    "key": "sep",
+                    "label": "T2 SEP & NOR",
+                    "subtitle": "Secure Enclave & Keybag",
+                    "thresholdPct": 50,
+                    "failureHints": [
+                        "Error 4010 / 4042: Inspect T2 SPI NOR flash, Touch ID / Touch Bar flex shorts, and SLPS2R / SLPDDR rails.",
+                    ],
+                },
+                {
+                    "id": "t2_filesystem",
+                    "key": "filesystem",
+                    "label": "bridgeOS Volume",
+                    "subtitle": "T2 OS Flash & Personalization",
+                    "thresholdPct": 72,
+                    "failureHints": [
+                        "Error 4013 / 4047: Internal NVMe SSD rail fault (PP2V5_NAND_SSD0 / PP0V9_SSD0) or host personalization mismatch.",
+                    ],
+                },
+                {
+                    "id": "t2_seal",
+                    "key": "seal",
+                    "label": "Verify & Reboot",
+                    "subtitle": "T2 Ready (macOS via Cmd+R if Erased)",
+                    "thresholdPct": 92,
+                    "failureHints": [
+                        "After T2 Erase & Restore, hold Cmd+R at boot for Internet Recovery or attach a macOS USB installer.",
+                    ],
+                },
+            ],
+        }
+
+    if arch == "apple_silicon":
+        blocked_as: dict[str, str] = {
+            "enterRecovery": "ideviceenterrecovery is an iOS-only command and is blocked for Apple Silicon Macs.",
+            "idevicesyslog": "idevicesyslog is an iOS/iPadOS stream and is blocked for Apple Silicon Macs.",
+        }
+        if not host_arm64:
+            blocked_as["enterDfuVdm"] = (
+                "macvdmtool AppleHPM VDM requires an Apple Silicon host Mac — use the manual hardware key combo on Intel hosts."
+            )
+            blocked_as["uart1v2Serial"] = (
+                "1.2V SBU1/SBU2 UART trigger via macvdmtool requires an Apple Silicon host Mac."
+            )
+        return {
+            "profileId": "apple_silicon",
+            "displayName": "Apple Silicon Mac (UniversalMac)",
+            "shortBadge": "APPLE SILICON · UniversalMac",
+            "firmwareClassLabel": "UniversalMac macOS (.ipsw)",
+            "requiredFirmwareKind": "universal_mac",
+            "hostIsAppleSilicon": host_arm64,
+            "reviveEffect": "Updates iBoot, LLB, SEP, and System RecoveryOS without erasing the APFS macOS Data volume or user files.",
+            "restoreEffect": "Erases internal NVMe/APFS completely and flashes fresh iBoot, SEP, RecoveryOS, and full macOS directly to Setup Assistant.",
+            "postRestoreNote": "Apple Silicon Erase & Restore installs full macOS directly from the UniversalMac IPSW — the Mac boots straight into macOS Setup Assistant.",
+            "dfuPortHint": _apple_silicon_dfu_port_hint(ptype, mname),
+            "keyComboHint": "Power off, press & release Power once, then immediately press & hold Power + Left Control + Left Option + Right Shift for 10s, then release the 3 keys while holding Power until DFU enumerates.",
+            "hostCompatibilityNote": (
+                "Host is Apple Silicon — full AppleHPM USB-PD VDM support (1-click DFU trigger & 1.2V SBU1/SBU2 UART) plus cfgutil UniversalMac Revive/Restore."
+                if host_arm64
+                else "Host is Intel Mac — cfgutil UniversalMac Revive/Restore is supported, but AppleHPM VDM DFU and 1.2V SBU UART require an Apple Silicon host Mac."
+            ),
+            "technicianChecklist": [
+                "Use a direct passive USB-C data cable straight to the Host Mac — avoid external hubs and active Thunderbolt cables.",
+                "Verify Host macOS version is >= target UniversalMac IPSW version to avoid AMRestoreErrorDomain Error 10 / 4047.",
+                "Ensure >= 30 GB free SSD space on the Host Mac for IPSW staging and personalization.",
+                'Verify the exact model-specific DFU port (M4/M5 MacBook Air and base M4/M5 14" MBP use the FRONT-LEFT USB-C port).',
+                (
+                    "AppleHPM VDM is available on this Apple Silicon host for 1-click DFU trigger and 1.2V SBU1/SBU2 UART diagnostics."
+                    if host_arm64
+                    else "Intel host detected: AppleHPM VDM is unavailable — enter DFU using the 10-second manual hardware key combo."
+                ),
+            ],
+            "supportedCommands": {
+                "enterDfuVdm": host_arm64,
+                "enterRecovery": False,
+                "restart": True,
+                "revive": True,
+                "restore": True,
+                "uart1v2Serial": host_arm64,
+                "idevicesyslog": False,
+            },
+            "blockedCommandReasons": blocked_as,
+            "stages": [
+                {
+                    "id": "as_securerom",
+                    "key": "securerom",
+                    "label": "SecureROM DFU",
+                    "subtitle": "USB 0x1227 · BootROM Handshake",
+                    "thresholdPct": 5,
+                    "failureHints": [
+                        "Error 9 / 4014: Check direct passive USB-C cable, designated DFU port, and ACE2/CD3217 USB-PD negotiation.",
+                    ],
+                },
+                {
+                    "id": "as_ibss",
+                    "key": "ibss",
+                    "label": "iBSS Stage 1",
+                    "subtitle": "DRAM & LLB Initialization",
+                    "thresholdPct": 20,
+                    "failureHints": [
+                        "Error 4005 / 4014: SoC DRAM calibration or PMIC rail instability during iBSS load.",
+                    ],
+                },
+                {
+                    "id": "as_ibec",
+                    "key": "ibec",
+                    "label": "iBEC / RestoreOS",
+                    "subtitle": "APTicket & Restore Kernel",
+                    "thresholdPct": 40,
+                    "failureHints": [
+                        "Error 10 / 4047: Host macOS is older than target UniversalMac IPSW or TSS personalization failed.",
+                    ],
+                },
+                {
+                    "id": "as_sep",
+                    "key": "sep",
+                    "label": "SEP & System FW",
+                    "subtitle": "SEPOS, LLB & SPI NOR",
+                    "thresholdPct": 60,
+                    "failureHints": [
+                        "Error 4010 / 4042: Inspect SEP rails, lid angle / Touch ID flexes, and SPI NOR flash.",
+                    ],
+                },
+                {
+                    "id": "as_filesystem",
+                    "key": "filesystem",
+                    "label": "APFS / macOS",
+                    "subtitle": "NVMe Volume & RecoveryOS Flash",
+                    "thresholdPct": 78,
+                    "failureHints": [
+                        "Error 4013 / 21: ANS2 NAND controller timeout or corrupted APFS volume — try Erase & Restore if Revive fails.",
+                    ],
+                },
+                {
+                    "id": "as_seal",
+                    "key": "seal",
+                    "label": "APFS Seal & Boot",
+                    "subtitle": "Signed System Volume Verification",
+                    "thresholdPct": 93,
+                    "failureHints": [
+                        "After Erase & Restore, Mac boots straight into macOS Setup Assistant.",
+                    ],
+                },
+            ],
+        }
+
+    if arch == "ios":
+        is_normal = mode.lower() == "normal"
+        blocked_ios: dict[str, str] = {
+            "enterDfuVdm": "iOS / iPadOS devices do not support Mac AppleHPM USB-PD VDM DFU triggering — use the physical device button combo.",
+            "uart1v2Serial": "iOS / iPadOS devices do not expose Mac 1.2V SBU1/SBU2 USB-C UART via macvdmtool.",
+        }
+        if not is_normal:
+            blocked_ios["enterRecovery"] = (
+                f"ideviceenterrecovery requires Normal mode (target is currently in {mode} mode)."
+            )
+            blocked_ios["idevicesyslog"] = (
+                f"idevicesyslog requires Normal mode lockdownd pairing (target is currently in {mode} mode)."
+            )
+        return {
+            "profileId": "ios",
+            "displayName": "iPhone / iPad (iOS / iPadOS)",
+            "shortBadge": "iOS / iPadOS",
+            "firmwareClassLabel": "Model-Specific iOS / iPadOS (.ipsw)",
+            "requiredFirmwareKind": "ios",
+            "hostIsAppleSilicon": host_arm64,
+            "reviveEffect": "Updates iOS / iPadOS system firmware & Baseband while preserving user data (Update / Retain Data mode).",
+            "restoreEffect": "Factory erases internal NAND storage and flashes a clean signed iOS / iPadOS build.",
+            "postRestoreNote": "iOS / iPadOS Erase & Restore boots straight into Hello / Setup Assistant (Activation Lock applies if Find My was enabled).",
+            "dfuPortHint": "Connect directly to the Host Mac via a certified USB-C or Lightning cable (avoid unpowered hubs).",
+            "keyComboHint": "iPhone 8 & newer: tap Vol Up, tap Vol Down, hold Side 10s (black screen), hold Side + Vol Down 5s, release Side while holding Vol Down 10s.",
+            "hostCompatibilityNote": "Compatible with both Apple Silicon and Intel Host Macs via cfgutil, idevicerestore, and libimobiledevice.",
+            "technicianChecklist": [
+                "Confirm exact model identifier (e.g. iPhone16,2) — iOS IPSWs are strictly model-specific.",
+                "Verify battery charge >20% and direct USB-C / Lightning cable connection.",
+                "ideviceenterrecovery and idevicesyslog are only available in Normal mode with trusted USB pairing.",
+            ],
+            "supportedCommands": {
+                "enterDfuVdm": False,
+                "enterRecovery": is_normal,
+                "restart": True,
+                "revive": True,
+                "restore": True,
+                "uart1v2Serial": False,
+                "idevicesyslog": is_normal,
+            },
+            "blockedCommandReasons": blocked_ios,
+            "stages": [
+                {
+                    "id": "ios_securerom",
+                    "key": "securerom",
+                    "label": "SecureROM DFU",
+                    "subtitle": "USB 0x1227 · BootROM Handshake",
+                    "thresholdPct": 5,
+                    "failureHints": ["Error 9 / 4014: Check Lightning/USB-C cable and charging port pins."],
+                },
+                {
+                    "id": "ios_ibss",
+                    "key": "ibss",
+                    "label": "iBSS Stage 1",
+                    "subtitle": "DRAM & Bootloader Init",
+                    "thresholdPct": 20,
+                    "failureHints": ["Error 4005 / 4014: Power rail or DRAM fault during iBSS load."],
+                },
+                {
+                    "id": "ios_ibec",
+                    "key": "ibec",
+                    "label": "iBEC / Ramdisk",
+                    "subtitle": "APTicket & Restore Kernel",
+                    "thresholdPct": 40,
+                    "failureHints": ["Error 3194 / 4047: Ensure IPSW is currently signed by Apple TSS."],
+                },
+                {
+                    "id": "ios_sep",
+                    "key": "sep",
+                    "label": "SEP & Baseband",
+                    "subtitle": "Secure Enclave & Modem FW",
+                    "thresholdPct": 60,
+                    "failureHints": ["Error 4013 / -1: Check Face ID / proximity flex, baseband PMIC, and NAND."],
+                },
+                {
+                    "id": "ios_filesystem",
+                    "key": "filesystem",
+                    "label": "iOS Filesystem",
+                    "subtitle": "APFS System & Data Partition",
+                    "thresholdPct": 78,
+                    "failureHints": ["Error 4013 / 14: NAND storage fault or interrupted USB transfer."],
+                },
+                {
+                    "id": "ios_seal",
+                    "key": "seal",
+                    "label": "Verify & Reboot",
+                    "subtitle": "iOS Ready · Setup Assistant",
+                    "thresholdPct": 93,
+                    "failureHints": ["Device boots to Hello / Setup Assistant once verification finishes."],
+                },
+            ],
+        }
+
+    blocked_unknown: dict[str, str] = {
+        "enterRecovery": "ideviceenterrecovery is only supported for Normal-mode iOS / iPadOS targets.",
+        "idevicesyslog": "idevicesyslog is only supported for Normal-mode iOS / iPadOS targets.",
+    }
+    if not host_arm64:
+        blocked_unknown["enterDfuVdm"] = (
+            "macvdmtool AppleHPM VDM requires an Apple Silicon host Mac — use the manual hardware key combo on Intel hosts."
+        )
+        blocked_unknown["uart1v2Serial"] = (
+            "1.2V SBU1/SBU2 UART trigger via macvdmtool requires an Apple Silicon host Mac."
+        )
+    return {
+        "profileId": "unknown",
+        "displayName": "Awaiting Apple Target",
+        "shortBadge": "NO TARGET · AUTO-DETECT",
+        "firmwareClassLabel": "Auto-Detect on Connect (.ipsw)",
+        "requiredFirmwareKind": "other",
+        "hostIsAppleSilicon": host_arm64,
+        "reviveEffect": "Connect an Intel T2 or Apple Silicon Mac in DFU Mode to see architecture-specific Revive behavior.",
+        "restoreEffect": "Connect an Intel T2 or Apple Silicon Mac in DFU Mode to see architecture-specific Erase & Restore behavior.",
+        "postRestoreNote": "Intel T2 Erase & Restore flashes bridgeOS only (reinstall macOS via Cmd+R); Apple Silicon Erase & Restore flashes full macOS directly.",
+        "dfuPortHint": "Connect target directly to Host Mac via a passive USB-C data cable into the target's designated DFU port.",
+        "keyComboHint": "Connect target or choose Intel T2 (3s key combo) vs Apple Silicon (10s key combo).",
+        "hostCompatibilityNote": (
+            "Host is Apple Silicon — ready for AppleHPM VDM DFU, 1.2V UART, and cfgutil Revive/Restore for both T2 and Apple Silicon targets."
+            if host_arm64
+            else "Host is Intel Mac — ready for cfgutil Revive/Restore; AppleHPM VDM DFU and 1.2V UART require an Apple Silicon host."
+        ),
+        "technicianChecklist": [
+            "Use a direct passive USB-C data cable plugged straight into the Host Mac.",
+            "Verify >= 30 GB free host disk space for IPSW staging.",
+            "Confirm whether target is Intel T2 (iBridgeOS) or Apple Silicon (UniversalMac) before flashing.",
+        ],
+        "supportedCommands": {
+            "enterDfuVdm": host_arm64,
+            "enterRecovery": False,
+            "restart": True,
+            "revive": True,
+            "restore": True,
+            "uart1v2Serial": host_arm64,
+            "idevicesyslog": False,
+        },
+        "blockedCommandReasons": blocked_unknown,
+        "stages": [
+            {
+                "id": "gen_securerom",
+                "key": "securerom",
+                "label": "SecureROM DFU",
+                "subtitle": "USB 0x1227 Handshake",
+                "thresholdPct": 5,
+                "failureHints": ["Connect target directly via passive USB-C cable into the DFU port."],
+            },
+            {
+                "id": "gen_ibss",
+                "key": "ibss",
+                "label": "iBSS Stage 1",
+                "subtitle": "Bootloader Stage 1",
+                "thresholdPct": 20,
+                "failureHints": ["Check cable stability and target power rails."],
+            },
+            {
+                "id": "gen_ibec",
+                "key": "ibec",
+                "label": "iBEC / RestoreOS",
+                "subtitle": "Bootloader Stage 2",
+                "thresholdPct": 40,
+                "failureHints": ["Verify signed IPSW matches target architecture."],
+            },
+            {
+                "id": "gen_sep",
+                "key": "sep",
+                "label": "SEP & Firmware",
+                "subtitle": "Secure Enclave & NOR",
+                "thresholdPct": 60,
+                "failureHints": ["Inspect SEP rails and SPI NOR if Error 4010 occurs."],
+            },
+            {
+                "id": "gen_filesystem",
+                "key": "filesystem",
+                "label": "OS Filesystem",
+                "subtitle": "BridgeOS / APFS Write",
+                "thresholdPct": 78,
+                "failureHints": ["Inspect NAND / SSD rails if write stalls."],
+            },
+            {
+                "id": "gen_seal",
+                "key": "seal",
+                "label": "Verify & Reboot",
+                "subtitle": "Final Seal Verification",
+                "thresholdPct": 93,
+                "failureHints": ["Wait for target reboot to complete before disconnecting USB-C."],
+            },
+        ],
+    }
+
+
+def _build_firmware_mismatch_detail(profile: dict[str, Any], filename: str, actual_kind: str) -> str:
+    req_kind = profile.get("requiredFirmwareKind", "other")
+    display = profile.get("displayName", "Connected Apple Target")
+    fw_label = profile.get("firmwareClassLabel", req_kind)
+    if profile.get("profileId") == "intel_t2":
+        return (
+            f"Incompatible firmware blocked: {display} requires '{req_kind}' ({fw_label}, ~700 MB), "
+            f"but '{filename}' is '{actual_kind}'. Flashing UniversalMac macOS or iOS IPSWs onto an Intel T2 Mac is unsupported — "
+            f"flash iBridgeOS first, then reinstall macOS via Cmd+R if erased."
+        )
+    if profile.get("profileId") == "apple_silicon":
+        return (
+            f"Incompatible firmware blocked: {display} requires '{req_kind}' ({fw_label}), "
+            f"but '{filename}' is '{actual_kind}'. iBridgeOS (Intel T2) and iOS IPSWs cannot be flashed onto Apple Silicon Macs."
+        )
+    return (
+        f"Incompatible firmware blocked: {display} requires '{req_kind}' ({fw_label}), "
+        f"but '{filename}' is '{actual_kind}'."
+    )
+
+
+async def _resolve_target_device_for_guard(
+    canonical_ecid: Optional[str],
+    *,
+    refresh_if_empty: bool = False,
+) -> Optional[dict[str, Any]]:
+    devices = state.get("devices") or []
+    if canonical_ecid:
+        match = next((d for d in devices if d.get("ecid") == canonical_ecid), None)
+        if match is not None:
+            return match
+    elif devices:
+        return devices[0]
+
+    if refresh_if_empty and not devices:
+        devices = await get_current_devices()
+        if canonical_ecid:
+            return next((d for d in devices if d.get("ecid") == canonical_ecid), None)
+        return devices[0] if devices else None
+    return None
 
 
 
@@ -2601,8 +3126,9 @@ def pull_system_ipsw_files(
     source_paths: Optional[list[str]] = None,
     mode: Literal["copy", "link"] = "link",
     deep_mac_scan: bool = True,
+    precomputed_scan: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    scan = scan_macos_system_ipsws(deep_mac_scan=deep_mac_scan)
+    scan = precomputed_scan if precomputed_scan is not None else scan_macos_system_ipsws(deep_mac_scan=deep_mac_scan)
     allowed_discovered = {item["sourcePath"]: item for item in scan["discovered"]}
     targets = (
         [allowed_discovered[p] for p in source_paths if p in allowed_discovered]
@@ -2680,20 +3206,48 @@ def match_ipsw_for_identifier(
     identifier: Optional[str],
     firmware_kind: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    if firmware_kind == "ibridge" or (identifier and identifier.startswith("iBridge")):
-        matches = [f for f in files if f.get("firmwareKind") == "ibridge" or "ibridge" in f.get("filename", "").lower()]
+    if firmware_kind == "ibridge" or (not firmware_kind and identifier and identifier.startswith("iBridge")):
+        matches = [
+            f
+            for f in files
+            if f.get("firmwareKind") == "ibridge"
+            or (
+                f.get("firmwareKind") in (None, "", "other")
+                and "ibridge" in f.get("filename", "").lower()
+            )
+        ]
         matches.sort(key=parse_version_sort_key, reverse=True)
         return matches
 
     if firmware_kind == "universal_mac" or (
-        identifier and any(identifier.startswith(pref) for pref in APPLE_SILICON_PREFIXES)
+        not firmware_kind and identifier and any(identifier.startswith(pref) for pref in APPLE_SILICON_PREFIXES)
     ):
         matches = [
             f
             for f in files
             if f.get("firmwareKind") == "universal_mac"
-            or "universalmac" in f.get("filename", "").lower()
-            or (identifier and identifier in (f.get("supportedDevices") or []))
+            or (
+                f.get("firmwareKind") in (None, "", "other")
+                and (
+                    "universalmac" in f.get("filename", "").lower()
+                    or (identifier and identifier in (f.get("supportedDevices") or []))
+                )
+            )
+        ]
+        matches.sort(key=parse_version_sort_key, reverse=True)
+        return matches
+
+    if firmware_kind == "ios" or (not firmware_kind and identifier and identifier.startswith(("iPhone", "iPad"))):
+        matches = [
+            f
+            for f in files
+            if f.get("firmwareKind") == "ios"
+            and (
+                not identifier
+                or f.get("identifier") == identifier
+                or identifier in (f.get("supportedDevices") or [])
+                or identifier.lower() in f.get("filename", "").lower()
+            )
         ]
         matches.sort(key=parse_version_sort_key, reverse=True)
         return matches
@@ -2719,6 +3273,8 @@ def select_best_ipsw_for_device(
     fw_kind = device.get("requiredFirmwareKind")
     ptype = device.get("productType")
     matches = match_ipsw_for_identifier(cached_files, ptype, firmware_kind=fw_kind)
+    if fw_kind in ("ibridge", "universal_mac", "ios"):
+        matches = [m for m in matches if m.get("firmwareKind") == fw_kind]
     if not matches:
         return None
     if ptype and ptype not in ("Unknown", "Apple Silicon / T2 Target"):
@@ -2729,23 +3285,23 @@ def select_best_ipsw_for_device(
 
 
 # ------------------------------------------------------------------------------
-# Simulated Lab Demo State (Includes both Apple M1 and Apple T2 iBridgeOS targets)
+# Simulated Lab Demo State (Includes both Apple Silicon M4 Max and Intel T2 targets)
 # ------------------------------------------------------------------------------
 DEMO_DEVICES_TEMPLATE = [
     {
         "ecid": "0x000F9210A47B1104",
         "ecidDecimal": str(int("0x000F9210A47B1104", 16)),
-        "udid": "00008103-001428C11A02801E",
-        "productType": "MacBookAir10,1",
-        "modelName": "MacBook Air (M1, 2020)",
-        "chipId": "0x8103",
-        "boardId": "0x22",
+        "udid": "00006041-001428C11A02801E",
+        "productType": "Mac16,5",
+        "modelName": "MacBook Pro 16\" (M4 Max, 2024)",
+        "chipId": "0x6041",
+        "boardId": "0x06",
         "mode": "DFU",
         "serialNumber": "FVFHX2M4Q6LR",
         "serialSource": "cached",
         "usbLocation": "0x02100000 (Left Rear DFU Port)",
         "bootromRegisters": {
-            "srtg": "iBoot-5281.0.0.100.45",
+            "srtg": "iBoot-11881.41.5",
             "cpfm": "0x03 (Production)",
             "scep": "0x01",
             "sdom": "0x01 (Darwin)",
@@ -3139,6 +3695,7 @@ def _enrich_device_with_firmware_match(dev: dict[str, Any], cached_files: list[d
     dev["recommendedIpswVersion"] = best_ipsw.get("version") if best_ipsw else None
     dev["recommendedIpswBuild"] = best_ipsw.get("buildId") if best_ipsw else None
     dev["recommendedIpswKind"] = best_ipsw.get("firmwareKind") if best_ipsw else hw["requiredFirmwareKind"]
+    dev["workflowProfile"] = build_device_workflow_profile(dev)
     return dev
 
 
@@ -3194,25 +3751,46 @@ async def _auto_ensure_firmware_for_device(
         cached = load_ipsw_cache_list(force=immediate)
         best = select_best_ipsw_for_device(cached, dev)
 
-        # Step 1: If missing in local cache, automatically pull from Finder / Apple Configurator / Downloads
-        if not best and settings.get("autoPullSystemIpsw", True):
+        # Step 1: Scan local MacBook folders (Downloads, Desktop, Apple Configurator, Finder, custom folders)
+        # and auto-link the newest matching firmwareKind IPSW if cache is empty OR if a newer local build exists.
+        if settings.get("autoPullSystemIpsw", True) and not state["demo_mode"]:
             await _update_firmware_auto_state(
                 phase="scanning_local",
-                message=f"Searching Finder & Apple Configurator caches for {chip_family} ({fw_kind})...",
+                message=f"Scanning MacBook folders (Downloads, Desktop, Apple Configurator, custom) for {chip_family} ({fw_kind})...",
                 targetEcid=ecid,
                 targetIdentifier=ptype,
                 targetChipFamily=chip_family,
                 firmwareKind=fw_kind,
-                selectedFilename=None,
+                selectedFilename=best["filename"] if best else None,
                 activeDownloadJobId=None,
                 downloadProgress=0,
             )
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
-            cached = load_ipsw_cache_list(force=True)
-            best = select_best_ipsw_for_device(cached, dev)
-            if best:
-                _enrich_device_with_firmware_match(dev, cached)
+            sys_scan = await loop.run_in_executor(None, scan_macos_system_ipsws, True)
+            sys_matches = [
+                m
+                for m in match_ipsw_for_identifier(sys_scan.get("discovered", []), ptype, firmware_kind=fw_kind)
+                if m.get("firmwareKind") == fw_kind
+            ]
+            if sys_matches:
+                newest_local = sys_matches[0]
+                is_newer_local = (
+                    best is None
+                    or _compare_version_tuples(newest_local.get("version", ""), best.get("version", "")) > 0
+                )
+                if is_newer_local:
+                    await loop.run_in_executor(
+                        None,
+                        pull_system_ipsw_files,
+                        [newest_local["sourcePath"]],
+                        "link",
+                        False,
+                        sys_scan,
+                    )
+                    cached = load_ipsw_cache_list(force=True)
+                    best = select_best_ipsw_for_device(cached, dev)
+                    if best:
+                        _enrich_device_with_firmware_match(dev, cached)
 
         # Step 2: Query signed Apple servers (cached with TTL) to check latest authentic signed build
         await _update_firmware_auto_state(
@@ -3439,6 +4017,7 @@ async def health() -> dict[str, Any]:
         "platform": platform.system(),
         "osRelease": platform.mac_ver()[0] if IS_MACOS else platform.release(),
         "arch": platform.machine(),
+        "hostIsAppleSilicon": bool(HOST_IS_APPLE_SILICON),
         "demoMode": state["demo_mode"],
         "tools": tools,
         "paths": {
@@ -4232,6 +4811,34 @@ async def enter_dfu(req: EnterDfuRequest) -> dict[str, Any]:
     async with job_lock:
         _assert_no_active_flash_job(allow_dfu=True)
     canonical_ecid = normalize_ecid(req.ecid) if req.ecid else None
+    target_device = await _resolve_target_device_for_guard(
+        canonical_ecid,
+        refresh_if_empty=bool(state["demo_mode"]),
+    )
+    workflow_profile = build_device_workflow_profile(target_device)
+
+    # Hard-block USB-PD VDM DFU on targets that never support AppleHPM VDM (Intel T2 & iOS)
+    if target_device is not None and workflow_profile["profileId"] in ("intel_t2", "ios"):
+        raise HTTPException(
+            status_code=400,
+            detail=workflow_profile["blockedCommandReasons"].get(
+                "enterDfuVdm",
+                "USB-PD VDM DFU trigger is not supported for this target architecture.",
+            ),
+        )
+    # In live mode, also hard-block macvdmtool on non-Apple-Silicon hosts or whenever profile disallows it
+    if not state["demo_mode"] and (
+        not HOST_IS_APPLE_SILICON
+        or (target_device is not None and not workflow_profile["supportedCommands"]["enterDfuVdm"])
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=workflow_profile["blockedCommandReasons"].get(
+                "enterDfuVdm",
+                "macvdmtool AppleHPM VDM requires an Apple Silicon host Mac — use the manual hardware key combo on Intel hosts.",
+            ),
+        )
+
     job_id = f"dfu-{str(uuid.uuid4())[:8]}"
     attempt_meta: Optional[dict[str, Any]] = None
     if canonical_ecid:
@@ -4547,12 +5154,23 @@ async def restart_target_device(req: EnterDfuRequest) -> dict[str, Any]:
         _assert_no_active_flash_job(allow_dfu=True)
     job_id = f"reboot-{str(uuid.uuid4())[:8]}"
     canonical_ecid = normalize_ecid(req.ecid) if req.ecid else None
-    target_device = next(
-        (d for d in state.get("devices", []) if canonical_ecid and d.get("ecid") == canonical_ecid),
-        state.get("devices", [None])[0] if state.get("devices") else None,
+    target_device = await _resolve_target_device_for_guard(
+        canonical_ecid,
+        refresh_if_empty=bool(state["demo_mode"]),
     )
     if not canonical_ecid and target_device:
         canonical_ecid = target_device.get("ecid")
+    workflow_profile = build_device_workflow_profile(target_device)
+    profile_id = workflow_profile["profileId"]
+    planned_tool = (
+        "cfgutil"
+        if profile_id == "intel_t2"
+        else ("cfgutil / macvdmtool" if (profile_id == "apple_silicon" and HOST_IS_APPLE_SILICON) else "cfgutil")
+        if profile_id == "apple_silicon"
+        else "irecovery / idevicediagnostics"
+        if profile_id == "ios"
+        else "cfgutil / macvdmtool"
+    )
 
     state["active_job"] = {
         "jobId": job_id,
@@ -4560,7 +5178,7 @@ async def restart_target_device(req: EnterDfuRequest) -> dict[str, Any]:
         "mode": "dfu",
         "stage": "Restarting Target",
         "progressPercent": 20,
-        "toolUsed": "macvdmtool / irecovery",
+        "toolUsed": planned_tool,
         "status": "running",
         "verdict": None,
         "attemptLogFile": None,
@@ -4570,15 +5188,16 @@ async def restart_target_device(req: EnterDfuRequest) -> dict[str, Any]:
     }
 
     if state["demo_mode"]:
+        demo_tool = "cfgutil" if profile_id == "intel_t2" else ("cfgutil / macvdmtool" if profile_id == "apple_silicon" else planned_tool)
         await emit_job_log(
             job_id,
             "Sending Reset Signal",
             50,
-            f"Sending USB-PD reboot command to {canonical_ecid or 'target'}...",
+            f"Sending restart command via {demo_tool} to {canonical_ecid or 'target'} ({workflow_profile['shortBadge']})...",
             "running",
             canonical_ecid,
             "dfu",
-            tool_used="macvdmtool",
+            tool_used=demo_tool,
         )
         await asyncio.sleep(0.45)
         for dev in state["demo_devices"]:
@@ -4590,66 +5209,106 @@ async def restart_target_device(req: EnterDfuRequest) -> dict[str, Any]:
             job_id,
             "Restart Sent",
             100,
-            "Target Mac restarted and returned to Normal boot state.",
+            f"Target restarted via {demo_tool} and returned to Normal boot state.",
             "completed",
             canonical_ecid,
             "dfu",
             verdict="passed",
-            tool_used="macvdmtool",
+            tool_used=demo_tool,
         )
         if canonical_ecid:
-            await device_db.append_history(canonical_ecid, "dfu", "info", "Restarted target device via workbench.")
-        return {"ok": True, "jobId": job_id, "message": "Target Mac restarted cleanly."}
+            await device_db.append_history(canonical_ecid, "dfu", "info", f"Restarted target device via {demo_tool}.")
+        return {"ok": True, "jobId": job_id, "toolUsed": demo_tool, "message": f"Target restarted cleanly via {demo_tool}."}
 
     executed_tool = ""
     last_error = ""
     succeeded = False
     mode_now = (target_device or {}).get("mode", "")
     udid_now = (target_device or {}).get("udid", "")
-
-    # 1. If in Recovery/RestoreOS, irecovery reboot cleanly exits Recovery
-    irec_bin = resolve_tool_binary("irecovery")
-    if not succeeded and irec_bin and mode_now in ("Recovery", "RestoreOS"):
-        executed_tool = "irecovery"
-        base = [irec_bin]
-        if canonical_ecid:
-            base.extend(["-e", canonical_ecid])
-        await run_cmd([*base, "-c", "setenv auto-boot true"], timeout=6.0)
-        await run_cmd([*base, "-c", "saveenv"], timeout=6.0)
-        rc, out, err = await run_cmd([*base, "-c", "reboot"], timeout=8.0)
-        if rc == 0:
-            succeeded = True
-        else:
-            last_error = (err or out).strip()
-
-    # 2. Try macvdmtool reboot over USB-PD VDM (works even from DFU on Apple Silicon hosts)
-    if not succeeded:
-        rc, out, err = await run_macvdmtool("reboot", use_elevation=req.useElevation)
-        if rc == 0:
-            executed_tool = "macvdmtool"
-            succeeded = True
-        elif err.strip():
-            last_error = err.strip()
-
-    # 3. Try cfgutil restart
     cfg_bin = resolve_tool_binary("cfgutil")
-    if not succeeded and cfg_bin and canonical_ecid:
-        rc, out, err = await run_cmd([cfg_bin, "-e", canonical_ecid, "restart"], timeout=12.0)
-        if rc == 0:
-            executed_tool = "cfgutil"
-            succeeded = True
-        elif (err or out).strip():
-            last_error = (err or out).strip()
 
-    # 4. Try idevicediagnostics restart (Normal mode usbmuxd)
-    diag_bin = resolve_tool_binary("idevicediagnostics")
-    if not succeeded and diag_bin and udid_now:
-        rc, out, err = await run_cmd([diag_bin, "-u", udid_now, "restart"], timeout=10.0)
-        if rc == 0:
-            executed_tool = "idevicediagnostics"
-            succeeded = True
-        elif (err or out).strip():
-            last_error = (err or out).strip()
+    if profile_id == "intel_t2":
+        # Intel T2: ONLY cfgutil -e <ecid> restart is permitted.
+        # NEVER send macvdmtool reboot, iOS irecovery setenv auto-boot, or idevicediagnostics!
+        if cfg_bin and canonical_ecid:
+            executed_tool = "cfgutil"
+            rc, out, err = await run_cmd([cfg_bin, "-e", canonical_ecid, "restart"], timeout=12.0)
+            if rc == 0:
+                succeeded = True
+            elif (err or out).strip():
+                last_error = (err or out).strip()
+        else:
+            last_error = (
+                "Intel T2 restart requires Apple Configurator (cfgutil -e <ecid> restart). "
+                "macvdmtool and iOS irecovery commands are blocked for Intel T2 Macs."
+            )
+    elif profile_id == "apple_silicon":
+        # Apple Silicon: cfgutil first, then macvdmtool reboot ONLY on an Apple Silicon host.
+        # NEVER send iOS irecovery setenv auto-boot or idevicediagnostics!
+        if cfg_bin and canonical_ecid:
+            rc, out, err = await run_cmd([cfg_bin, "-e", canonical_ecid, "restart"], timeout=12.0)
+            if rc == 0:
+                executed_tool = "cfgutil"
+                succeeded = True
+            elif (err or out).strip():
+                last_error = (err or out).strip()
+        if not succeeded and HOST_IS_APPLE_SILICON:
+            rc, out, err = await run_macvdmtool("reboot", use_elevation=req.useElevation)
+            if rc == 0:
+                executed_tool = "macvdmtool"
+                succeeded = True
+            elif (err or out).strip():
+                last_error = (err or out).strip()
+        elif not succeeded and not last_error:
+            last_error = (
+                "Could not restart Apple Silicon target via cfgutil (and AppleHPM macvdmtool reboot requires an Apple Silicon host Mac)."
+            )
+    elif profile_id == "ios":
+        # iOS / iPadOS: irecovery (Recovery/RestoreOS), cfgutil, or idevicediagnostics (Normal). NEVER macvdmtool.
+        irec_bin = resolve_tool_binary("irecovery")
+        if not succeeded and irec_bin and mode_now in ("Recovery", "RestoreOS"):
+            executed_tool = "irecovery"
+            base = [irec_bin]
+            if canonical_ecid:
+                base.extend(["-e", canonical_ecid])
+            await run_cmd([*base, "-c", "setenv auto-boot true"], timeout=6.0)
+            await run_cmd([*base, "-c", "saveenv"], timeout=6.0)
+            rc, out, err = await run_cmd([*base, "-c", "reboot"], timeout=8.0)
+            if rc == 0:
+                succeeded = True
+            else:
+                last_error = (err or out).strip()
+        if not succeeded and cfg_bin and canonical_ecid:
+            rc, out, err = await run_cmd([cfg_bin, "-e", canonical_ecid, "restart"], timeout=12.0)
+            if rc == 0:
+                executed_tool = "cfgutil"
+                succeeded = True
+            elif (err or out).strip():
+                last_error = (err or out).strip()
+        diag_bin = resolve_tool_binary("idevicediagnostics")
+        if not succeeded and diag_bin and udid_now:
+            rc, out, err = await run_cmd([diag_bin, "-u", udid_now, "restart"], timeout=10.0)
+            if rc == 0:
+                executed_tool = "idevicediagnostics"
+                succeeded = True
+            elif (err or out).strip():
+                last_error = (err or out).strip()
+    else:
+        # Unknown / untracked target: cfgutil first, then macvdmtool ONLY on Apple Silicon hosts
+        if cfg_bin and canonical_ecid:
+            rc, out, err = await run_cmd([cfg_bin, "-e", canonical_ecid, "restart"], timeout=12.0)
+            if rc == 0:
+                executed_tool = "cfgutil"
+                succeeded = True
+            elif (err or out).strip():
+                last_error = (err or out).strip()
+        if not succeeded and HOST_IS_APPLE_SILICON:
+            rc, out, err = await run_macvdmtool("reboot", use_elevation=req.useElevation)
+            if rc == 0:
+                executed_tool = "macvdmtool"
+                succeeded = True
+            elif (err or out).strip():
+                last_error = (err or out).strip()
 
     if succeeded:
         msg = f"Restart command sent successfully via {executed_tool}."
@@ -4690,12 +5349,39 @@ async def enter_recovery_mode(req: EnterDfuRequest) -> dict[str, Any]:
         _assert_no_active_flash_job(allow_dfu=True)
     job_id = f"rec-{str(uuid.uuid4())[:8]}"
     canonical_ecid = normalize_ecid(req.ecid) if req.ecid else None
-    target_device = next(
-        (d for d in state.get("devices", []) if canonical_ecid and d.get("ecid") == canonical_ecid),
-        state.get("devices", [None])[0] if state.get("devices") else None,
+    target_device = await _resolve_target_device_for_guard(
+        canonical_ecid,
+        refresh_if_empty=bool(state["demo_mode"]),
     )
     if not canonical_ecid and target_device:
         canonical_ecid = target_device.get("ecid")
+
+    workflow_profile = build_device_workflow_profile(target_device)
+    if target_device is not None:
+        if workflow_profile["profileId"] in ("intel_t2", "apple_silicon"):
+            raise HTTPException(
+                status_code=400,
+                detail=workflow_profile["blockedCommandReasons"].get(
+                    "enterRecovery",
+                    "ideviceenterrecovery is an iOS-only command and is blocked for Mac targets.",
+                ),
+            )
+        if target_device.get("mode") == "DFU":
+            raise HTTPException(
+                status_code=400,
+                detail=workflow_profile["blockedCommandReasons"].get(
+                    "enterRecovery",
+                    "Target is currently in SecureROM DFU Mode (0x1227) and cannot receive ideviceenterrecovery.",
+                ),
+            )
+        if not workflow_profile["supportedCommands"]["enterRecovery"] and target_device.get("mode") != "Recovery":
+            raise HTTPException(
+                status_code=400,
+                detail=workflow_profile["blockedCommandReasons"].get(
+                    "enterRecovery",
+                    "ideviceenterrecovery is only supported for Normal-mode iOS / iPadOS targets.",
+                ),
+            )
 
     state["active_job"] = {
         "jobId": job_id,
@@ -4993,41 +5679,62 @@ async def pull_device_info(req: InfoPullRequest) -> dict[str, Any]:
                 "success",
             )
 
+        demo_hw = classify_apple_device_hardware(
+            merged.get("chipId"),
+            merged.get("productType"),
+            merged.get("modelName"),
+        )
+        demo_arch = demo_hw["architecture"]
+
         if probe_flags["normal_usb"]:
-            t0 = time.monotonic()
-            stage_map["normal_usb"]["status"] = "running"
-            await _emit("normal_usb", "Querying usbmuxd (ideviceinfo) & system_profiler SPUSBDataType...")
-            await asyncio.sleep(0.35)
-            stage_map["normal_usb"]["durationMs"] = int((time.monotonic() - t0) * 1000)
-            if merged["mode"] == "Normal" and demo_dev.get("serialNumber"):
-                _set_serial(demo_dev["serialNumber"], "live_normal")
-                merged["osVersion"] = "15.3.2"
-                merged["buildVersion"] = "24D81"
-                merged["activationState"] = "Activated"
-                stage_map["normal_usb"]["status"] = "completed"
-                stage_map["normal_usb"]["fieldsFoundCount"] = 5
-                stage_map["normal_usb"]["summary"] = f"Live Normal-mode serial & OS build read"
+            if demo_arch in ("ibridge_t2", "apple_silicon") and merged["mode"] in ("DFU", "Recovery"):
+                stage_map["normal_usb"]["status"] = "skipped"
+                stage_map["normal_usb"]["durationMs"] = 0
+                stage_map["normal_usb"]["fieldsFoundCount"] = 0
+                stage_map["normal_usb"]["summary"] = "Skipped — not applicable for Mac DFU target"
+                await _emit("normal_usb", stage_map["normal_usb"]["summary"])
             else:
-                stage_map["normal_usb"]["status"] = "completed"
-                stage_map["normal_usb"]["fieldsFoundCount"] = 2
-                stage_map["normal_usb"]["summary"] = "USB descriptor parsed (SecureROM DFU omits USB serial)"
-            await _emit("normal_usb", stage_map["normal_usb"]["summary"])
+                t0 = time.monotonic()
+                stage_map["normal_usb"]["status"] = "running"
+                await _emit("normal_usb", "Querying usbmuxd (ideviceinfo) & system_profiler SPUSBDataType...")
+                await asyncio.sleep(0.35)
+                stage_map["normal_usb"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+                if merged["mode"] == "Normal" and demo_dev.get("serialNumber"):
+                    _set_serial(demo_dev["serialNumber"], "live_normal")
+                    merged["osVersion"] = "15.3.2"
+                    merged["buildVersion"] = "24D81"
+                    merged["activationState"] = "Activated"
+                    stage_map["normal_usb"]["status"] = "completed"
+                    stage_map["normal_usb"]["fieldsFoundCount"] = 5
+                    stage_map["normal_usb"]["summary"] = "Live Normal-mode serial & OS build read"
+                else:
+                    stage_map["normal_usb"]["status"] = "completed"
+                    stage_map["normal_usb"]["fieldsFoundCount"] = 2
+                    stage_map["normal_usb"]["summary"] = "USB descriptor parsed (SecureROM DFU omits USB serial)"
+                await _emit("normal_usb", stage_map["normal_usb"]["summary"])
 
         if probe_flags["serial_uart"]:
-            t0 = time.monotonic()
-            stage_map["serial_uart"]["status"] = "running"
-            await _emit("serial_uart", "Inspecting USB-C Serial debug console (/dev/cu.debug-console)...")
-            await asyncio.sleep(0.3)
-            stage_map["serial_uart"]["durationMs"] = int((time.monotonic() - t0) * 1000)
-            if state.get("serial_active") and demo_dev.get("serialNumber"):
-                _set_serial(demo_dev["serialNumber"], "live_serial")
-                stage_map["serial_uart"]["status"] = "completed"
-                stage_map["serial_uart"]["fieldsFoundCount"] = 2
-                stage_map["serial_uart"]["summary"] = "Extracted SrNm from attached serial UART"
-            else:
+            if demo_arch == "ibridge_t2":
                 stage_map["serial_uart"]["status"] = "skipped"
-                stage_map["serial_uart"]["summary"] = "No active USB-C serial console attached"
-            await _emit("serial_uart", stage_map["serial_uart"]["summary"])
+                stage_map["serial_uart"]["durationMs"] = 0
+                stage_map["serial_uart"]["fieldsFoundCount"] = 0
+                stage_map["serial_uart"]["summary"] = "Skipped — Intel T2 does not expose 1.2V SBU UART"
+                await _emit("serial_uart", stage_map["serial_uart"]["summary"])
+            else:
+                t0 = time.monotonic()
+                stage_map["serial_uart"]["status"] = "running"
+                await _emit("serial_uart", "Inspecting USB-C Serial debug console (/dev/cu.debug-console)...")
+                await asyncio.sleep(0.3)
+                stage_map["serial_uart"]["durationMs"] = int((time.monotonic() - t0) * 1000)
+                if state.get("serial_active") and demo_dev.get("serialNumber"):
+                    _set_serial(demo_dev["serialNumber"], "live_serial")
+                    stage_map["serial_uart"]["status"] = "completed"
+                    stage_map["serial_uart"]["fieldsFoundCount"] = 2
+                    stage_map["serial_uart"]["summary"] = "Extracted SrNm from attached serial UART"
+                else:
+                    stage_map["serial_uart"]["status"] = "skipped"
+                    stage_map["serial_uart"]["summary"] = "No active USB-C serial console attached"
+                await _emit("serial_uart", stage_map["serial_uart"]["summary"])
 
         if probe_flags["ecid_cache"]:
             t0 = time.monotonic()
@@ -5212,10 +5919,32 @@ async def pull_device_info(req: InfoPullRequest) -> dict[str, Any]:
                 else "No DFU or Recovery device answered irecovery/cfgutil"
             )
 
+        # Compute interim hardware architecture so unsupported probes never send invalid signals to Macs / T2
+        tracked_hint = next(
+            (
+                d
+                for d in (state.get("devices") or [])
+                if (target_ecid and d.get("ecid") == target_ecid)
+                or (merged["ecid"] and d.get("ecid") == merged["ecid"])
+            ),
+            (state.get("devices") or [None])[0] if (not target_ecid and not merged["ecid"]) else None,
+        )
+        interim_chip = merged.get("chipId") or (tracked_hint.get("chipId") if tracked_hint else "")
+        interim_ptype = merged.get("productType") or (tracked_hint.get("productType") if tracked_hint else "")
+        interim_mname = merged.get("modelName") or (tracked_hint.get("modelName") if tracked_hint else "")
+        interim_mode = merged.get("mode") if merged.get("mode") not in ("", "Unknown") else ((tracked_hint or {}).get("mode") or "Unknown")
+        interim_arch = classify_apple_device_hardware(interim_chip, interim_ptype, interim_mname)["architecture"]
+
         # ------------------------------------------------------------------
         # Stage 2: Normal Mode & USB Bus (ideviceinfo, system_profiler, ioreg)
         # ------------------------------------------------------------------
-        if probe_flags["normal_usb"]:
+        if probe_flags["normal_usb"] and interim_arch in ("ibridge_t2", "apple_silicon") and interim_mode in ("DFU", "Recovery"):
+            stage_map["normal_usb"]["status"] = "skipped"
+            stage_map["normal_usb"]["durationMs"] = 0
+            stage_map["normal_usb"]["fieldsFoundCount"] = 0
+            stage_map["normal_usb"]["summary"] = "Skipped — not applicable for Mac DFU target"
+            await _emit("normal_usb", stage_map["normal_usb"]["summary"])
+        elif probe_flags["normal_usb"]:
             t0 = time.monotonic()
             stage_map["normal_usb"]["status"] = "running"
             found_count = 0
@@ -5360,10 +6089,24 @@ async def pull_device_info(req: InfoPullRequest) -> dict[str, Any]:
                 else "No Normal-mode usbmuxd session active (device may be in DFU)"
             )
 
+        # Refresh interim architecture in case Stage 2 discovered a T2 / Apple Silicon USB descriptor
+        if interim_arch == "unknown" and (merged.get("chipId") or merged.get("productType")):
+            interim_arch = classify_apple_device_hardware(
+                merged.get("chipId"),
+                merged.get("productType"),
+                merged.get("modelName"),
+            )["architecture"]
+
         # ------------------------------------------------------------------
         # Stage 3: USB-C Serial Debug Console (buffered frames + optional read)
         # ------------------------------------------------------------------
-        if probe_flags["serial_uart"]:
+        if probe_flags["serial_uart"] and interim_arch == "ibridge_t2":
+            stage_map["serial_uart"]["status"] = "skipped"
+            stage_map["serial_uart"]["durationMs"] = 0
+            stage_map["serial_uart"]["fieldsFoundCount"] = 0
+            stage_map["serial_uart"]["summary"] = "Skipped — Intel T2 does not expose 1.2V SBU UART"
+            await _emit("serial_uart", stage_map["serial_uart"]["summary"])
+        elif probe_flags["serial_uart"]:
             t0 = time.monotonic()
             stage_map["serial_uart"]["status"] = "running"
             found_count = 0
@@ -5532,6 +6275,7 @@ async def pull_device_info(req: InfoPullRequest) -> dict[str, Any]:
         merged["modelName"] = APPLE_MODEL_MAP.get(merged.get("productType", ""), hw.get("chipFamily") or "Apple MacBook")
     elif merged.get("productType") in APPLE_MODEL_MAP:
         merged["modelName"] = APPLE_MODEL_MAP[merged["productType"]]
+    merged["workflowProfile"] = build_device_workflow_profile(merged)
 
     # Persist merged snapshot to ECID device database and session log
     saved_log_file: Optional[str] = None
@@ -6176,9 +6920,37 @@ async def ipsw_auto_resolve(req: IpswAutoResolveRequest) -> dict[str, Any]:
             "firmwareAuto": dict(state["firmware_auto"]),
         }
 
-    # Step 2: Check ./ipsw_cache/
+    # Step 2: Check ./ipsw_cache/ (strictly filtered to inferred_kind) and compare against local MacBook folders
     cached = load_ipsw_cache_list(force=True)
     matches = match_ipsw_for_identifier(cached, req.identifier, firmware_kind=inferred_kind)
+    if inferred_kind in ("ibridge", "universal_mac", "ios"):
+        matches = [m for m in matches if m.get("firmwareKind") == inferred_kind]
+
+    if matches and load_settings().get("autoPullSystemIpsw", True) and not state["demo_mode"]:
+        loop = asyncio.get_running_loop()
+        sys_scan_existing = await loop.run_in_executor(None, scan_macos_system_ipsws, True)
+        sys_matches_existing = [
+            m
+            for m in match_ipsw_for_identifier(sys_scan_existing.get("discovered", []), req.identifier, firmware_kind=inferred_kind)
+            if (not inferred_kind or m.get("firmwareKind") == inferred_kind)
+        ]
+        if sys_matches_existing and _compare_version_tuples(
+            sys_matches_existing[0].get("version", ""), matches[0].get("version", "")
+        ) > 0:
+            pull_newer = await loop.run_in_executor(
+                None,
+                pull_system_ipsw_files,
+                [sys_matches_existing[0]["sourcePath"]],
+                "link",
+                False,
+                sys_scan_existing,
+            )
+            if pull_newer.get("pulled"):
+                cached = load_ipsw_cache_list(force=True)
+                matches = match_ipsw_for_identifier(cached, req.identifier, firmware_kind=inferred_kind)
+                if inferred_kind in ("ibridge", "universal_mac", "ios"):
+                    matches = [m for m in matches if m.get("firmwareKind") == inferred_kind]
+
     if matches:
         # Also check if a newer signed Apple version exists when autoUpdateFirmware is enabled
         api_id = "iBridge2,14" if inferred_kind == "ibridge" and not req.identifier.startswith("iBridge") else req.identifier
@@ -6229,17 +7001,22 @@ async def ipsw_auto_resolve(req: IpswAutoResolveRequest) -> dict[str, Any]:
             "remoteLatest": remote,
         }
 
-    # Step 3: Run Whole-MacBook Firmware Analyzer (Finder + Apple Configurator + Spotlight + Drive) & pull into cache
+    # Step 3: Run Whole-MacBook Firmware Analyzer (Downloads + Desktop + Apple Configurator + Finder + custom folders) & pull newest matching firmwareKind
     loop = asyncio.get_running_loop()
     scan = await loop.run_in_executor(None, scan_macos_system_ipsws, True)
-    sys_matches = match_ipsw_for_identifier(scan["discovered"], req.identifier, firmware_kind=inferred_kind)
+    sys_matches = [
+        m
+        for m in match_ipsw_for_identifier(scan["discovered"], req.identifier, firmware_kind=inferred_kind)
+        if (not inferred_kind or m.get("firmwareKind") == inferred_kind)
+    ]
     if sys_matches:
         pull_res = await loop.run_in_executor(
             None,
             pull_system_ipsw_files,
             [sys_matches[0]["sourcePath"]],
             "link",
-            True,
+            False,
+            scan,
         )
         if pull_res["pulled"]:
             pulled_entry = pull_res["pulled"][0]
@@ -6478,15 +7255,13 @@ def validate_ipsw_file_for_device(
         ) from exc
 
     ipsw_kind = classify_ipsw_firmware_kind(ipsw_path.name, None, supported_devices)
-    if target_device and target_device.get("requiredFirmwareKind") in ("ibridge", "universal_mac"):
-        req_kind = target_device["requiredFirmwareKind"]
-        if ipsw_kind in ("ibridge", "universal_mac") and ipsw_kind != req_kind:
+    if target_device:
+        target_profile = build_device_workflow_profile(target_device)
+        req_kind = target_profile["requiredFirmwareKind"]
+        if req_kind in ("ibridge", "universal_mac", "ios") and ipsw_kind != req_kind:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    f"Firmware architecture mismatch blocked: connected target requires '{req_kind}' "
-                    f"({target_device.get('chipFamily')}), but '{ipsw_path.name}' is '{ipsw_kind}'."
-                ),
+                detail=_build_firmware_mismatch_detail(target_profile, ipsw_path.name, ipsw_kind),
             )
 
     return {
@@ -6543,61 +7318,94 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
     if req.mode == "restore" and (req.confirmErase or "").strip() != "RESTORE":
         raise HTTPException(status_code=400, detail="Destructive Erase & Restore requires typing RESTORE confirmation.")
 
-    # Ensure we have up-to-date target hardware/architecture telemetry for this ECID
+    # Ensure we have up-to-date target hardware/architecture telemetry & workflowProfile for this ECID
     target_device = next((d for d in state.get("devices", []) if d.get("ecid") == canonical_ecid), None)
     if target_device is None:
         refreshed_devices = await get_current_devices()
         target_device = next((d for d in refreshed_devices if d.get("ecid") == canonical_ecid), None)
 
-    req_kind = target_device.get("requiredFirmwareKind") if target_device else None
+    workflow_profile = build_device_workflow_profile(target_device)
+    req_kind = workflow_profile["requiredFirmwareKind"] if target_device else None
     requested_filename = (req.ipswFilename or "").strip()
     auto_corrected_note: Optional[str] = None
     selected_filename = requested_filename
     pending_download_record: Optional[dict[str, Any]] = None
 
-    # Detect mismatch on requested filename and auto-correct if autoSelectLatest is enabled
+    # Strict architecture guardrail: ALWAYS hard-reject an explicitly requested IPSW whose firmwareKind
+    # does not match the target's workflowProfile.requiredFirmwareKind (never flash cross-architecture IPSWs!).
     if (
         selected_filename
         and selected_filename.upper() != "AUTO"
         and target_device
-        and req_kind in ("ibridge", "universal_mac")
+        and req_kind in ("ibridge", "universal_mac", "ios")
     ):
         sel_kind = classify_ipsw_firmware_kind(selected_filename, "", [])
-        if sel_kind in ("ibridge", "universal_mac") and sel_kind != req_kind:
-            if req.autoSelectLatest:
-                auto_corrected_note = (
-                    f"Auto-corrected mismatched firmware '{selected_filename}' ({sel_kind}) -> "
-                    f"selecting latest {req_kind} IPSW for {target_device.get('chipFamily')}."
-                )
-                selected_filename = "AUTO"
-            else:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Firmware architecture mismatch blocked: connected target requires '{req_kind}' "
-                        f"({target_device.get('chipFamily')}), but '{selected_filename}' is '{sel_kind}'."
-                    ),
-                )
+        # If the file exists locally in cache, inspect its actual BuildManifest.plist firmwareKind too
+        try:
+            candidate_path = validate_safe_path(IPSW_CACHE_DIR, selected_filename, ".ipsw", allow_symlink_file=True)
+            if candidate_path.exists():
+                cached_meta = validate_ipsw_file_for_device(candidate_path, target_device)
+                sel_kind = str(cached_meta.get("firmwareKind") or sel_kind)
+        except HTTPException as exc:
+            # Propagate 400 validation / architecture mismatch immediately; ignore 404 when checking demo / name-only
+            if exc.status_code == 400:
+                raise
+        if sel_kind != req_kind:
+            raise HTTPException(
+                status_code=400,
+                detail=_build_firmware_mismatch_detail(workflow_profile, selected_filename, sel_kind),
+            )
 
-    # Auto-resolve latest architecture-matched IPSW (local cache -> Finder/Configurator -> active download -> Apple signed CDN)
+    # Auto-resolve latest architecture-matched IPSW (strictly filtered to req_kind ONLY!)
     if not selected_filename or selected_filename.upper() == "AUTO":
         cached_now = load_ipsw_cache_list(force=True)
-        best = select_best_ipsw_for_device(cached_now, target_device) if target_device else (cached_now[0] if cached_now else None)
+        best = (
+            select_best_ipsw_for_device(cached_now, target_device)
+            if target_device
+            else (cached_now[0] if cached_now else None)
+        )
 
         if not best and not state["demo_mode"]:
-            # Step A: Check Finder / Apple Configurator / Downloads automatically
+            # Step A: Scan local MacBook folders (Downloads, Desktop, Apple Configurator, custom) strictly for req_kind
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", True)
+            sys_scan = await loop.run_in_executor(None, scan_macos_system_ipsws, True)
+            if target_device and req_kind in ("ibridge", "universal_mac", "ios"):
+                sys_matches = [
+                    m
+                    for m in match_ipsw_for_identifier(
+                        sys_scan.get("discovered", []),
+                        target_device.get("productType"),
+                        firmware_kind=req_kind,
+                    )
+                    if m.get("firmwareKind") == req_kind
+                ]
+                if sys_matches:
+                    await loop.run_in_executor(
+                        None,
+                        pull_system_ipsw_files,
+                        [sys_matches[0]["sourcePath"]],
+                        "link",
+                        False,
+                        sys_scan,
+                    )
+            else:
+                await loop.run_in_executor(None, pull_system_ipsw_files, None, "link", False, sys_scan)
             cached_now = load_ipsw_cache_list(force=True)
-            best = select_best_ipsw_for_device(cached_now, target_device) if target_device else (cached_now[0] if cached_now else None)
+            best = (
+                select_best_ipsw_for_device(cached_now, target_device)
+                if target_device
+                else (cached_now[0] if cached_now else None)
+            )
 
         if best:
             selected_filename = best["filename"]
         elif state["demo_mode"] and target_device:
             selected_filename = (
-                "iBridge2,1_8.5_21P5072_Restore.ipsw"
+                "iBridge2,14_8.5_21P5072_Restore.ipsw"
                 if req_kind == "ibridge"
-                else "UniversalMac_15.1.1_24B91_Restore.ipsw"
+                else "iPhone16,2_18.2_22C152_Restore.ipsw"
+                if req_kind == "ios"
+                else "UniversalMac_15.2_24C101_Restore.ipsw"
             )
         else:
             # Step B: Check if a background download for this architecture is ALREADY running
@@ -6735,15 +7543,31 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 await _record_line("fw-auto", auto_corrected_note, current_stage, 5)
 
             if state["demo_mode"]:
-                stages = [
-                    ("Loading IPSW", 8, "demo-engine", f"Verified & loaded local offline archive ./ipsw_cache/{selected_filename}"),
-                    ("Sending iBSS", 25, "device-uart", f"[iBoot-DFU] ECID {canonical_ecid}: Uploaded signed iBSS stage 1 (100%) — DRAM calibrated"),
-                    ("Sending iBEC", 46, "device-uart", f"[iBoot-DFU] APTicket verified; booted signed iBEC into Recovery/RestoreOS handoff (100%)"),
-                    ("Flashing SEP", 68, "device-uart", f"[SEP/LLB] Updating SEPOS enclave firmware, LLB, and SPI NOR partitions (100%)"),
-                    ("Restoring Filesystem", 88, "device-uart", f"[APFS] Writing macOS/BridgeOS filesystem image & system volume ({action_label}) (92%)"),
-                    ("Verifying APFS Seal", 96, "device-uart", "[APFS] Verified APFS cryptographic seal, SEP nonce, and BootROM secure boot chain (0 errors)."),
-                    ("Complete", 100, "demo-engine", f"{action_label} completed cleanly for {canonical_ecid}. Device rebooting."),
-                ]
+                if workflow_profile["profileId"] == "intel_t2":
+                    stages = [
+                        ("T2 SecureROM", 8, "demo-engine", f"Verified iBridgeOS archive ./ipsw_cache/{selected_filename} for Intel T2 (CPID 0x8012)"),
+                        ("Sending iBSS", 28, "cfgutil", f"[T2-DFU] ECID {canonical_ecid}: Uploaded signed bridgeOS iBSS & iBEC stage 1/2 (100%)"),
+                        ("Flashing SEP", 54, "cfgutil", f"[T2-SEP] Updating T2 Secure Enclave firmware, SPI NOR, and keybag ({action_label}) (100%)"),
+                        ("Restoring Filesystem", 78, "cfgutil", f"[bridgeOS] Flashing bridgeOS volume & Apple TSS personalization (90%)"),
+                        (
+                            "Verifying APFS Seal",
+                            95,
+                            "cfgutil",
+                            "[bridgeOS] Verified T2 bridgeOS cryptographic seal. "
+                            + ("Note: Hold Cmd+R after reboot to reinstall macOS." if req.mode == "restore" else "macOS & user data preserved."),
+                        ),
+                        ("Complete", 100, "demo-engine", f"{action_label} completed cleanly for Intel T2 {canonical_ecid}."),
+                    ]
+                else:
+                    stages = [
+                        ("Loading IPSW", 8, "demo-engine", f"Verified & loaded UniversalMac archive ./ipsw_cache/{selected_filename}"),
+                        ("Sending iBSS", 25, "device-uart", f"[iBoot-DFU] ECID {canonical_ecid}: Uploaded signed iBSS stage 1 (100%) — DRAM calibrated"),
+                        ("Sending iBEC", 46, "device-uart", f"[iBoot-DFU] APTicket verified; booted signed iBEC into Recovery/RestoreOS handoff (100%)"),
+                        ("Flashing SEP", 68, "device-uart", f"[SEP/LLB] Updating SEPOS enclave firmware, LLB, and SPI NOR partitions (100%)"),
+                        ("Restoring Filesystem", 88, "device-uart", f"[APFS] Writing macOS System & RecoveryOS volume ({action_label}) (92%)"),
+                        ("Verifying APFS Seal", 96, "device-uart", "[APFS] Verified APFS cryptographic seal, SEP nonce, and BootROM secure boot chain (0 errors)."),
+                        ("Complete", 100, "demo-engine", f"{action_label} completed cleanly for {canonical_ecid}. Device rebooting."),
+                    ]
                 for st_name, pct, src, msg in stages:
                     await _record_line(src, msg, st_name, pct)
                     await asyncio.sleep(0.35)
@@ -7226,6 +8050,43 @@ async def get_serial_ports() -> dict[str, Any]:
 
 @app.post("/api/serial/start")
 async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
+    canonical_ecid_guard = normalize_ecid(req.ecid) if req.ecid else None
+    target_device = await _resolve_target_device_for_guard(
+        canonical_ecid_guard,
+        refresh_if_empty=bool(state["demo_mode"]),
+    )
+    workflow_profile = build_device_workflow_profile(target_device)
+
+    if req.mode in ("attach", "reboot_serial"):
+        if target_device is not None and workflow_profile["profileId"] in ("intel_t2", "ios"):
+            raise HTTPException(
+                status_code=400,
+                detail=workflow_profile["blockedCommandReasons"].get(
+                    "uart1v2Serial",
+                    "1.2V SBU1/SBU2 USB-C UART is not supported for this target architecture.",
+                ),
+            )
+        if not state["demo_mode"] and (
+            not HOST_IS_APPLE_SILICON
+            or (target_device is not None and not workflow_profile["supportedCommands"]["uart1v2Serial"])
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=workflow_profile["blockedCommandReasons"].get(
+                    "uart1v2Serial",
+                    "1.2V SBU1/SBU2 UART trigger via macvdmtool requires an Apple Silicon host Mac.",
+                ),
+            )
+    elif req.mode == "idevicesyslog":
+        if target_device is not None and not workflow_profile["supportedCommands"]["idevicesyslog"]:
+            raise HTTPException(
+                status_code=400,
+                detail=workflow_profile["blockedCommandReasons"].get(
+                    "idevicesyslog",
+                    "idevicesyslog is an iOS/iPadOS Normal-mode stream and is blocked for this target.",
+                ),
+            )
+
     await stop_serial_stream_internal()
 
     if req.port and not state["demo_mode"]:
@@ -7817,12 +8678,32 @@ async def device_preflight(
         }
     )
 
-    # (d) Selected / recommended IPSW cached & verified
+    workflow_profile = build_device_workflow_profile(target_device)
+
+    # (d) Selected / recommended IPSW cached, verified & architecture-matched
     cached_files = await asyncio.to_thread(load_ipsw_cache_list)
     selected_name = (ipsw or "").strip() or (target_device.get("recommendedIpsw") if target_device else None)
     matched_entry = next((c for c in cached_files if selected_name and c.get("filename") == selected_name), None)
+    req_fw_kind = workflow_profile["requiredFirmwareKind"]
     if matched_entry is not None:
-        if matched_entry.get("verified"):
+        if (
+            target_device is not None
+            and req_fw_kind in ("ibridge", "universal_mac", "ios")
+            and matched_entry.get("firmwareKind") != req_fw_kind
+        ):
+            checks.append(
+                {
+                    "id": "ipsw_ready",
+                    "label": "Cached & Verified IPSW Firmware",
+                    "status": "fail",
+                    "detail": _build_firmware_mismatch_detail(
+                        workflow_profile,
+                        matched_entry["filename"],
+                        str(matched_entry.get("firmwareKind") or "other"),
+                    ),
+                }
+            )
+        elif matched_entry.get("verified"):
             checks.append(
                 {
                     "id": "ipsw_ready",
@@ -7913,6 +8794,7 @@ async def device_preflight(
         "freeDiskBytes": free_bytes,
         "freeDiskGb": free_gb,
         "checks": checks,
+        "workflowProfile": workflow_profile,
         "timestamp": utc_now_iso(),
     }
 

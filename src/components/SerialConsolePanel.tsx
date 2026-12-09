@@ -7,17 +7,19 @@ import {
   ChevronUp,
   Download,
   Loader2,
+  Lock,
   Pause,
   Play,
   RefreshCw,
   Search,
   Send,
+  ShieldAlert,
   Sparkles,
   Square,
   Terminal,
   Trash2,
   X,
-} from 'lucide-react';
+} from './Icons';
 import { GlassWorkbenchIcon } from './GlassIcons';
 import { ConfirmDialog } from './ConfirmDialog';
 import type {
@@ -31,6 +33,7 @@ import type {
 } from '../types';
 import {
   SERIAL_FILTER_TAGS,
+  buildFallbackWorkflowProfile,
   formatBytes,
   formatTimestampShort,
 } from '../data/dfuPorts';
@@ -104,6 +107,20 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
   const [panicError, setPanicError] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const workflow = useMemo(
+    () => activeDevice?.workflowProfile ?? buildFallbackWorkflowProfile(activeDevice),
+    [activeDevice]
+  );
+
+  const uartBlocked = Boolean(activeDevice && !workflow.supportedCommands.uart1v2Serial);
+  const syslogBlocked = Boolean(activeDevice && !workflow.supportedCommands.idevicesyslog);
+  const uartBlockedReason =
+    workflow.blockedCommandReasons.uart1v2Serial ||
+    '1.2V SBU1/SBU2 VDM UART is unsupported on this target/host architecture — blocked to prevent unsupported signals.';
+  const syslogBlockedReason =
+    workflow.blockedCommandReasons.idevicesyslog ||
+    'idevicesyslog requires an iOS/iPadOS Normal-mode lockdownd session and is blocked for Macs in DFU.';
 
   const isSyslogMode =
     serialActive &&
@@ -201,6 +218,8 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
   };
 
   const handleStart = async (mode: SerialCaptureMode) => {
+    if ((mode === 'attach' || mode === 'reboot_serial') && uartBlocked) return;
+    if (mode === 'idevicesyslog' && syslogBlocked) return;
     setStartingMode(mode);
     try {
       setActiveMode(mode);
@@ -332,7 +351,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
           <span
             className={
               serialActive
-                ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                ? 'text-emerald-400 font-semibold'
                 : 'text-[var(--wb-text-muted)]'
             }
           >
@@ -346,7 +365,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               <button
                 type="button"
                 onClick={() => setOnlyErrors((v) => !v)}
-                className="inline-flex items-center gap-1 text-red-700 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300"
+                className="inline-flex items-center gap-1 text-red-400 hover:text-red-300"
               >
                 <AlertOctagon className="h-3.5 w-3.5" />
                 <span>
@@ -364,38 +383,60 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={startingMode !== null}
+              disabled={startingMode !== null || uartBlocked}
+              title={uartBlocked ? uartBlockedReason : 'Attach 1.2V SBU1/SBU2 UART via macvdmtool'}
               onClick={() => void handleStart('attach')}
-              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                uartBlocked
+                  ? 'border border-amber-500/35 bg-amber-500/10 text-amber-300/75 cursor-not-allowed opacity-70'
+                  : 'bg-cyan-600 border border-cyan-400/30 text-white hover:bg-cyan-500 disabled:opacity-50'
+              }`}
             >
-              <Play className="h-3.5 w-3.5" />
-              <span>{startingMode === 'attach' ? 'Attaching...' : 'Attach 1.2V UART'}</span>
+              {uartBlocked ? <Lock className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              <span>
+                {uartBlocked
+                  ? 'Attach 1.2V UART (Blocked)'
+                  : startingMode === 'attach'
+                    ? 'Attaching...'
+                    : 'Attach 1.2V UART'}
+              </span>
             </button>
 
             <button
               type="button"
-              disabled={startingMode !== null}
+              disabled={startingMode !== null || uartBlocked}
+              title={uartBlocked ? uartBlockedReason : 'Reboot target into 1.2V UART boot serial via macvdmtool'}
               onClick={() => void handleStart('reboot_serial')}
-              className="inline-flex items-center gap-1.5 rounded-md border border-amber-600/45 bg-amber-500/12 px-3 py-2 text-xs font-medium text-amber-800 hover:bg-amber-500/20 dark:border-amber-500/50 dark:text-amber-300 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                uartBlocked
+                  ? 'border-amber-500/30 bg-amber-500/8 text-amber-300/70 cursor-not-allowed opacity-65'
+                  : 'border-amber-500/45 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20 disabled:opacity-50'
+              }`}
             >
-              <Terminal className="h-3.5 w-3.5" />
-              <span>Reboot + Boot Serial</span>
+              {uartBlocked ? <Lock className="h-3.5 w-3.5" /> : <Terminal className="h-3.5 w-3.5" />}
+              <span>{uartBlocked ? 'Reboot + Serial (Blocked)' : 'Reboot + Boot Serial'}</span>
             </button>
 
             <button
               type="button"
-              disabled={startingMode !== null}
+              disabled={startingMode !== null || syslogBlocked}
+              title={syslogBlocked ? syslogBlockedReason : 'Stream iOS/iPadOS lockdownd system log via idevicesyslog'}
               onClick={() => void handleStart('idevicesyslog')}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                syslogBlocked
+                  ? 'border-white/10 bg-white/5 text-slate-400 cursor-not-allowed opacity-60'
+                  : 'border-white/15 bg-[var(--wb-surface-alt)] text-slate-100 hover:bg-white/10 disabled:opacity-50'
+              }`}
             >
-              <span>idevicesyslog</span>
+              {syslogBlocked && <Lock className="h-3.5 w-3.5 text-slate-400" />}
+              <span>{syslogBlocked ? 'idevicesyslog (iOS Only)' : 'idevicesyslog'}</span>
             </button>
 
             {serialActive && (
               <button
                 type="button"
                 onClick={() => void onStopSerial()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-red-600/50 bg-red-500/12 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-500/20 dark:border-red-500/60 dark:text-red-300 whitespace-nowrap shrink-0 transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-md border border-red-500/55 bg-red-500/15 px-3 py-2 text-xs font-semibold text-red-300 hover:bg-red-500/25 whitespace-nowrap shrink-0 transition-colors"
               >
                 <Square className="h-3.5 w-3.5" />
                 <span>Stop</span>
@@ -457,12 +498,42 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
           </div>
         </div>
 
+        {/* Hardware Command Guard Banner (Blocks Unsupported VDM UART / iOS Syslog Signals) */}
+        {activeDevice && (uartBlocked || syslogBlocked) && (
+          <div
+            role="status"
+            className="flex flex-wrap items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200"
+          >
+            <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-amber-200">
+                  Architecture Hardware Guard Active
+                </span>
+                <span className="rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                  {workflow.shortBadge}
+                </span>
+              </div>
+              {uartBlocked && (
+                <p className="text-[11px] leading-relaxed text-amber-200/90">
+                  <strong className="text-amber-300">1.2V VDM UART Blocked:</strong> {uartBlockedReason}
+                </p>
+              )}
+              {syslogBlocked && (
+                <p className="text-[11px] leading-relaxed text-slate-300">
+                  <strong className="text-slate-200">idevicesyslog Locked:</strong> {syslogBlockedReason}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Selected Port Hardware Metadata Strip */}
         {activePortMeta && (
           <div className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-1.5 font-mono text-[11px] text-[var(--wb-text-secondary)]">
             <span className="font-semibold text-[var(--wb-text)]">{activePortMeta.path}</span>
             {activePortMeta.isAppleDebug && (
-              <span className="rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+              <span className="rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                 Apple Debug UART
               </span>
             )}
@@ -495,8 +566,8 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                   className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? tag === 'panic' || tag === 'error'
-                        ? 'border-red-600/50 bg-red-500/12 text-red-800 dark:border-red-500/60 dark:text-red-300 font-medium'
-                        : 'border-blue-600/50 bg-blue-500/12 text-blue-800 dark:border-blue-500/60 dark:text-blue-300 font-medium'
+                        ? 'border-red-500/55 bg-red-500/15 text-red-300 font-medium'
+                        : 'border-cyan-500/55 bg-cyan-500/15 text-cyan-300 font-medium'
                       : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]'
                   }`}
                 >
@@ -509,7 +580,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               onClick={() => setOnlyErrors((v) => !v)}
               className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
                 onlyErrors
-                  ? 'border-red-600/50 bg-red-500/12 text-red-800 dark:border-red-500/60 dark:text-red-300 font-medium'
+                  ? 'border-red-500/55 bg-red-500/15 text-red-300 font-medium'
                   : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]'
               }`}
             >
@@ -543,7 +614,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               type="button"
               disabled={frames.length === 0 || analyzingPanic}
               onClick={() => void handleAnalyzePanic()}
-              className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/12 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-500/20 dark:text-amber-300 disabled:opacity-40 whitespace-nowrap shrink-0 transition-colors"
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/12 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-40 whitespace-nowrap shrink-0 transition-colors"
             >
               {analyzingPanic ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -564,7 +635,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               }}
               className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs whitespace-nowrap shrink-0 transition-colors ${
                 paused || autoPausedByScroll
-                  ? 'border-amber-600/45 bg-amber-500/15 text-amber-800 dark:border-amber-500/50 dark:text-amber-300'
+                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
                   : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]'
               }`}
             >
@@ -581,7 +652,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                 type="button"
                 onClick={() => exportTranscript(filteredFrames, '_filtered')}
                 disabled={filteredFrames.length === 0}
-                className="inline-flex items-center gap-1 rounded-md border border-blue-500/40 bg-blue-500/10 px-2.5 py-1.5 text-xs text-blue-700 hover:bg-blue-500/20 dark:text-blue-300 disabled:opacity-40 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 rounded-md border border-blue-500/40 bg-blue-500/10 px-2.5 py-1.5 text-xs text-blue-300 hover:bg-blue-500/20 disabled:opacity-40 whitespace-nowrap shrink-0"
               >
                 <Download className="h-3 w-3" />
                 <span>Export Filtered</span>
@@ -619,7 +690,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
         <section className="rounded-lg border border-amber-500/40 bg-[var(--wb-surface)] p-4 space-y-3 animate-modal-enter">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
-              <Sparkles className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              <Sparkles className="h-4 w-4 text-amber-400" />
               <span>UART / Syslog Board-Level Panic &amp; Fault Analysis</span>
             </div>
             <button
@@ -636,7 +707,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
           </div>
 
           {panicError && (
-            <div className="flex items-start gap-2 rounded border border-red-500/40 bg-red-500/10 p-2.5 text-xs text-red-700 dark:text-red-300">
+            <div className="flex items-start gap-2 rounded border border-red-500/40 bg-red-500/10 p-2.5 text-xs text-red-300">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
               <span>{panicError}</span>
             </div>
@@ -663,7 +734,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                         <span className="text-xs font-semibold text-[var(--wb-text)]">
                           {finding.title}
                         </span>
-                        <span className="font-mono text-[10px] uppercase text-amber-700 dark:text-amber-300">
+                        <span className="font-mono text-[10px] uppercase text-amber-300">
                           {finding.subsystem} · {finding.severity}
                         </span>
                       </div>
@@ -849,7 +920,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               <button
                 type="button"
                 onClick={() => setShowAllSavedLogs((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-500 dark:text-blue-400"
+                className="inline-flex items-center gap-1 text-xs font-medium text-cyan-400 hover:text-cyan-300"
               >
                 {showAllSavedLogs ? (
                   <>

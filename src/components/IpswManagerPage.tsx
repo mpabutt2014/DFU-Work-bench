@@ -10,6 +10,7 @@ import {
   HardDrive,
   Link2,
   Loader2,
+  Lock,
   Pin,
   PinOff,
   RefreshCw,
@@ -21,7 +22,7 @@ import {
   Trash2,
   Upload,
   X,
-} from 'lucide-react';
+} from './Icons';
 import type {
   ConnectedDevice,
   FirmwareAutoState,
@@ -34,7 +35,7 @@ import type {
   WorkbenchPage,
   WorkbenchSettings,
 } from '../types';
-import { formatBytes, formatDateShort, inferFirmwareKind } from '../data/dfuPorts';
+import { buildFallbackWorkflowProfile, formatBytes, formatDateShort, inferFirmwareKind } from '../data/dfuPorts';
 import { GlassWorkbenchIcon } from './GlassIcons';
 import { ConfirmDialog } from './ConfirmDialog';
 
@@ -172,6 +173,20 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
       return next.length === prev.length ? prev : next;
     });
   }, [ipswStatus?.files]);
+
+  const workflow = useMemo(
+    () => activeDevice?.workflowProfile ?? buildFallbackWorkflowProfile(activeDevice),
+    [activeDevice]
+  );
+
+  const connectedTargetShortName =
+    workflow.profileId === 'intel_t2'
+      ? 'T2'
+      : workflow.profileId === 'apple_silicon'
+        ? 'Apple Silicon'
+        : workflow.profileId === 'ios'
+          ? 'iOS'
+          : 'Target';
 
   const cachedFiles = useMemo(() => {
     const base = ipswStatus?.files ?? [];
@@ -544,7 +559,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             onClick={() => void onScanSystem()}
             className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
           >
-            <FolderSearch className={`h-3.5 w-3.5 text-blue-600 dark:text-blue-400 ${isScanningSystem ? 'animate-pulse' : ''}`} />
+            <FolderSearch className={`h-3.5 w-3.5 text-blue-400 ${isScanningSystem ? 'animate-pulse' : ''}`} />
             <span>{isScanningSystem ? 'Scanning MacBook...' : 'Scan Whole MacBook'}</span>
           </button>
 
@@ -570,10 +585,10 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                   autoState?.phase === 'downloading' ||
                   autoState?.phase === 'scanning_local' ||
                   autoState?.phase === 'checking_apple'
-                    ? 'text-blue-600 dark:text-blue-400 animate-pulse'
+                    ? 'text-blue-400 animate-pulse'
                     : autoState?.phase === 'error'
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'text-emerald-600 dark:text-emerald-400'
+                      ? 'text-amber-400'
+                      : 'text-emerald-400'
                 }`}
               />
               <span className="font-semibold text-[var(--wb-text)]">
@@ -585,10 +600,10 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                   autoState?.phase === 'downloading' ||
                   autoState?.phase === 'scanning_local' ||
                   autoState?.phase === 'checking_apple'
-                    ? 'text-blue-700 dark:text-blue-400'
+                    ? 'text-blue-400'
                     : autoState?.phase === 'error'
-                      ? 'text-amber-700 dark:text-amber-400'
-                      : 'text-emerald-700 dark:text-emerald-400'
+                      ? 'text-amber-400'
+                      : 'text-emerald-400'
                 }`}
               >
                 {autoState?.phase === 'scanning_local'
@@ -628,7 +643,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                   type="checkbox"
                   checked={effectiveSettings.autoPullSystemIpsw !== false}
                   onChange={(e) => void onUpdateAutoSetting('autoPullSystemIpsw', e.target.checked)}
-                  className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-blue-600"
+                  className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-cyan-400"
                 />
                 <span>Auto-Pull Local</span>
               </label>
@@ -637,7 +652,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                   type="checkbox"
                   checked={effectiveSettings.autoDownloadMissingIpsw !== false}
                   onChange={(e) => void onUpdateAutoSetting('autoDownloadMissingIpsw', e.target.checked)}
-                  className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-blue-600"
+                  className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-cyan-400"
                 />
                 <span>Auto-Download Missing</span>
               </label>
@@ -646,7 +661,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                   type="checkbox"
                   checked={effectiveSettings.autoUpdateFirmware !== false}
                   onChange={(e) => void onUpdateAutoSetting('autoUpdateFirmware', e.target.checked)}
-                  className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-blue-600"
+                  className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-cyan-400"
                 />
                 <span>Auto-Pull Newer Signed</span>
               </label>
@@ -658,7 +673,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
           <div className="space-y-1">
             <div className="h-1.5 w-full rounded bg-[var(--wb-surface-alt)] overflow-hidden">
               <div
-                className="h-full bg-blue-600 dark:bg-blue-500 animate-bar-sheen transition-all duration-300"
+                className="h-full bg-blue-500 animate-bar-sheen transition-all duration-300"
                 style={{ width: `${Math.max(4, autoState.downloadProgress)}%` }}
               />
             </div>
@@ -670,10 +685,10 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
       {ipswStatus?.onlineError && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/45 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/45 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
         >
           <div className="flex items-start gap-2.5 min-w-0">
-            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="min-w-0">
               <span className="font-semibold">Apple Signed Catalog Check Notice: </span>
               <span className="font-mono text-[11px] break-words">{ipswStatus.onlineError}</span>
@@ -696,10 +711,10 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
         <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-xs">
-              <Cpu className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <Cpu className="h-4 w-4 text-amber-400 shrink-0" />
               <span className="font-semibold text-[var(--wb-text)]">Apple T2 / iBridgeOS (0x8012)</span>
               <span className="text-[var(--wb-border-strong)]">·</span>
-              <span className={latestIbridge ? 'font-mono font-semibold text-emerald-700 dark:text-emerald-400' : 'font-mono font-semibold text-amber-700 dark:text-amber-400'}>
+              <span className={latestIbridge ? 'font-mono font-semibold text-emerald-400' : 'font-mono font-semibold text-amber-400'}>
                 {latestIbridge ? 'CACHED' : 'MISSING'}
               </span>
             </div>
@@ -722,10 +737,10 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
         <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-xs">
-              <Cpu className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+              <Cpu className="h-4 w-4 text-blue-400 shrink-0" />
               <span className="font-semibold text-[var(--wb-text)]">Apple Silicon UniversalMac (M1–M4)</span>
               <span className="text-[var(--wb-border-strong)]">·</span>
-              <span className={latestUniversal ? 'font-mono font-semibold text-emerald-700 dark:text-emerald-400' : 'font-mono font-semibold text-amber-700 dark:text-amber-400'}>
+              <span className={latestUniversal ? 'font-mono font-semibold text-emerald-400' : 'font-mono font-semibold text-amber-400'}>
                 {latestUniversal ? 'CACHED' : 'MISSING'}
               </span>
             </div>
@@ -748,15 +763,15 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
 
       {/* Apple API Update Banner (when remote latest was checked) */}
       {ipswStatus?.remoteLatest && (
-        <section className="rounded-lg border border-blue-600/35 bg-blue-600/8 dark:border-blue-500/40 dark:bg-blue-500/10 p-4 flex flex-wrap items-center justify-between gap-4">
+        <section className="rounded-lg border border-cyan-500/35 bg-cyan-500/10 p-4 flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <CloudDownload className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+              <CloudDownload className="h-4 w-4 text-blue-400 shrink-0" />
               <span className="font-semibold text-[var(--wb-text)]">
                 Latest Signed Apple Firmware ({ipswStatus.remoteLatest.identifier})
               </span>
               <span className="text-[var(--wb-border-strong)]">·</span>
-              <span className="font-mono font-medium text-blue-700 dark:text-blue-300">
+              <span className="font-mono font-medium text-blue-300">
                 v{ipswStatus.remoteLatest.version} ({ipswStatus.remoteLatest.buildId})
               </span>
               <span className="text-[var(--wb-border-strong)]">·</span>
@@ -766,7 +781,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             </div>
             <div className="font-mono text-[11px] text-[var(--wb-text-secondary)]">
               Status:{' '}
-              <span className={ipswStatus.updateStatus === 'up_to_date' ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-amber-700 dark:text-amber-300 font-semibold'}>
+              <span className={ipswStatus.updateStatus === 'up_to_date' ? 'text-emerald-400 font-semibold' : 'text-amber-300 font-semibold'}>
                 {ipswStatus.updateStatus.replace(/_/g, ' ').toUpperCase()}
               </span>{' '}
               · SHA-1: {ipswStatus.remoteLatest.sha1 || 'Verified on download'}
@@ -794,11 +809,11 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
         <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-2">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-[var(--wb-text)]">{activeJob.stage}</span>
-            <span className="font-mono text-blue-700 dark:text-blue-400 tabular-nums">{activeJob.progressPercent}%</span>
+            <span className="font-mono text-blue-400 tabular-nums">{activeJob.progressPercent}%</span>
           </div>
           <div className="h-1.5 w-full rounded bg-[var(--wb-surface-alt)] overflow-hidden">
             <div
-              className="h-full bg-blue-600 dark:bg-blue-500 animate-bar-sheen transition-all duration-300"
+              className="h-full bg-blue-500 animate-bar-sheen transition-all duration-300"
               style={{ width: `${Math.max(2, activeJob.progressPercent)}%` }}
             />
           </div>
@@ -814,7 +829,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
       {activeDownloadEntries.length > 0 && !isDownloadJobRunning && (
         <section className="rounded-lg border border-blue-500/35 bg-[var(--wb-surface)] p-4 space-y-3">
           <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
-            <CloudDownload className="h-4 w-4 text-blue-600 dark:text-blue-400 animate-pulse" />
+            <CloudDownload className="h-4 w-4 text-blue-400 animate-pulse" />
             <span>Active Apple CDN Downloads ({activeDownloadEntries.length})</span>
           </div>
           <div className="space-y-2.5">
@@ -822,7 +837,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
               <div key={dl.key} className="space-y-1">
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-mono text-[var(--wb-text)] truncate">{dl.filename}</span>
-                  <span className="font-mono text-[11px] text-blue-700 dark:text-blue-400 tabular-nums shrink-0">
+                  <span className="font-mono text-[11px] text-blue-400 tabular-nums shrink-0">
                     {dl.percent}%
                     {dl.bytesDownloaded !== null && dl.totalBytes !== null
                       ? ` · ${formatBytes(dl.bytesDownloaded)} / ${formatBytes(dl.totalBytes)}`
@@ -831,7 +846,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                 </div>
                 <div className="h-1.5 w-full rounded bg-[var(--wb-surface-alt)] overflow-hidden">
                   <div
-                    className="h-full bg-blue-600 dark:bg-blue-500 animate-bar-sheen transition-all duration-300"
+                    className="h-full bg-blue-500 animate-bar-sheen transition-all duration-300"
                     style={{ width: `${Math.max(4, dl.percent)}%` }}
                   />
                 </div>
@@ -847,6 +862,30 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
       {/* Cached IPSW Repository Table */}
       <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-3.5">
+          {activeDevice && workflow.profileId !== 'unknown' && (
+            <div
+              className={`w-full mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs ${
+                workflow.profileId === 'intel_t2'
+                  ? 'border-amber-400/40 bg-amber-500/12 text-amber-200'
+                  : workflow.profileId === 'apple_silicon'
+                    ? 'border-cyan-400/40 bg-cyan-500/12 text-cyan-200'
+                    : 'border-violet-400/40 bg-violet-500/12 text-violet-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldCheck className="h-4 w-4 shrink-0" />
+                <span className="font-semibold">
+                  Active Target Firmware Lock:
+                </span>
+                <span className="rounded border border-white/15 bg-black/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold">
+                  {workflow.shortBadge}
+                </span>
+                <span className="text-[var(--wb-text-secondary)]">
+                  Requires <strong className="text-slate-100">{workflow.firmwareClassLabel}</strong> — incompatible IPSW architectures cannot be armed for DFU.
+                </span>
+              </div>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
@@ -925,13 +964,19 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                   const signRecord = signingByFile[file.filename];
                   const signState = signRecord?.status ?? file.signingStatus ?? null;
                   const isCheckingSign = checkingSignFile === file.filename;
+                  const isIncompatibleWithConnected = Boolean(
+                    activeDevice &&
+                      workflow.profileId !== 'unknown' &&
+                      kind !== 'other' &&
+                      kind !== workflow.requiredFirmwareKind
+                  );
 
                   return (
                     <tr
                       key={file.filename}
                       className={`transition-colors ${
                         isSelected
-                          ? 'bg-blue-600/8 dark:bg-blue-500/10'
+                          ? 'bg-blue-500/10'
                           : 'hover:bg-[var(--wb-surface-alt)]'
                       }`}
                     >
@@ -943,7 +988,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                           {pinned && (
                             <span
                               title="Pinned — protected from automatic cache purge"
-                              className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+                              className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300"
                             >
                               <Pin className="h-2.5 w-2.5" />
                               PINNED
@@ -963,11 +1008,11 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                         <span
                           className={
                             kind === 'ibridge'
-                              ? 'text-amber-700 dark:text-amber-400 font-medium'
+                              ? 'text-amber-400 font-medium'
                               : kind === 'universal_mac'
-                                ? 'text-blue-700 dark:text-blue-400 font-medium'
+                                ? 'text-blue-400 font-medium'
                                 : kind === 'ios'
-                                  ? 'text-purple-700 dark:text-purple-400 font-medium'
+                                  ? 'text-purple-400 font-medium'
                                   : 'text-[var(--wb-text-secondary)]'
                           }
                         >
@@ -986,7 +1031,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                           {signState === 'signed' ? (
                             <span
                               title={signRecord?.detail ?? 'Currently signed by Apple TSS'}
-                              className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                              className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300"
                             >
                               <ShieldCheck className="h-3 w-3" />
                               Signed
@@ -994,7 +1039,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                           ) : signState === 'unsigned' ? (
                             <span
                               title={signRecord?.detail ?? 'No longer signed by Apple TSS (will fail with Error 3194)'}
-                              className="inline-flex items-center gap-1 rounded border border-red-500/40 bg-red-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-red-700 dark:text-red-300"
+                              className="inline-flex items-center gap-1 rounded border border-red-500/40 bg-red-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-red-300"
                             >
                               <ShieldAlert className="h-3 w-3" />
                               Unsigned
@@ -1036,17 +1081,35 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
+                            disabled={isIncompatibleWithConnected}
+                            title={
+                              isIncompatibleWithConnected
+                                ? `Blocked by architecture guard — connected target requires ${workflow.firmwareClassLabel}`
+                                : `Arm ${file.filename} for DFU Revive / Restore`
+                            }
                             onClick={() => {
+                              if (isIncompatibleWithConnected) return;
                               onSelectIpsw(file.filename);
                               onNavigate('dfu-restore');
                             }}
-                            className={`rounded px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
-                              isSelected
-                                ? 'bg-emerald-500/15 border border-emerald-600/40 text-emerald-800 dark:border-emerald-500/40 dark:text-emerald-300'
-                                : 'bg-blue-600 text-white hover:bg-blue-500'
+                            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                              isIncompatibleWithConnected
+                                ? 'border border-amber-500/35 bg-amber-500/10 text-amber-300/80 cursor-not-allowed opacity-75'
+                                : isSelected
+                                  ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300'
+                                  : 'bg-cyan-600 border border-cyan-400/30 text-white hover:bg-cyan-500'
                             }`}
                           >
-                            {isSelected ? 'Selected' : 'Use for DFU'}
+                            {isIncompatibleWithConnected ? (
+                              <>
+                                <Lock className="h-3 w-3 shrink-0" />
+                                <span>Incompatible with connected {connectedTargetShortName}</span>
+                              </>
+                            ) : isSelected ? (
+                              'Selected'
+                            ) : (
+                              'Use for DFU'
+                            )}
                           </button>
                           {(onPinIpsw || apiBaseUrl !== undefined) && (
                             <button
@@ -1055,7 +1118,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                               onClick={() => void handleTogglePin(file)}
                               className={`rounded border p-1.5 transition-colors disabled:opacity-50 ${
                                 pinned
-                                  ? 'border-amber-500/50 bg-amber-500/12 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                                  ? 'border-amber-500/50 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20'
                                   : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[var(--wb-text-muted)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]'
                               }`}
                               title={pinned ? 'Unpin IPSW (allow auto-purge)' : 'Pin IPSW (protect from auto-purge)'}
@@ -1071,7 +1134,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                           <button
                             type="button"
                             onClick={() => setPendingDeleteFile(file)}
-                            className="rounded border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1.5 text-[var(--wb-text-muted)] hover:border-red-500/50 hover:text-red-600 dark:hover:text-red-400"
+                            className="rounded border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1.5 text-[var(--wb-text-muted)] hover:border-red-500/50 hover:text-red-400"
                             title="Remove from local cache"
                             aria-label={`Delete ${file.filename}`}
                           >
@@ -1130,7 +1193,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                     <div className="flex items-center gap-1.5">
                       <span className="font-medium text-[var(--wb-text)]">{folder.label}</span>
                       {isCustomFolder && (
-                        <span className="rounded bg-blue-500/12 px-1.5 py-0.5 font-mono text-[10px] text-blue-700 dark:text-blue-300">
+                        <span className="rounded bg-blue-500/12 px-1.5 py-0.5 font-mono text-[10px] text-blue-300">
                           Custom
                         </span>
                       )}
@@ -1144,7 +1207,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                         className={
                           folder.error.startsWith('Skipped')
                             ? 'text-[var(--wb-text-muted)]'
-                            : 'text-amber-700 dark:text-amber-400'
+                            : 'text-amber-400'
                         }
                       >
                         {folder.error.startsWith('Skipped') ? 'Optional (FDA)' : 'No Access'}
@@ -1152,7 +1215,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                     ) : !folder.exists ? (
                       <span className="text-[var(--wb-text-muted)]">Not Present</span>
                     ) : (
-                      <span className={folder.foundCount > 0 ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-[var(--wb-text-muted)]'}>
+                      <span className={folder.foundCount > 0 ? 'text-emerald-400 font-semibold' : 'text-[var(--wb-text-muted)]'}>
                         {folder.foundCount} IPSW
                       </span>
                     )}
@@ -1163,7 +1226,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                         onClick={() => void handleRemoveFolder(folder.path)}
                         title={`Remove custom folder ${folder.path}`}
                         aria-label={`Remove custom folder ${folder.path}`}
-                        className="rounded border border-[var(--wb-border)] bg-[var(--wb-surface)] p-1 text-[var(--wb-text-muted)] hover:border-red-500/50 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40"
+                        className="rounded border border-[var(--wb-border)] bg-[var(--wb-surface)] p-1 text-[var(--wb-text-muted)] hover:border-red-500/50 hover:text-red-400 disabled:opacity-40"
                       >
                         <X className="h-3 w-3" />
                       </button>
@@ -1190,7 +1253,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                       </div>
                     </div>
                     {item.alreadyInCache ? (
-                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-400 whitespace-nowrap shrink-0">
                         <CheckCircle2 className="h-3.5 w-3.5" />
                         <span>Cached</span>
                       </span>
@@ -1203,7 +1266,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                           title="Create instant zero-disk-space symlink in ./ipsw_cache"
                           className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap"
                         >
-                          <Link2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                          <Link2 className="h-3 w-3 text-emerald-400" />
                           <span>Symlink</span>
                         </button>
                         <button
@@ -1213,7 +1276,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                           title="Copy full archive into ./ipsw_cache (stays intact if external drive is ejected)"
                           className="inline-flex items-center gap-1 rounded border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2 py-1 text-[11px] font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] disabled:opacity-50 whitespace-nowrap"
                         >
-                          <Copy className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                          <Copy className="h-3 w-3 text-blue-400" />
                           <span>Copy</span>
                         </button>
                       </div>
@@ -1238,7 +1301,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
               disabled={addingFolder || !customFolderDraft.trim()}
               className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-40 whitespace-nowrap shrink-0 transition-colors"
             >
-              <FolderPlus className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+              <FolderPlus className="h-3.5 w-3.5 text-blue-400" />
               <span>Add Folder</span>
             </button>
           </form>
@@ -1304,7 +1367,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             }}
             className={`rounded-lg border border-dashed p-6 text-center transition-colors ${
               isDragging
-                ? 'border-blue-600 dark:border-blue-500 bg-blue-600/10'
+                ? 'border-blue-500 bg-blue-600/10'
                 : 'border-[var(--wb-border-strong)] bg-[var(--wb-surface)] hover:border-blue-500/60'
             }`}
           >
@@ -1339,7 +1402,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                 </div>
                 <div className="h-2 w-full rounded bg-[var(--wb-surface-alt)] overflow-hidden">
                   <div
-                    className="h-full bg-blue-600 dark:bg-blue-500 transition-all duration-200"
+                    className="h-full bg-blue-500 transition-all duration-200"
                     style={{ width: `${Math.max(2, uploadProgress)}%` }}
                   />
                 </div>
@@ -1348,7 +1411,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                     <button
                       type="button"
                       onClick={handleCancelUpload}
-                      className="inline-flex items-center gap-1 rounded-md border border-red-500/45 bg-red-500/10 px-3 py-1 text-[11px] font-medium text-red-700 hover:bg-red-500/20 dark:text-red-300"
+                      className="inline-flex items-center gap-1 rounded-md border border-red-500/45 bg-red-500/10 px-3 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20"
                     >
                       <X className="h-3 w-3" />
                       <span>Cancel Upload</span>
@@ -1370,7 +1433,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             {uploadError && (
               <div
                 role="alert"
-                className="mt-3 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-left text-[11px] text-red-700 dark:text-red-300"
+                className="mt-3 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-left text-[11px] text-red-300"
               >
                 {uploadError}
               </div>
@@ -1378,7 +1441,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             {uploadNotice && !uploadError && (
               <div
                 role="status"
-                className="mt-3 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-left text-[11px] text-emerald-700 dark:text-emerald-300"
+                className="mt-3 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-left text-[11px] text-emerald-300"
               >
                 {uploadNotice}
               </div>

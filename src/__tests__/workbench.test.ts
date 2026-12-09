@@ -1,11 +1,41 @@
 import { describe, expect, it } from 'vitest';
 import {
   DFU_PORT_SPECS,
+  buildFallbackWorkflowProfile,
   compareSemver,
+  createPreviewData,
   decodeDfuErrorLocally,
   getUsbPidLabel,
   inferFirmwareKind,
 } from '../data/dfuPorts';
+import type { ConnectedDevice } from '../types';
+
+function makeStubDevice(overrides: Partial<ConnectedDevice>): ConnectedDevice {
+  return {
+    ecid: '0x0001000200030004',
+    ecidDecimal: '281483566841860',
+    udid: 'test-udid',
+    productType: 'Mac16,5',
+    modelName: 'Test Mac',
+    chipId: '0x6041',
+    boardId: '0x0A',
+    mode: 'DFU',
+    serialNumber: 'C02TEST00001',
+    serialSource: 'cached',
+    usbLocation: '0x02100000',
+    lastSyncedAt: new Date(0).toISOString(),
+    repairNotes: '',
+    historyCount: 0,
+    history: [],
+    sessionCount: 0,
+    passedCount: 0,
+    failedCount: 0,
+    lastSessionStatus: 'idle',
+    activeSessionLogFile: '',
+    sessionLogFiles: [],
+    ...overrides,
+  };
+}
 
 describe('DFU_PORT_SPECS hardware accuracy (Apple HT120694 / HT108900)', () => {
   it('places MacBook Air M4/M5 DFU port on the front-left USB-C port with warning', () => {
@@ -86,6 +116,99 @@ describe('DFU_PORT_SPECS hardware accuracy (Apple HT120694 / HT108900)', () => {
     const rack = DFU_PORT_SPECS.find((s) => s.id === 'mac-pro-rack')!;
     expect(tower.dfuPortLocation.toLowerCase()).toContain('farthest');
     expect(rack.dfuPortLocation.toLowerCase()).toContain('closest');
+  });
+});
+
+describe('buildFallbackWorkflowProfile (Intel T2 vs Apple Silicon vs iOS)', () => {
+  it('configures Intel T2 to require ibridge and block VDM DFU, Recovery, 1.2V UART, and idevicesyslog', () => {
+    const t2Device = makeStubDevice({
+      productType: 'iBridge2,14',
+      modelName: 'Apple T2 Security Chip (MacBook Pro 16" 2019)',
+      chipId: '0x8012',
+      architecture: 'ibridge_t2',
+      requiredFirmwareKind: 'ibridge',
+    });
+
+    const profile = buildFallbackWorkflowProfile(t2Device, true);
+    expect(profile.profileId).toBe('intel_t2');
+    expect(profile.requiredFirmwareKind).toBe('ibridge');
+    expect(profile.supportedCommands).toEqual({
+      enterDfuVdm: false,
+      enterRecovery: false,
+      restart: true,
+      revive: true,
+      restore: true,
+      uart1v2Serial: false,
+      idevicesyslog: false,
+    });
+    expect(profile.blockedCommandReasons.enterDfuVdm).toBeTruthy();
+    expect(profile.blockedCommandReasons.enterRecovery).toBeTruthy();
+    expect(profile.blockedCommandReasons.uart1v2Serial).toBeTruthy();
+    expect(profile.blockedCommandReasons.idevicesyslog).toBeTruthy();
+    expect(profile.stages).toHaveLength(6);
+    expect(profile.stages.map((s) => s.key)).toEqual([
+      'securerom',
+      'ibss',
+      'ibec',
+      'sep',
+      'filesystem',
+      'seal',
+    ]);
+  });
+
+  it('configures Apple Silicon to require universal_mac, block Recovery/syslog, and gate VDM/UART on host architecture', () => {
+    const asDevice = makeStubDevice({
+      productType: 'Mac16,5',
+      modelName: 'MacBook Pro 16" (M4 Max, 2024)',
+      chipId: '0x6041',
+      architecture: 'apple_silicon',
+      requiredFirmwareKind: 'universal_mac',
+    });
+
+    const onAppleSiliconHost = buildFallbackWorkflowProfile(asDevice, true);
+    expect(onAppleSiliconHost.profileId).toBe('apple_silicon');
+    expect(onAppleSiliconHost.requiredFirmwareKind).toBe('universal_mac');
+    expect(onAppleSiliconHost.hostIsAppleSilicon).toBe(true);
+    expect(onAppleSiliconHost.supportedCommands).toEqual({
+      enterDfuVdm: true,
+      enterRecovery: false,
+      restart: true,
+      revive: true,
+      restore: true,
+      uart1v2Serial: true,
+      idevicesyslog: false,
+    });
+    expect(onAppleSiliconHost.blockedCommandReasons.enterRecovery).toBeTruthy();
+    expect(onAppleSiliconHost.blockedCommandReasons.idevicesyslog).toBeTruthy();
+    expect(onAppleSiliconHost.blockedCommandReasons.enterDfuVdm).toBeUndefined();
+    expect(onAppleSiliconHost.blockedCommandReasons.uart1v2Serial).toBeUndefined();
+
+    const onIntelHost = buildFallbackWorkflowProfile(asDevice, false);
+    expect(onIntelHost.profileId).toBe('apple_silicon');
+    expect(onIntelHost.hostIsAppleSilicon).toBe(false);
+    expect(onIntelHost.supportedCommands).toEqual({
+      enterDfuVdm: false,
+      enterRecovery: false,
+      restart: true,
+      revive: true,
+      restore: true,
+      uart1v2Serial: false,
+      idevicesyslog: false,
+    });
+    expect(onIntelHost.blockedCommandReasons.enterDfuVdm).toBeTruthy();
+    expect(onIntelHost.blockedCommandReasons.uart1v2Serial).toBeTruthy();
+  });
+
+  it('attaches accurate workflowProfile fixtures to both Apple Silicon M4 Max and Intel T2 preview devices', () => {
+    const preview = createPreviewData(1_700_000_000_000);
+    expect(preview.devices).toHaveLength(2);
+    expect(preview.devices[0].productType).toBe('Mac16,5');
+    expect(preview.devices[0].workflowProfile?.profileId).toBe('apple_silicon');
+    expect(preview.devices[0].workflowProfile?.requiredFirmwareKind).toBe('universal_mac');
+
+    expect(preview.devices[1].productType).toBe('iBridge2,14');
+    expect(preview.devices[1].workflowProfile?.profileId).toBe('intel_t2');
+    expect(preview.devices[1].workflowProfile?.requiredFirmwareKind).toBe('ibridge');
   });
 });
 

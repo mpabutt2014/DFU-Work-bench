@@ -9,7 +9,7 @@ import {
   Usb,
   Wrench,
   X,
-} from 'lucide-react';
+} from './Icons';
 import { AppGlassLogo } from './GlassIcons';
 import { ModalShell } from './ModalShell';
 
@@ -79,13 +79,13 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
         titleId="bridge-setup-desktop-title"
         maxWidthClass="max-w-md"
       >
-        <div className="flex items-start justify-between border-b border-[var(--wb-border)] px-5 py-4">
+        <div className="flex items-start justify-between border-b border-white/10 px-5 py-4">
           <div className="flex items-center gap-2.5">
             <AppGlassLogo size="md" />
             <div>
               <h2
                 id="bridge-setup-desktop-title"
-                className="text-sm font-semibold text-[var(--wb-text)]"
+                className="text-sm font-semibold text-slate-100"
               >
                 {lastError && !isProbing
                   ? 'Hardware Engine Not Responding'
@@ -99,7 +99,7 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
           <button
             type="button"
             onClick={onDismiss}
-            className="rounded-md p-1 text-[var(--wb-text-muted)] hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)]"
+            className="rounded-lg p-1 text-[var(--wb-text-muted)] hover:bg-white/8 hover:text-slate-100"
             aria-label="Close engine status"
           >
             <X className="h-4 w-4" />
@@ -110,47 +110,47 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
           {lastError && !isProbing ? (
             <div
               role="alert"
-              className="flex items-start gap-2.5 rounded-md border border-red-500/40 bg-red-500/10 p-3.5 text-xs text-red-800 dark:text-red-200"
+              className="flex items-start gap-2.5 rounded-xl border border-red-500/40 bg-red-500/12 p-3.5 text-xs text-red-200"
             >
-              <AlertTriangle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <AlertTriangle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
               <div className="space-y-1 min-w-0">
-                <div className="font-semibold">
+                <div className="font-semibold text-red-200">
                   Embedded bridge on port <code className="font-mono">{port}</code> failed to respond
                 </div>
                 <div className="font-mono text-[11px] break-words opacity-90">{lastError}</div>
               </div>
             </div>
           ) : (
-            <div className="flex items-center gap-3 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3.5">
-              <RefreshCw className="h-4 w-4 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
+            <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-[var(--wb-surface-alt)] p-3.5">
+              <RefreshCw className="h-4 w-4 text-cyan-400 animate-spin shrink-0" />
               <p className="text-xs leading-relaxed text-[var(--wb-text-secondary)]">
                 Initializing the embedded USB-C DFU, Recovery, and Serial runtime inside the app on port{' '}
-                <code className="font-mono text-[var(--wb-text)]">{port}</code>. On first launch, helper dependencies install automatically in the background.
+                <code className="font-mono text-slate-100">{port}</code>. On first launch, helper dependencies install automatically in the background.
               </p>
             </div>
           )}
 
           {lastError && isProbing && (
-            <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 font-mono text-[11px] text-amber-800 dark:text-amber-200 break-words">
+            <div className="rounded-lg border border-amber-500/35 bg-amber-500/12 px-3 py-2 font-mono text-[11px] text-amber-200 break-words">
               Last probe: {lastError}
             </div>
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-3 border-t border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-5 py-3.5">
+        <div className="flex items-center justify-between gap-3 border-t border-white/10 bg-[var(--wb-surface-alt)] px-5 py-3.5">
           <button
             type="button"
             onClick={onEnterPreview}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)]"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[var(--wb-surface)] px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-white/8"
           >
-            <Eye className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+            <Eye className="h-3.5 w-3.5 text-cyan-400" />
             <span>Preview UI</span>
           </button>
           <button
             type="button"
             onClick={onRetry}
             disabled={isProbing}
-            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 border border-cyan-400/30 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-60"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isProbing ? 'animate-spin' : ''}`} />
             <span>{isProbing ? `Probing :${port}...` : 'Retry Now'}</span>
@@ -168,18 +168,18 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
       maxWidthClass="max-w-2xl"
     >
       {/* Header */}
-      <div className="flex items-start justify-between border-b border-[var(--wb-border)] px-6 py-4">
+      <div className="flex items-start justify-between border-b border-white/10 px-6 py-4">
         <div className="flex items-start gap-3">
           <AppGlassLogo size="md" className="mt-0.5" />
           <div>
-            <div className="flex items-center gap-2 text-xs font-mono text-amber-700 dark:text-amber-400">
+            <div className="flex items-center gap-2 text-xs font-mono text-amber-300">
               <span>Local macOS Bridge Unreachable</span>
-              <span className="text-[var(--wb-border-strong)]">·</span>
+              <span className="text-white/25">·</span>
               <span className="text-[var(--wb-text-muted)]">{apiBaseUrl}</span>
             </div>
             <h2
               id="bridge-setup-web-title"
-              className="mt-1 text-lg font-semibold text-[var(--wb-text)]"
+              className="mt-1 text-lg font-semibold text-slate-100"
             >
               Connect Local macOS Hardware Bridge
             </h2>
@@ -188,7 +188,7 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
         <button
           type="button"
           onClick={onDismiss}
-          className="rounded-md p-1.5 text-[var(--wb-text-muted)] hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)] transition-colors"
+          className="rounded-lg p-1.5 text-[var(--wb-text-muted)] hover:bg-white/8 hover:text-slate-100 transition-colors"
           aria-label="Close setup overlay"
         >
           <X className="h-4 w-4" />
@@ -199,23 +199,23 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
       <div className="px-6 py-5 space-y-5">
         <p className="text-sm leading-relaxed text-[var(--wb-text-secondary)]">
           This workbench talks directly to your Mac’s USB-C ports,{' '}
-          <code className="font-mono text-[var(--wb-text)]">macvdmtool</code>,{' '}
-          <code className="font-mono text-[var(--wb-text)]">cfgutil -v</code>,{' '}
-          <code className="font-mono text-[var(--wb-text)]">irecovery</code>, and{' '}
-          <code className="font-mono text-[var(--wb-text)]">/dev/cu.debug-console</code> via the local FastAPI daemon on port{' '}
-          <code className="font-mono text-[var(--wb-text)]">{port}</code>.
+          <code className="font-mono text-slate-100">macvdmtool</code>,{' '}
+          <code className="font-mono text-slate-100">cfgutil -v</code>,{' '}
+          <code className="font-mono text-slate-100">irecovery</code>, and{' '}
+          <code className="font-mono text-slate-100">/dev/cu.debug-console</code> via the local FastAPI daemon on port{' '}
+          <code className="font-mono text-slate-100">{port}</code>.
         </p>
 
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-[var(--wb-text)]">
+            <span className="font-medium text-slate-100">
               1. Export project to macOS and run the automated bootstrapper
             </span>
             <span className="font-mono text-[var(--wb-text-muted)]">macOS arm64 / x86_64</span>
           </div>
-          <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--wb-border)] bg-[var(--wb-terminal)] px-3.5 py-2.5">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[var(--wb-terminal)] px-3.5 py-2.5">
             <div className="flex items-center gap-2.5 overflow-x-auto">
-              <Terminal className="h-4 w-4 shrink-0 text-blue-400" />
+              <Terminal className="h-4 w-4 shrink-0 text-cyan-400" />
               <code className="font-mono text-xs text-slate-100 whitespace-nowrap">
                 {SETUP_COMMAND}
               </code>
@@ -223,12 +223,12 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
             <button
               type="button"
               onClick={() => void handleCopy()}
-              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800/90 px-2.5 py-1 text-xs font-medium text-slate-100 hover:border-slate-500 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/8 px-2.5 py-1 text-xs font-medium text-slate-100 hover:bg-white/14 whitespace-nowrap shrink-0"
             >
               {copied ? (
                 <>
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
-                  <span className="text-emerald-400">Copied</span>
+                  <span className="text-emerald-300">Copied</span>
                 </>
               ) : (
                 <>
@@ -246,41 +246,41 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3.5">
-            <div className="flex items-center gap-2 text-xs font-medium text-[var(--wb-text)]">
-              <Usb className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+          <div className="rounded-xl border border-white/10 bg-[var(--wb-surface-alt)] p-3.5">
+            <div className="flex items-center gap-2 text-xs font-medium text-slate-100">
+              <Usb className="h-4 w-4 text-cyan-400 shrink-0" />
               <span>SuperSpeed USB-C Data Cable</span>
             </div>
             <p className="mt-1 text-xs leading-relaxed text-[var(--wb-text-secondary)]">
               Use a USB 3.x (5–10 Gbps) or passive Thunderbolt 3/4 cable for VDM/UART; Apple’s white 2.0 charge cable works for basic DFU restore only.
             </p>
           </div>
-          <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3.5">
-            <div className="flex items-center gap-2 text-xs font-medium text-[var(--wb-text)]">
-              <Wrench className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <div className="rounded-xl border border-white/10 bg-[var(--wb-surface-alt)] p-3.5">
+            <div className="flex items-center gap-2 text-xs font-medium text-slate-100">
+              <Wrench className="h-4 w-4 text-emerald-400 shrink-0" />
               <span>Designated DFU Receptacle</span>
             </div>
             <p className="mt-1 text-xs leading-relaxed text-[var(--wb-text-secondary)]">
-              Left-rear port beside MagSafe on Apple Silicon MacBooks; left-front port closest to trackpad on Intel T2 MacBooks.
+              Left-rear port beside MagSafe on M1–M3 MacBooks (left-front on M4/M5 Air &amp; Base M4 14&quot;); left-front port closest to trackpad on Intel T2 MacBooks.
             </p>
           </div>
         </div>
 
         {lastError && (
-          <div className="border-t border-[var(--wb-border)] pt-3 font-mono text-xs text-[var(--wb-text-muted)] break-words">
+          <div className="border-t border-white/10 pt-3 font-mono text-xs text-[var(--wb-text-muted)] break-words">
             Last probe: {lastError}
           </div>
         )}
       </div>
 
       {/* Footer */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-6 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[var(--wb-surface-alt)] px-6 py-4">
         <button
           type="button"
           onClick={onEnterPreview}
-          className="inline-flex items-center gap-2 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3.5 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
+          className="inline-flex items-center gap-2 rounded-lg border border-white/12 bg-[var(--wb-surface)] px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-white/8 whitespace-nowrap shrink-0 transition-colors"
         >
-          <Eye className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+          <Eye className="h-3.5 w-3.5 text-cyan-400" />
           <span>Explore Interactive Lab Preview</span>
         </button>
 
@@ -288,7 +288,7 @@ export const BridgeSetupOverlay: React.FC<BridgeSetupOverlayProps> = ({
           type="button"
           onClick={onRetry}
           disabled={isProbing}
-          className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap shrink-0 transition-colors"
+          className="inline-flex items-center gap-2 rounded-lg bg-cyan-600 border border-cyan-400/30 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-60 whitespace-nowrap shrink-0 transition-colors"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${isProbing ? 'animate-spin' : ''}`} />
           <span>{isProbing ? `Probing ${hostLabel}...` : 'Retry Bridge Connection'}</span>

@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   Terminal,
   XCircle,
-} from 'lucide-react';
+} from './Icons';
 import type { RestoreJobState } from '../types';
 import { formatTimestampShort } from '../data/dfuPorts';
 
@@ -383,10 +383,10 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
               !isRestoreTrackable
                 ? 'text-[var(--wb-text-muted)]'
                 : activeJob?.status === 'completed'
-                  ? 'text-emerald-600 dark:text-emerald-400'
+                  ? 'text-emerald-400'
                   : activeJob?.status === 'failed'
-                    ? 'text-red-600 dark:text-red-400'
-                    : 'text-blue-600 dark:text-blue-400'
+                    ? 'text-red-400'
+                    : 'text-blue-400'
             }`}
           />
           <h2 className="text-sm font-semibold text-[var(--wb-text)]">
@@ -402,10 +402,10 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
               <span
                 className={`font-mono font-semibold uppercase ${
                   activeJob.status === 'completed'
-                    ? 'text-emerald-700 dark:text-emerald-400'
+                    ? 'text-emerald-400'
                     : activeJob.status === 'failed'
-                      ? 'text-red-700 dark:text-red-400'
-                      : 'text-amber-700 dark:text-amber-400'
+                      ? 'text-red-400'
+                      : 'text-amber-400'
                 }`}
               >
                 {activeJob.status === 'running'
@@ -456,11 +456,11 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
           {stageTelemetry.map(({ def, status, percent }) => {
             const fillColor =
               status === 'completed'
-                ? 'bg-emerald-600 dark:bg-emerald-500'
+                ? 'bg-emerald-500'
                 : status === 'failed'
-                  ? 'bg-red-600 dark:bg-red-500'
+                  ? 'bg-red-500'
                   : status === 'active'
-                    ? 'bg-blue-600 dark:bg-blue-500 animate-bar-sheen'
+                    ? 'bg-blue-500 animate-bar-sheen'
                     : 'bg-[var(--wb-border)]';
             return (
               <div key={def.key} className="space-y-1">
@@ -474,11 +474,11 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
                   <span
                     className={
                       status === 'completed'
-                        ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                        ? 'text-emerald-400 font-semibold'
                         : status === 'failed'
-                          ? 'text-red-700 dark:text-red-400 font-semibold'
+                          ? 'text-red-400 font-semibold'
                           : status === 'active'
-                            ? 'text-blue-700 dark:text-blue-400 font-semibold'
+                            ? 'text-blue-400 font-semibold'
                             : 'text-[var(--wb-text-muted)]'
                     }
                   >
@@ -499,11 +499,11 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
 
             const borderClass =
               status === 'failed'
-                ? 'border-red-600/55 bg-red-500/8 dark:border-red-500/70'
+                ? 'border-red-500/60 bg-red-500/10'
                 : status === 'active'
-                  ? 'border-blue-600/60 bg-blue-500/8 dark:border-blue-500/70'
+                  ? 'border-cyan-500/60 bg-cyan-500/10'
                   : status === 'completed'
-                    ? 'border-emerald-600/40 bg-emerald-500/6 dark:border-emerald-500/40'
+                    ? 'border-emerald-500/40 bg-emerald-500/10'
                     : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] hover:border-[var(--wb-border-strong)]';
 
             const selectionRing = isSelected
@@ -525,11 +525,11 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
                     <Icon
                       className={`h-4 w-4 shrink-0 ${
                         status === 'completed'
-                          ? 'text-emerald-600 dark:text-emerald-400'
+                          ? 'text-emerald-400'
                           : status === 'failed'
-                            ? 'text-red-600 dark:text-red-400'
+                            ? 'text-red-400'
                             : status === 'active'
-                              ? 'text-blue-600 dark:text-blue-400'
+                              ? 'text-blue-400'
                               : 'text-[var(--wb-text-muted)]'
                       }`}
                     />
@@ -545,11 +545,11 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
 
                   <div className="shrink-0">
                     {status === 'completed' ? (
-                      <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                      <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                     ) : status === 'failed' ? (
-                      <XCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
+                      <XCircle className="h-4 w-4 text-red-400" />
                     ) : status === 'active' ? (
-                      <Loader2 className="h-4 w-4 text-blue-600 dark:text-blue-400 animate-spin" />
+                      <Loader2 className="h-4 w-4 text-blue-400 animate-spin" />
                     ) : (
                       <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">WAIT</span>
                     )}
@@ -562,11 +562,11 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
                     <div
                       className={`h-full transition-all duration-500 ${
                         status === 'completed'
-                          ? 'bg-emerald-600 dark:bg-emerald-500'
+                          ? 'bg-emerald-500'
                           : status === 'failed'
-                            ? 'bg-red-600 dark:bg-red-500'
+                            ? 'bg-red-500'
                             : status === 'active'
-                              ? 'bg-blue-600 dark:bg-blue-500 animate-bar-sheen'
+                              ? 'bg-blue-500 animate-bar-sheen'
                               : 'bg-transparent'
                       }`}
                       style={{ width: `${percent}%` }}
@@ -602,7 +602,7 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
               <span className="font-semibold text-slate-100">
                 Stage {inspectedStage.def.index} · {inspectedStage.def.label} WebSocket Logs
               </span>
-              <span className="text-slate-600">·</span>
+              <span className="text-slate-500">·</span>
               <span className="text-slate-400">
                 {inspectedStage.matchedLogs.length} matched frame(s)
               </span>

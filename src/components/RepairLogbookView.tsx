@@ -14,7 +14,7 @@ import {
   WrapText,
   X,
   XCircle,
-} from 'lucide-react';
+} from './Icons';
 import type { DeviceDbRecord, EcidLogMode } from '../types';
 import { formatBytes, formatDateShort } from '../data/dfuPorts';
 import { GlassWorkbenchIcon } from './GlassIcons';
@@ -354,7 +354,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setSearch('')}
-                      className="text-blue-600 dark:text-blue-400 underline underline-offset-2"
+                      className="text-blue-400 underline underline-offset-2"
                     >
                       Clear search
                     </button>
@@ -376,7 +376,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                     }}
                     className={`w-full p-3.5 text-left transition-colors ${
                       active
-                        ? 'bg-blue-600/8 dark:bg-blue-500/12'
+                        ? 'bg-blue-500/12'
                         : 'hover:bg-[var(--wb-surface-alt)]'
                     }`}
                   >
@@ -385,9 +385,9 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                         {rec.modelName || 'Unknown Apple Hardware'}
                       </span>
                       <span className="font-mono text-[11px] tabular-nums shrink-0">
-                        <span className="text-emerald-700 dark:text-emerald-400">{rec.passedCount}P</span>
+                        <span className="text-emerald-400">{rec.passedCount}P</span>
                         <span className="text-[var(--wb-border-strong)]">/</span>
-                        <span className="text-red-700 dark:text-red-400">{rec.failedCount}F</span>
+                        <span className="text-red-400">{rec.failedCount}F</span>
                       </span>
                     </div>
                     <div className="mt-1 font-mono text-[11px] text-[var(--wb-text-secondary)] truncate">
@@ -437,7 +437,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                         type="button"
                         disabled={exportingBundle}
                         onClick={() => void handleExportBundle(selectedRecord.ecid)}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-500/20 dark:text-blue-300 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                        className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300 hover:bg-blue-500/20 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
                       >
                         {exportingBundle ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -454,7 +454,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                       onClick={() => void handleCreateNewLog(selectedRecord.ecid)}
                       className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
                     >
-                      <FilePlus2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                      <FilePlus2 className="h-3.5 w-3.5 text-blue-400" />
                       <span>{creatingLog ? 'Creating...' : 'New Log File'}</span>
                     </button>
                   </div>
@@ -468,7 +468,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                         Technician Repair Notes
                       </span>
                       {notesDirty && (
-                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300">
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
                           Unsaved
                         </span>
                       )}
@@ -476,8 +476,8 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                         <span
                           className={`font-mono text-[10px] ${
                             notesFeedback === 'Saved'
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-red-700 dark:text-red-400'
+                              ? 'text-emerald-400'
+                              : 'text-red-400'
                           }`}
                         >
                           {notesFeedback}
@@ -529,19 +529,19 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div className="flex flex-wrap items-center gap-2 text-xs">
                                 {passed ? (
-                                  <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                  <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
                                 ) : failed ? (
-                                  <XCircle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0" />
+                                  <XCircle className="h-4 w-4 text-red-400 shrink-0" />
                                 ) : (
-                                  <FileText className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                                  <FileText className="h-4 w-4 text-blue-400 shrink-0" />
                                 )}
                                 <span
                                   className={`font-mono font-semibold uppercase ${
                                     passed
-                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      ? 'text-emerald-400'
                                       : failed
-                                        ? 'text-red-700 dark:text-red-400'
-                                        : 'text-blue-700 dark:text-blue-400'
+                                        ? 'text-red-400'
+                                        : 'text-blue-400'
                                   }`}
                                 >
                                   {passed ? 'PASSED' : failed ? 'FAILED' : entry.action.toUpperCase()}
@@ -583,10 +583,10 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                             <div className="text-xs text-[var(--wb-text-secondary)]">{entry.summary}</div>
 
                             {entry.failureReason && (
-                              <div className="rounded border border-red-600/30 bg-red-500/10 px-3 py-1.5 font-mono text-[11px] text-red-900 dark:text-red-300">
+                              <div className="rounded border border-red-500/35 bg-red-500/12 px-3 py-1.5 font-mono text-[11px] text-red-300">
                                 {entry.failureReason}
                                 {entry.diagnosis && (
-                                  <span className="ml-2 text-amber-800 dark:text-amber-300">
+                                  <span className="ml-2 text-amber-300">
                                     [{entry.diagnosis.code}] {entry.diagnosis.title}
                                   </span>
                                 )}
@@ -614,7 +614,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                           onClick={() => void handleOpenLog(selectedRecord.ecid, lf.filename)}
                           className={`rounded-md border px-2.5 py-1.5 font-mono text-[11px] transition-colors disabled:opacity-50 ${
                             viewingFile === lf.filename
-                              ? 'border-blue-600 bg-blue-600/10 text-blue-800 dark:border-blue-500 dark:bg-blue-500/15 dark:text-blue-200 font-medium'
+                              ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200 font-medium'
                               : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]'
                           }`}
                         >

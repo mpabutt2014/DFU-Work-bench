@@ -10,6 +10,7 @@ import {
   Download,
   FileJson,
   History,
+  Lock,
   MinusCircle,
   Pencil,
   Play,
@@ -21,7 +22,7 @@ import {
   X,
   XCircle,
   Zap,
-} from 'lucide-react';
+} from './Icons';
 import type {
   BridgeHealth,
   ConnectedDevice,
@@ -31,7 +32,7 @@ import type {
   InfoPullStageResult,
   WorkbenchPage,
 } from '../types';
-import { formatDateShort } from '../data/dfuPorts';
+import { buildFallbackWorkflowProfile, formatDateShort } from '../data/dfuPorts';
 import { GlassWorkbenchIcon } from './GlassIcons';
 
 interface InfoPullerPageProps {
@@ -122,14 +123,14 @@ function getStageStatusMeta(status: InfoPullStageResult['status']): {
     case 'running':
       return {
         label: 'Running',
-        textClass: 'text-blue-700 dark:text-blue-400',
-        borderClass: 'border-blue-600/55 bg-blue-500/8 dark:border-blue-500/60',
+        textClass: 'text-blue-400',
+        borderClass: 'border-cyan-500/55 bg-cyan-500/10',
       };
     case 'completed':
       return {
         label: 'Complete',
-        textClass: 'text-emerald-700 dark:text-emerald-400',
-        borderClass: 'border-emerald-600/40 bg-emerald-500/6 dark:border-emerald-500/40',
+        textClass: 'text-emerald-400',
+        borderClass: 'border-emerald-500/40 bg-emerald-500/10',
       };
     case 'skipped':
       return {
@@ -140,8 +141,8 @@ function getStageStatusMeta(status: InfoPullStageResult['status']): {
     case 'error':
       return {
         label: 'Error',
-        textClass: 'text-red-700 dark:text-red-400',
-        borderClass: 'border-red-600/45 bg-red-500/8 dark:border-red-500/50',
+        textClass: 'text-red-400',
+        borderClass: 'border-red-500/45 bg-red-500/10',
       };
     default:
       return {
@@ -193,6 +194,62 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
   const consoleScrollRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
+  const hostIsAppleSilicon = health ? health.arch === 'arm64' : undefined;
+  const workflow = useMemo(
+    () => activeDevice?.workflowProfile ?? buildFallbackWorkflowProfile(activeDevice, hostIsAppleSilicon),
+    [activeDevice, hostIsAppleSilicon]
+  );
+
+  const isMacDfuTarget = Boolean(
+    activeDevice &&
+      (workflow.profileId === 'intel_t2' || workflow.profileId === 'apple_silicon') &&
+      activeDevice.mode === 'DFU'
+  );
+  const normalUsbBlocked = isMacDfuTarget;
+  const serialUartBlocked = Boolean(
+    activeDevice &&
+      (workflow.profileId === 'intel_t2' || !workflow.supportedCommands.uart1v2Serial)
+  );
+
+  const isProbeBlocked = (id: InfoPullProbeKey): boolean => {
+    if (id === 'normal_usb') return normalUsbBlocked;
+    if (id === 'serial_uart') return serialUartBlocked;
+    return false;
+  };
+
+  const getProbeBlockedBadge = (id: InfoPullProbeKey): string | null => {
+    if (id === 'normal_usb' && normalUsbBlocked) {
+      return workflow.profileId === 'intel_t2'
+        ? 'Blocked in T2 DFU — prevents unsupported lockdownd signals'
+        : 'Blocked in Mac DFU — prevents unsupported lockdownd signals';
+    }
+    if (id === 'serial_uart' && serialUartBlocked) {
+      return workflow.profileId === 'intel_t2'
+        ? 'Blocked for Intel T2 — prevents unsupported signals'
+        : 'Blocked on this host — VDM UART unavailable';
+    }
+    return null;
+  };
+
+  // Automatically uncheck blocked probes whenever connected target/mode changes
+  useEffect(() => {
+    setProbes((prev) => {
+      const nextNormal = normalUsbBlocked ? false : prev.normal_usb;
+      const nextSerial = serialUartBlocked ? false : prev.serial_uart;
+      if (nextNormal === prev.normal_usb && nextSerial === prev.serial_uart) {
+        return prev;
+      }
+      return {
+        ...prev,
+        normal_usb: nextNormal,
+        serial_uart: nextSerial,
+      };
+    });
+    if (serialUartBlocked) {
+      setAllowActiveSerialTx(false);
+    }
+  }, [activeDevice?.ecid, normalUsbBlocked, serialUartBlocked]);
+
   const report = pullState.report;
   const enabledProbeCount = Object.values(probes).filter(Boolean).length;
   const lastLogLine = pullState.logs.length > 0 ? pullState.logs[pullState.logs.length - 1] : '';
@@ -223,21 +280,30 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
   }, [report?.ecid, report?.serialNumber, activeDevice?.ecid, activeDevice?.serialNumber]);
 
   const toggleProbe = (id: InfoPullProbeKey) => {
+    if (isProbeBlocked(id)) return;
     setProbes((prev) => ({ ...prev, [id]: !prev[id] }));
     setProbesDirtySincePull(true);
   };
 
   const handleRunPull = async () => {
-    if (enabledProbeCount === 0 || pullState.running) return;
+    const safeProbes: Record<InfoPullProbeKey, boolean> = {
+      dfu_recovery: probes.dfu_recovery,
+      normal_usb: normalUsbBlocked ? false : probes.normal_usb,
+      serial_uart: serialUartBlocked ? false : probes.serial_uart,
+      ecid_cache: probes.ecid_cache,
+    };
+    const activeProbeKeys = (Object.keys(safeProbes) as InfoPullProbeKey[]).filter(
+      (k) => safeProbes[k]
+    );
+    if (activeProbeKeys.length === 0 || pullState.running) return;
     setProbesDirtySincePull(false);
-    const activeProbeKeys = (Object.keys(probes) as InfoPullProbeKey[]).filter((k) => probes[k]);
-    const txAllowed = probes.serial_uart && allowActiveSerialTx;
+    const txAllowed = safeProbes.serial_uart && allowActiveSerialTx;
     if (onRunPull) {
       await onRunPull(activeProbeKeys, selectedPort || undefined, txAllowed);
     } else if (onRunInfoPull) {
       await onRunInfoPull({
         ecid: activeDevice?.ecid,
-        probes,
+        probes: safeProbes,
         serialPort: selectedPort || undefined,
         allowActiveSerialTx: txAllowed,
       });
@@ -613,10 +679,10 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
       {reportMismatch && report && activeDevice && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/45 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/45 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
         >
           <div className="flex items-start gap-2.5">
-            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
             <span>
               The report shown below belongs to ECID <code className="font-mono font-semibold">{report.ecid}</code>, but the currently selected USB target is{' '}
               <code className="font-mono font-semibold">{activeDevice.ecid}</code> ({activeDevice.modelName}). Re-run Info Pull to inspect the active target.
@@ -637,7 +703,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
       <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <SearchCheck className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <SearchCheck className="h-4 w-4 text-blue-400 shrink-0" />
             <span className="font-semibold text-[var(--wb-text)]">Diagnostic Probe Sequence</span>
             <span className="text-[var(--wb-border-strong)]">·</span>
             <span className="font-mono tabular-nums text-[var(--wb-text-secondary)]">
@@ -645,7 +711,18 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
             </span>
             {activeDevice && (
               <>
-                <span className="text-[var(--wb-border-strong)]">·</span>
+                <span className="text-white/20">·</span>
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                    workflow.profileId === 'intel_t2'
+                      ? 'border-amber-400/40 bg-amber-500/15 text-amber-300'
+                      : workflow.profileId === 'apple_silicon'
+                        ? 'border-cyan-400/40 bg-cyan-500/15 text-cyan-300'
+                        : 'border-white/15 bg-white/8 text-slate-200'
+                  }`}
+                >
+                  {workflow.shortBadge}
+                </span>
                 <span className="font-mono text-[var(--wb-text-secondary)]">
                   Target: {activeDevice.modelName} ({activeDevice.ecid})
                 </span>
@@ -697,26 +774,38 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
         {/* 4 Toggleable Probe Stage Controls */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {PROBE_DEFS.map((def, idx) => {
-            const checked = probes[def.id];
+            const blocked = isProbeBlocked(def.id);
+            const blockedLabel = getProbeBlockedBadge(def.id);
+            const checked = blocked ? false : probes[def.id];
             const stage = displayStages.find((s) => s.id === def.id);
-            const meta = getStageStatusMeta(stage?.status ?? (checked ? 'pending' : 'skipped'));
+            const meta = blocked
+              ? {
+                  label: 'Blocked',
+                  textClass: 'text-amber-300',
+                  borderClass: 'border-amber-500/35 bg-amber-500/8 opacity-85',
+                }
+              : getStageStatusMeta(stage?.status ?? (checked ? 'pending' : 'skipped'));
 
             return (
               <div
                 key={def.id}
-                className={`rounded-md border p-3.5 transition-colors flex flex-col justify-between gap-2.5 ${meta.borderClass}`}
+                className={`rounded-lg border p-3.5 transition-colors flex flex-col justify-between gap-2.5 ${meta.borderClass}`}
               >
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <label className="inline-flex items-center gap-2 cursor-pointer min-w-0">
+                    <label
+                      className={`inline-flex items-center gap-2 min-w-0 ${
+                        blocked ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
+                      }`}
+                    >
                       <input
                         type="checkbox"
                         checked={checked}
-                        disabled={pullState.running}
+                        disabled={pullState.running || blocked}
                         onChange={() => toggleProbe(def.id)}
-                        className="rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-blue-600 focus:ring-blue-500"
+                        className="rounded border-white/20 bg-[var(--wb-canvas)] text-cyan-500 focus:ring-cyan-500 disabled:opacity-40"
                       />
-                      <span className="text-xs font-semibold text-[var(--wb-text)] truncate">
+                      <span className="text-xs font-semibold text-slate-100 truncate">
                         0{idx + 1}. {def.label}
                       </span>
                     </label>
@@ -730,10 +819,21 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                     </span>
                   </div>
 
+                  {blockedLabel && (
+                    <div className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                      <Lock className="h-2.5 w-2.5 shrink-0" />
+                      <span>{blockedLabel}</span>
+                    </div>
+                  )}
                   <p className="text-[11px] leading-relaxed text-[var(--wb-text-secondary)]">
-                    {stage && stage.status !== 'pending' && stage.summary
-                      ? stage.summary
-                      : def.description}
+                    {blocked
+                      ? def.id === 'serial_uart'
+                        ? workflow.blockedCommandReasons.uart1v2Serial ||
+                          'Hardware guard disabled UART probe to avoid sending unsupported VDM serial signals.'
+                        : 'Target is in DFU mode — Normal/lockdownd USB probe auto-disabled so only DFU-safe queries execute.'
+                      : stage && stage.status !== 'pending' && stage.summary
+                        ? stage.summary
+                        : def.description}
                   </p>
                 </div>
 
@@ -760,11 +860,11 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
               checked={allowActiveSerialTx}
               disabled={!probes.serial_uart || pullState.running}
               onChange={(e) => setAllowActiveSerialTx(e.target.checked)}
-              className="mt-0.5 rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-amber-600 focus:ring-amber-500"
+              className="mt-0.5 rounded border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] text-amber-400 focus:ring-amber-400"
             />
             <span className="space-y-0.5">
               <span className="flex items-center gap-1.5 font-medium text-[var(--wb-text)]">
-                <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
                 <span>
                   Active UART TX Probe (<code className="font-mono">printenv</code> /{' '}
                   <code className="font-mono">syscfg</code>)
@@ -778,8 +878,8 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
           <span
             className={`font-mono text-[10px] font-semibold uppercase whitespace-nowrap ${
               allowActiveSerialTx && probes.serial_uart
-                ? 'text-amber-700 dark:text-amber-300'
-                : 'text-emerald-700 dark:text-emerald-400'
+                ? 'text-amber-300'
+                : 'text-emerald-400'
             }`}
           >
             {allowActiveSerialTx && probes.serial_uart ? 'ACTIVE TX ENABLED' : 'PASSIVE SAFE MODE'}
@@ -789,9 +889,9 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
         {pullState.error && (
           <div
             role="alert"
-            className="flex items-start gap-2.5 rounded-md border border-red-600/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-500/40 dark:text-red-200"
+            className="flex items-start gap-2.5 rounded-md border border-red-500/40 bg-red-500/12 px-3.5 py-2.5 text-xs text-red-200"
           >
-            <AlertTriangle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+            <AlertTriangle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
             <span>{pullState.error}</span>
           </div>
         )}
@@ -801,7 +901,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
       <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <Terminal className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <Terminal className="h-4 w-4 text-blue-400 shrink-0" />
             <h2 className="font-semibold text-[var(--wb-text)]">Live Probe Execution Console</h2>
             <span className="text-[var(--wb-border-strong)]">·</span>
             <span className="font-mono tabular-nums text-[var(--wb-text-secondary)]">
@@ -824,8 +924,8 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
             >
               {copiedKey === 'console' ? (
                 <>
-                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                  <span className="text-emerald-700 dark:text-emerald-400">Copied</span>
+                  <Check className="h-3 w-3 text-emerald-400" />
+                  <span className="text-emerald-400">Copied</span>
                 </>
               ) : (
                 <>
@@ -892,8 +992,8 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
               <div
                 className={`font-mono text-base font-semibold tabular-nums truncate ${
                   report.serialNumber
-                    ? 'text-emerald-700 dark:text-emerald-300'
-                    : 'text-amber-700 dark:text-amber-300'
+                    ? 'text-emerald-300'
+                    : 'text-amber-300'
                 }`}
               >
                 {report.serialNumber || 'Not Exposed'}
@@ -915,7 +1015,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
 
             <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-1">
               <div className="text-[11px] font-medium text-[var(--wb-text-muted)]">Chipset / Silicon</div>
-              <div className="text-sm font-semibold text-blue-700 dark:text-blue-300 truncate">
+              <div className="text-sm font-semibold text-blue-300 truncate">
                 {report.chipFamily || report.chipId || '—'}
               </div>
               <div className="font-mono text-[11px] text-[var(--wb-text-muted)] tabular-nums truncate">
@@ -925,7 +1025,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
 
             <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-1">
               <div className="text-[11px] font-medium text-[var(--wb-text-muted)]">ECID (Hex)</div>
-              <div className="font-mono text-sm font-semibold text-amber-700 dark:text-amber-300 tabular-nums truncate">
+              <div className="font-mono text-sm font-semibold text-amber-300 tabular-nums truncate">
                 {report.ecid}
               </div>
               <div className="font-mono text-[11px] text-[var(--wb-text-muted)] tabular-nums truncate">
@@ -938,7 +1038,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
               <div className="text-sm font-semibold text-[var(--wb-text)] truncate">
                 {report.mode} Mode
               </div>
-              <div className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400 truncate">
+              <div className="font-mono text-[11px] text-emerald-400 truncate">
                 {report.savedLogFile ? `Saved · ${report.savedLogFile}` : `Synced · ${formatDateShort(report.timestamp)}`}
               </div>
             </div>
@@ -948,7 +1048,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
           <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-3.5">
               <div className="flex flex-wrap items-center gap-2">
-                <Cpu className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                <Cpu className="h-4 w-4 text-blue-400 shrink-0" />
                 <h2 className="text-sm font-semibold text-[var(--wb-text)]">
                   Extracted Hardware Telemetry Report
                 </h2>
@@ -961,12 +1061,12 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleCopyIntakeCard()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-500/20 dark:text-blue-300 whitespace-nowrap shrink-0 transition-colors"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300 hover:bg-blue-500/20 whitespace-nowrap shrink-0 transition-colors"
                 >
                   {copiedKey === 'intake-card' ? (
                     <>
-                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                      <span className="text-emerald-700 dark:text-emerald-300">Intake Card Copied</span>
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      <span className="text-emerald-300">Intake Card Copied</span>
                     </>
                   ) : (
                     <>
@@ -983,8 +1083,8 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                 >
                   {copiedKey === 'full-report' ? (
                     <>
-                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                      <span className="text-emerald-700 dark:text-emerald-400">Copied Report</span>
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      <span className="text-emerald-400">Copied Report</span>
                     </>
                   ) : (
                     <>
@@ -999,7 +1099,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                   onClick={handleDownloadJson}
                   className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
                 >
-                  <FileJson className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <FileJson className="h-3.5 w-3.5 text-blue-400" />
                   <span>Export JSON</span>
                 </button>
 
@@ -1008,7 +1108,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                   onClick={() => onNavigate('dfu-restore')}
                   className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] whitespace-nowrap shrink-0 transition-colors"
                 >
-                  <Zap className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  <Zap className="h-3.5 w-3.5 text-amber-400" />
                   <span>DFU Restore</span>
                   <ArrowRight className="h-3 w-3 text-[var(--wb-text-muted)]" />
                 </button>
@@ -1018,7 +1118,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                   onClick={() => onNavigate('ecid-sessions')}
                   className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] whitespace-nowrap shrink-0 transition-colors"
                 >
-                  <History className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <History className="h-3.5 w-3.5 text-emerald-400" />
                   <span>ECID Sessions</span>
                 </button>
               </div>
@@ -1048,11 +1148,11 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                       {section.rows.map((row) => {
                         const valColor =
                           row.accent === 'emerald'
-                            ? 'text-emerald-700 dark:text-emerald-300'
+                            ? 'text-emerald-300'
                             : row.accent === 'amber'
-                              ? 'text-amber-700 dark:text-amber-300'
+                              ? 'text-amber-300'
                               : row.accent === 'blue'
-                                ? 'text-blue-700 dark:text-blue-300'
+                                ? 'text-blue-300'
                                 : 'text-[var(--wb-text)]';
 
                         return (
@@ -1126,7 +1226,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                                     className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-2 py-1 text-[11px] text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap"
                                     title="Edit and cache Serial Number for this ECID"
                                   >
-                                    <Pencil className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                                    <Pencil className="h-3 w-3 text-blue-400" />
                                     <span>Edit</span>
                                   </button>
                                 )}
@@ -1138,7 +1238,7 @@ export const InfoPullerPage: React.FC<InfoPullerPageProps> = ({
                                     title={`Copy ${row.label}`}
                                   >
                                     {copiedKey === row.key ? (
-                                      <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                                      <Check className="h-3 w-3 text-emerald-400" />
                                     ) : (
                                       <Clipboard className="h-3 w-3" />
                                     )}

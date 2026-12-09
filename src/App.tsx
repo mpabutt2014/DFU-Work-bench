@@ -6,12 +6,10 @@ import {
   CheckCircle2,
   Download,
   Menu,
-  Moon,
   RefreshCw,
   Square,
-  Sun,
   X,
-} from 'lucide-react';
+} from './components/Icons';
 import type {
   BridgeHealth,
   ConnectedDevice,
@@ -33,9 +31,9 @@ import type {
   SerialPortMeta,
   SystemIpswScanResponse,
   WorkbenchPage,
-  WorkbenchTheme,
 } from './types';
 import {
+  buildFallbackWorkflowProfile,
   createPreviewData,
   decodeDfuErrorLocally,
   inferFirmwareKind,
@@ -136,6 +134,10 @@ function formatElapsed(seconds: number): string {
   return mins > 0 ? `${mins}m ${String(rem).padStart(2, '0')}s` : `${rem}s`;
 }
 
+function getDeviceRequiredFirmwareKind(device: ConnectedDevice | null) {
+  return device?.workflowProfile?.requiredFirmwareKind ?? device?.requiredFirmwareKind;
+}
+
 function getPreferredIpswForDevice(
   status: IpswStatusResponse | null,
   device: ConnectedDevice | null
@@ -143,15 +145,22 @@ function getPreferredIpswForDevice(
   if (!status || status.files.length === 0) return '';
   if (!device) return status.files[0]?.filename ?? '';
 
-  if (
-    device.recommendedIpsw &&
-    status.files.some((f) => f.filename === device.recommendedIpsw)
-  ) {
-    return device.recommendedIpsw;
+  const reqKind = getDeviceRequiredFirmwareKind(device);
+  const strictArchRequired =
+    reqKind === 'ibridge' || reqKind === 'universal_mac' || reqKind === 'ios';
+
+  if (device.recommendedIpsw) {
+    const recEntry = status.files.find((f) => f.filename === device.recommendedIpsw);
+    if (recEntry) {
+      const recKind =
+        recEntry.firmwareKind ?? inferFirmwareKind(recEntry.filename, recEntry.identifier);
+      if (!strictArchRequired || recKind === reqKind) {
+        return recEntry.filename;
+      }
+    }
   }
 
-  const reqKind = device.requiredFirmwareKind;
-  if (reqKind === 'ibridge' || reqKind === 'universal_mac' || reqKind === 'ios') {
+  if (strictArchRequired) {
     const strictMatch = status.files.find((f) => {
       const k = f.firmwareKind ?? inferFirmwareKind(f.filename, f.identifier);
       return k === reqKind;
@@ -171,10 +180,9 @@ function isIpswCompatibleWithDevice(
   if (!status || !filename) return false;
   const entry = status.files.find((f) => f.filename === filename);
   if (!entry) return false;
-  const reqKind = device?.requiredFirmwareKind;
+  const reqKind = getDeviceRequiredFirmwareKind(device);
   if (!reqKind || reqKind === 'other') return true;
   const entryKind = entry.firmwareKind ?? inferFirmwareKind(entry.filename, entry.identifier);
-  if (entryKind === 'other') return true;
   return entryKind === reqKind;
 }
 
@@ -190,22 +198,7 @@ const EMPTY_INFO_PULL_STATE: InfoPullLiveState = {
 export function App() {
   const [activePage, setActivePage] = useState<WorkbenchPage>(() => parsePageFromHash());
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [theme, setTheme] = useState<WorkbenchTheme>(() => {
-    if (typeof window === 'undefined') return 'glass-light';
-    try {
-      const saved = window.localStorage.getItem('appledfu_theme');
-      if (saved === 'glass-light' || saved === 'glass-dark' || saved === 'light' || saved === 'dark') {
-        return saved;
-      }
-      return 'glass-light';
-    } catch {
-      return 'glass-light';
-    }
-  });
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
-
-  const isDarkTheme = theme === 'dark' || theme === 'glass-dark';
-  const isGlassTheme = theme === 'glass-light' || theme === 'glass-dark';
 
   // Sync URL hash <-> activePage
   useEffect(() => {
@@ -231,14 +224,9 @@ export function App() {
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    document.documentElement.classList.toggle('dark', isDarkTheme);
-    document.documentElement.classList.toggle('wb-glass', isGlassTheme);
-    try {
-      window.localStorage.setItem('appledfu_theme', theme);
-    } catch {
-      // Ignore storage errors in sandboxed iframes
-    }
-  }, [theme, isDarkTheme, isGlassTheme]);
+    document.documentElement.classList.add('dark', 'wb-liquid-glass');
+    document.documentElement.classList.remove('wb-glass');
+  }, []);
 
   const [bridgeOnline, setBridgeOnline] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
@@ -360,14 +348,31 @@ export function App() {
     []
   );
 
+  const hostIsAppleSilicon = useMemo(
+    () => (health?.arch ? /arm64|aarch64/i.test(health.arch) : true),
+    [health?.arch]
+  );
+
+  const enrichedDevices = useMemo(
+    () =>
+      devices.map((d) =>
+        d.workflowProfile
+          ? d
+          : { ...d, workflowProfile: buildFallbackWorkflowProfile(d, hostIsAppleSilicon) }
+      ),
+    [devices, hostIsAppleSilicon]
+  );
+
   const activeDevice = useMemo(() => {
-    if (devices.length === 0) return null;
+    if (enrichedDevices.length === 0) return null;
     if (selectedEcid) {
-      const found = devices.find((d) => d.ecid === selectedEcid);
+      const found = enrichedDevices.find((d) => d.ecid === selectedEcid);
       if (found) return found;
     }
-    return devices[0];
-  }, [devices, selectedEcid]);
+    return enrichedDevices[0];
+  }, [enrichedDevices, selectedEcid]);
+
+  const autoResolvedArchKeyRef = useRef<string>('');
 
   const effectiveFirmwareAuto = firmwareAuto ?? ipswStatus?.firmwareAuto ?? null;
   const isJobRunning = activeJob?.status === 'running';
@@ -500,6 +505,22 @@ export function App() {
 
   const handleSelectIpsw = useCallback(
     (filename: string) => {
+      if (filename && activeDevice && ipswStatus && !isIpswCompatibleWithDevice(filename, ipswStatus, activeDevice)) {
+        const reqKind = getDeviceRequiredFirmwareKind(activeDevice);
+        const expectedLabel =
+          reqKind === 'ibridge'
+            ? 'iBridgeOS IPSW (Intel T2)'
+            : reqKind === 'universal_mac'
+              ? 'UniversalMac IPSW (Apple Silicon)'
+              : reqKind === 'ios'
+                ? 'iOS IPSW'
+                : 'matching architecture IPSW';
+        showToast(
+          'error',
+          `Blocked incompatible firmware "${filename}" — ${activeDevice.modelName} strictly requires ${expectedLabel}.`
+        );
+        return;
+      }
       setSelectedIpsw(filename);
       const key = activeDevice?.ecid ?? '__global__';
       if (filename) {
@@ -508,7 +529,7 @@ export function App() {
         delete manualIpswByEcidRef.current[key];
       }
     },
-    [activeDevice?.ecid]
+    [activeDevice, ipswStatus, showToast]
   );
 
   const fetchDevices = useCallback(async () => {
@@ -819,17 +840,63 @@ export function App() {
     showToast,
   ]);
 
-  // Auto-select compatible IPSW whenever activeDevice switches (preserving user manual choice per ECID)
+  // Auto-select compatible IPSW whenever activeDevice or architecture switches,
+  // clearing incompatible selections and triggering /api/ipsw/auto-resolve when missing.
   useEffect(() => {
     if (!activeDevice) return;
+    const reqKind = getDeviceRequiredFirmwareKind(activeDevice);
     const manualPick = manualIpswByEcidRef.current[activeDevice.ecid];
-    if (manualPick && isIpswCompatibleWithDevice(manualPick, ipswStatus, activeDevice)) {
-      setSelectedIpsw(manualPick);
-      return;
+    if (manualPick) {
+      if (isIpswCompatibleWithDevice(manualPick, ipswStatus, activeDevice)) {
+        setSelectedIpsw(manualPick);
+        return;
+      }
+      delete manualIpswByEcidRef.current[activeDevice.ecid];
     }
     const preferred = getPreferredIpswForDevice(ipswStatus, activeDevice);
     setSelectedIpsw(preferred);
-  }, [activeDevice?.ecid, activeDevice?.recommendedIpsw, activeDevice?.requiredFirmwareKind, ipswStatus]);
+
+    if (
+      !preferred &&
+      bridgeOnline &&
+      ipswStatus &&
+      (reqKind === 'ibridge' || reqKind === 'universal_mac' || reqKind === 'ios')
+    ) {
+      const resolveKey = `${activeDevice.ecid}:${reqKind}`;
+      if (autoResolvedArchKeyRef.current !== resolveKey) {
+        autoResolvedArchKeyRef.current = resolveKey;
+        const targetId =
+          activeDevice.productType &&
+          activeDevice.productType !== 'Unknown' &&
+          activeDevice.productType !== 'Apple Silicon / T2 Target'
+            ? activeDevice.productType
+            : activeDevice.fallbackApiIdentifier ?? (reqKind === 'ibridge' ? 'iBridge2,14' : 'MacBookAir10,1');
+        void safeBridgeFetch(
+          '/api/ipsw/auto-resolve',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              identifier: targetId,
+              firmwareKind: reqKind,
+              autoDownload: true,
+            }),
+          },
+          { silent: true }
+        ).then((res) => {
+          if (res?.ok) {
+            void fetchIpswStatus(targetId, false, reqKind);
+          }
+        });
+      }
+    }
+  }, [
+    activeDevice,
+    bridgeOnline,
+    ipswStatus,
+    safeBridgeFetch,
+    fetchIpswStatus,
+  ]);
 
   // Re-query IPSW status when switching live devices
   useEffect(() => {
@@ -1692,6 +1759,14 @@ export function App() {
   };
 
   const handleTriggerDfu = async () => {
+    if (activeDevice?.workflowProfile && !activeDevice.workflowProfile.supportedCommands.enterDfuVdm) {
+      showToast(
+        'error',
+        activeDevice.workflowProfile.blockedCommandReasons.enterDfuVdm ||
+          'USB-PD VDM DFU trigger is not supported for this target/host combination.'
+      );
+      return;
+    }
     if (previewMode && !bridgeOnline) {
       const target = activeDevice ?? createPreviewData().devices[0];
       const nowIso = new Date().toISOString();
@@ -1823,6 +1898,14 @@ export function App() {
   };
 
   const handleEnterRecovery = async () => {
+    if (activeDevice?.workflowProfile && !activeDevice.workflowProfile.supportedCommands.enterRecovery) {
+      showToast(
+        'error',
+        activeDevice.workflowProfile.blockedCommandReasons.enterRecovery ||
+          'Enter Recovery Mode is not supported for this target architecture.'
+      );
+      return;
+    }
     if (previewMode && !bridgeOnline) {
       const target = activeDevice ?? createPreviewData().devices[0];
       const nowIso = new Date().toISOString();
@@ -1875,7 +1958,26 @@ export function App() {
       showToast('error', 'Connect a target Apple device first.');
       return;
     }
-    const effectiveIpsw = selectedIpsw || activeDevice.recommendedIpsw || 'AUTO';
+    const cmdSupported =
+      mode === 'revive'
+        ? activeDevice.workflowProfile?.supportedCommands.revive !== false
+        : activeDevice.workflowProfile?.supportedCommands.restore !== false;
+    if (!cmdSupported) {
+      showToast(
+        'error',
+        activeDevice.workflowProfile?.blockedCommandReasons[mode] ||
+          `${mode === 'revive' ? 'Revive' : 'Erase & Restore'} is not supported for this device.`
+      );
+      return;
+    }
+    if (selectedIpsw && ipswStatus && !isIpswCompatibleWithDevice(selectedIpsw, ipswStatus, activeDevice)) {
+      showToast(
+        'error',
+        `Cannot run ${mode}: "${selectedIpsw}" does not match ${activeDevice.workflowProfile?.firmwareClassLabel ?? activeDevice.requiredFirmwareKind}.`
+      );
+      return;
+    }
+    const effectiveIpsw = selectedIpsw || getPreferredIpswForDevice(ipswStatus, activeDevice) || 'AUTO';
     if (previewMode && !bridgeOnline) {
       clearPreviewRestoreTimers();
       const previewIpsw =
@@ -2453,6 +2555,15 @@ export function App() {
   };
 
   const handleStartSerial = async (mode: SerialCaptureMode, port?: string) => {
+    const capKey = mode === 'idevicesyslog' ? 'idevicesyslog' : 'uart1v2Serial';
+    if (activeDevice?.workflowProfile && !activeDevice.workflowProfile.supportedCommands[capKey]) {
+      showToast(
+        'error',
+        activeDevice.workflowProfile.blockedCommandReasons[capKey] ||
+          `${mode === 'idevicesyslog' ? 'idevicesyslog' : '1.2V USB-C UART serial'} is not supported for this target/host.`
+      );
+      return;
+    }
     if (previewMode && !bridgeOnline) {
       setSerialActive(true);
       setSerialPort(port || '/dev/cu.debug-console (Lab Preview)');
@@ -2622,11 +2733,7 @@ export function App() {
   }, [isBgDownloading, elapsedNowMs]);
 
   return (
-    <div
-      className={`min-h-screen text-[var(--wb-text)] flex transition-colors duration-200 ${
-        isGlassTheme ? 'bg-transparent' : 'bg-[var(--wb-canvas)]'
-      }`}
-    >
+    <div className="min-h-screen bg-transparent text-[var(--wb-text)] flex">
       {/* Sidebar Navigation (Desktop) */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-[var(--wb-border)] bg-[var(--wb-sidebar)] transition-colors duration-200">
         <div className="flex items-center gap-3 border-b border-[var(--wb-border)] px-4 py-3.5">
@@ -2663,11 +2770,11 @@ export function App() {
                   <span
                     className={`font-mono text-[10px] font-semibold tabular-nums shrink-0 ${
                       item.meta === 'DFU'
-                        ? 'text-amber-700 dark:text-amber-400'
+                        ? 'text-amber-400'
                         : item.meta === 'LIVE' || item.meta === 'OK'
-                          ? 'text-emerald-700 dark:text-emerald-400'
+                          ? 'text-emerald-400'
                           : item.meta === 'PULL'
-                            ? 'text-blue-600 dark:text-blue-400'
+                            ? 'text-sky-400'
                             : 'text-[var(--wb-text-muted)]'
                     }`}
                   >
@@ -2679,76 +2786,8 @@ export function App() {
           })}
         </nav>
 
-        {/* Bottom Theme Switcher, App Updates & Bridge Summary */}
+        {/* Bottom Permissions, App Updates & Bridge Summary */}
         <div className="border-t border-[var(--wb-border)] p-3.5 space-y-2.5">
-          {/* 4-Mode Cross-OS Theme Switcher (Liquid Glass + Classic Solid) */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
-              <span>Workbench Theme</span>
-              <span className="font-mono text-[9px] tracking-normal normal-case opacity-80">
-                {isGlassTheme ? 'Liquid Glass' : 'Classic Solid'}
-              </span>
-            </div>
-            <div
-              className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1"
-              role="group"
-              aria-label="Theme switcher"
-            >
-              <button
-                type="button"
-                aria-pressed={theme === 'glass-light'}
-                onClick={() => setTheme('glass-light')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  theme === 'glass-light'
-                    ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border-strong)]'
-                    : 'border border-transparent text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
-                }`}
-              >
-                <GlassWorkbenchIcon name="theme-glass-light" active={theme === 'glass-light'} size="xs" />
-                <span>Glass Light</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={theme === 'glass-dark'}
-                onClick={() => setTheme('glass-dark')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  theme === 'glass-dark'
-                    ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border-strong)]'
-                    : 'border border-transparent text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
-                }`}
-              >
-                <GlassWorkbenchIcon name="theme-glass-dark" active={theme === 'glass-dark'} size="xs" />
-                <span>Glass Dark</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={theme === 'light'}
-                onClick={() => setTheme('light')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  theme === 'light'
-                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border)]'
-                    : 'border border-transparent text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
-                }`}
-              >
-                <Sun className="h-3 w-3 text-amber-600 dark:text-amber-400 shrink-0" />
-                <span>Light Lab</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={theme === 'dark'}
-                onClick={() => setTheme('dark')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  theme === 'dark'
-                    ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] shadow-xs border border-[var(--wb-border)]'
-                    : 'border border-transparent text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
-                }`}
-              >
-                <Moon className="h-3 w-3 text-blue-600 dark:text-blue-400 shrink-0" />
-                <span>Titanium</span>
-              </button>
-            </div>
-          </div>
-
           {/* One-Time macOS Permissions Status */}
           {bridgeOnline && (
             <button
@@ -2771,8 +2810,8 @@ export function App() {
               <span
                 className={`font-mono text-[10px] font-semibold shrink-0 ${
                   permReport?.requiredReady !== false
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-amber-700 dark:text-amber-400'
+                    ? 'text-emerald-400'
+                    : 'text-amber-400'
                 }`}
               >
                 {permReport
@@ -2810,10 +2849,10 @@ export function App() {
               <span
                 className={`font-mono font-semibold ${
                   bridgeOnline
-                    ? 'text-emerald-700 dark:text-emerald-400'
+                    ? 'text-emerald-400'
                     : previewMode
-                      ? 'text-blue-600 dark:text-blue-400'
-                      : 'text-amber-700 dark:text-amber-400'
+                      ? 'text-sky-400'
+                      : 'text-amber-400'
                 }`}
               >
                 {bridgeOnline
@@ -2898,11 +2937,11 @@ export function App() {
                       <span
                         className={`font-mono text-[10px] font-semibold tabular-nums shrink-0 ${
                           item.meta === 'DFU'
-                            ? 'text-amber-700 dark:text-amber-400'
+                            ? 'text-amber-400'
                             : item.meta === 'LIVE' || item.meta === 'OK'
-                              ? 'text-emerald-700 dark:text-emerald-400'
+                              ? 'text-emerald-400'
                               : item.meta === 'PULL'
-                                ? 'text-blue-600 dark:text-blue-400'
+                                ? 'text-sky-400'
                                 : 'text-[var(--wb-text-muted)]'
                         }`}
                       >
@@ -2915,57 +2954,6 @@ export function App() {
             </nav>
 
             <div className="border-t border-[var(--wb-border)] p-3 space-y-2.5">
-              <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1">
-                <button
-                  type="button"
-                  onClick={() => setTheme('glass-light')}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium whitespace-nowrap ${
-                    theme === 'glass-light'
-                      ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)]'
-                      : 'border border-transparent text-[var(--wb-text-muted)]'
-                  }`}
-                >
-                  <GlassWorkbenchIcon name="theme-glass-light" active={theme === 'glass-light'} size="xs" />
-                  <span>Glass Light</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTheme('glass-dark')}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium whitespace-nowrap ${
-                    theme === 'glass-dark'
-                      ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)]'
-                      : 'border border-transparent text-[var(--wb-text-muted)]'
-                  }`}
-                >
-                  <GlassWorkbenchIcon name="theme-glass-dark" active={theme === 'glass-dark'} size="xs" />
-                  <span>Glass Dark</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTheme('light')}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
-                    theme === 'light'
-                      ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border)]'
-                      : 'border border-transparent text-[var(--wb-text-muted)]'
-                  }`}
-                >
-                  <Sun className="h-3 w-3 text-amber-600 dark:text-amber-400" />
-                  <span>Light Lab</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTheme('dark')}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
-                    theme === 'dark'
-                      ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border)]'
-                      : 'border border-transparent text-[var(--wb-text-muted)]'
-                  }`}
-                >
-                  <Moon className="h-3 w-3 text-blue-600 dark:text-blue-400" />
-                  <span>Titanium</span>
-                </button>
-              </div>
-
               {bridgeOnline && (
                 <button
                   type="button"
@@ -2988,8 +2976,8 @@ export function App() {
                   <span
                     className={`font-mono text-[10px] font-semibold shrink-0 ${
                       permReport?.requiredReady !== false
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-amber-700 dark:text-amber-400'
+                        ? 'text-emerald-400'
+                        : 'text-amber-400'
                     }`}
                   >
                     {permReport ? (permReport.requiredReady ? 'READY' : 'SETUP') : '...'}
@@ -3022,10 +3010,10 @@ export function App() {
                   <span
                     className={`font-mono font-semibold ${
                       bridgeOnline
-                        ? 'text-emerald-700 dark:text-emerald-400'
+                        ? 'text-emerald-400'
                         : previewMode
-                          ? 'text-blue-600 dark:text-blue-400'
-                          : 'text-amber-700 dark:text-amber-400'
+                          ? 'text-sky-400'
+                          : 'text-amber-400'
                     }`}
                   >
                     {bridgeOnline
@@ -3061,13 +3049,13 @@ export function App() {
 
       {/* Main Content Shell */}
       <div className="flex-1 flex flex-col lg:pl-64 min-w-0">
-        {/* Top Context Bar */}
-        <header className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-[var(--wb-border)] bg-[var(--wb-surface)]/95 backdrop-blur px-4 sm:px-6 h-14 transition-colors duration-200">
+        {/* Sticky Dark Liquid Glass Top Header */}
+        <header className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-[var(--wb-border)] px-4 sm:px-6 h-14">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden rounded-md border border-[var(--wb-border)] p-1.5 text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface-alt)]"
+              className="lg:hidden rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1.5 text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]"
               aria-label="Open navigation"
             >
               <Menu className="h-4 w-4" />
@@ -3080,14 +3068,27 @@ export function App() {
                   ? `${activeDevice.modelName} (${activeDevice.ecid})`
                   : 'No USB Target Connected'}
               </span>
+              {activeDevice?.workflowProfile && activeDevice.workflowProfile.profileId !== 'unknown' && (
+                <span
+                  className={`hidden md:inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold shrink-0 ${
+                    activeDevice.workflowProfile.profileId === 'intel_t2'
+                      ? 'border-amber-400/35 bg-amber-500/12 text-amber-300'
+                      : activeDevice.workflowProfile.profileId === 'apple_silicon'
+                        ? 'border-sky-400/35 bg-sky-500/12 text-sky-300'
+                        : 'border-indigo-400/35 bg-indigo-500/12 text-indigo-300'
+                  }`}
+                >
+                  {activeDevice.workflowProfile.shortBadge}
+                </span>
+              )}
               {activeDevice && (
                 <>
                   <span className="text-[var(--wb-border-strong)]">·</span>
                   <span
                     className={
                       activeDevice.mode === 'DFU'
-                        ? 'text-amber-700 dark:text-amber-400 font-semibold'
-                        : 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                        ? 'text-amber-400 font-semibold'
+                        : 'text-emerald-400 font-semibold'
                     }
                   >
                     {activeDevice.mode}
@@ -3107,7 +3108,7 @@ export function App() {
                   setOverlayDismissed(false);
                   void probeBridge();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-blue-600/35 bg-blue-600/10 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-600/15 dark:border-blue-400/40 dark:bg-blue-500/12 dark:text-blue-300 dark:hover:bg-blue-500/20 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/12 px-2.5 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/20 whitespace-nowrap"
               >
                 <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
                 <span>Lab Preview · Connect Local Bridge</span>
@@ -3118,38 +3119,15 @@ export function App() {
                 {health.platform} ({health.arch}) · {health.demoMode ? 'Simulated Bridge' : 'Native USB'}
               </span>
             )}
-            <button
-              type="button"
-              onClick={() =>
-                setTheme((prev) =>
-                  prev === 'glass-light'
-                    ? 'glass-dark'
-                    : prev === 'glass-dark'
-                      ? 'glass-light'
-                      : prev === 'light'
-                        ? 'dark'
-                        : 'light'
-                )
-              }
-              className="lg:hidden rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1.5 text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]"
-              title={`Switch to ${isDarkTheme ? 'Light' : 'Dark'} ${isGlassTheme ? 'Glass' : 'Solid'} theme`}
-              aria-label="Toggle theme"
-            >
-              {isDarkTheme ? (
-                <Sun className="h-4 w-4 text-amber-400" />
-              ) : (
-                <Moon className="h-4 w-4" />
-              )}
-            </button>
           </div>
         </header>
 
         {/* Persistent Global Active-Job / Background-Download Mini-Banner */}
         {showActiveJobBanner && activeJob && (
-          <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 sm:px-6 py-2">
+          <div className="border-b border-amber-400/25 bg-amber-500/10 backdrop-blur-md px-4 sm:px-6 py-2">
             <div className="mx-auto max-w-6xl flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                <Activity className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 animate-pulse shrink-0" />
+                <Activity className="h-3.5 w-3.5 text-amber-400 animate-pulse shrink-0" />
                 <span className="font-semibold text-[var(--wb-text)] truncate">
                   {activeJob.mode === 'restore'
                     ? 'Erase & Restore'
@@ -3158,7 +3136,7 @@ export function App() {
                       : activeJob.mode.toUpperCase()}
                   : {activeJob.stage}
                 </span>
-                <span className="font-mono font-semibold tabular-nums text-amber-700 dark:text-amber-300 shrink-0">
+                <span className="font-mono font-semibold tabular-nums text-amber-300 shrink-0">
                   {activeJob.progressPercent}%
                 </span>
                 <span className="font-mono text-[11px] tabular-nums text-[var(--wb-text-muted)] shrink-0">
@@ -3183,7 +3161,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => void handleAbortJob()}
-                  className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/12 px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-500/20 dark:text-red-300"
+                  className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/12 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20"
                 >
                   <Square className="h-2.5 w-2.5 fill-current" />
                   <span>Abort</span>
@@ -3194,15 +3172,15 @@ export function App() {
         )}
 
         {showDownloadBanner && effectiveFirmwareAuto && (
-          <div className="border-b border-blue-500/30 bg-blue-500/10 px-4 sm:px-6 py-2">
+          <div className="border-b border-sky-400/25 bg-sky-500/10 backdrop-blur-md px-4 sm:px-6 py-2">
             <div className="mx-auto max-w-6xl flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                <Download className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 animate-pulse shrink-0" />
+                <Download className="h-3.5 w-3.5 text-sky-400 animate-pulse shrink-0" />
                 <span className="font-semibold text-[var(--wb-text)] truncate">
                   Downloading IPSW:{' '}
                   {effectiveFirmwareAuto.selectedFilename ?? effectiveFirmwareAuto.message}
                 </span>
-                <span className="font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-300 shrink-0">
+                <span className="font-mono font-semibold tabular-nums text-sky-300 shrink-0">
                   {Math.round(effectiveFirmwareAuto.downloadProgress ?? 0)}%
                 </span>
                 <span className="font-mono text-[11px] tabular-nums text-[var(--wb-text-muted)] shrink-0">
@@ -3238,15 +3216,15 @@ export function App() {
                 role={t.tone === 'error' ? 'alert' : 'status'}
                 className={`animate-modal-enter flex items-center justify-between gap-3 rounded-md border px-4 py-2.5 text-xs ${
                   t.tone === 'success'
-                    ? 'border-emerald-600/35 bg-emerald-500/10 text-emerald-900 dark:border-emerald-500/40 dark:text-emerald-200'
+                    ? 'wb-glass-surface border-emerald-400/35 bg-emerald-500/12 text-emerald-200'
                     : t.tone === 'error'
-                      ? 'border-red-600/35 bg-red-500/10 text-red-900 dark:border-red-500/40 dark:text-red-200'
-                      : 'border-blue-600/35 bg-blue-500/10 text-blue-900 dark:border-blue-500/40 dark:text-blue-200'
+                      ? 'wb-glass-surface border-red-400/35 bg-red-500/12 text-red-200'
+                      : 'wb-glass-surface border-sky-400/35 bg-sky-500/12 text-sky-200'
                 }`}
               >
                 <div className="flex items-center gap-2 min-w-0">
                   {t.tone === 'success' ? (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
                   ) : (
                     <AlertCircle className="h-4 w-4 shrink-0" />
                   )}
@@ -3273,7 +3251,7 @@ export function App() {
                 health={health}
                 bridgeOnline={bridgeOnline}
                 previewMode={previewMode}
-                devices={devices}
+                devices={enrichedDevices}
                 activeDevice={activeDevice}
                 onSelectDevice={setSelectedEcid}
                 onSaveSerial={handleSaveSerial}
@@ -3295,7 +3273,7 @@ export function App() {
               <InfoPullerPage
                 health={health}
                 activeDevice={activeDevice}
-                devices={devices}
+                devices={enrichedDevices}
                 availablePorts={availablePorts}
                 onRefreshSerialPorts={fetchSerialPortsAndLogs}
                 onSelectDevice={setSelectedEcid}
@@ -3312,7 +3290,7 @@ export function App() {
               <DfuRestorePage
                 health={health}
                 activeDevice={activeDevice}
-                devices={devices}
+                devices={enrichedDevices}
                 onSelectDevice={setSelectedEcid}
                 ipswStatus={ipswStatus}
                 firmwareAuto={effectiveFirmwareAuto}
