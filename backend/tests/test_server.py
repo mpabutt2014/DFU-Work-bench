@@ -572,3 +572,28 @@ def test_serial_ports_returns_port_details(client):
     assert len(data["portDetails"]) >= 1
     first = data["portDetails"][0]
     assert {"path", "description", "manufacturer", "vid", "pid", "isAppleDebug"}.issubset(first.keys())
+
+
+def test_preflight_usb_pd_info_is_string_never_dict(client, server_mod):
+    r = client.get("/api/device/preflight")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["usbPdInfo"] is None or isinstance(data["usbPdInfo"], str)
+    # Also verify helper formats dict without returning a raw dict
+    formatted = server_mod._format_usb_pd_info({"present": True})
+    assert isinstance(formatted, str) and "AppleHPM" in formatted
+    formatted_full = server_mod._format_usb_pd_info({"present": True, "voltageMv": 20000, "currentMa": 3250, "role": "Source"})
+    assert formatted_full == "AppleHPM USB-PD · 20.0V / 3.25A (Source)"
+
+
+def test_panic_analyze_findings_include_frontend_contract_fields(client):
+    r = client.post(
+        "/api/diagnostics/panic-analyze",
+        json={"text": "panic(cpu 0): AppleANS2NVMeController: NAND write timeout"},
+    )
+    assert r.status_code == 200
+    findings = r.json()["findings"]
+    assert len(findings) >= 1
+    for f in findings:
+        assert isinstance(f["likelyCause"], str) and f["likelyCause"]
+        assert isinstance(f["actions"], list) and len(f["actions"]) >= 1

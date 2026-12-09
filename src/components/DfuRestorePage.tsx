@@ -1068,7 +1068,19 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                 </div>
                 {preflightReport.usbPdInfo && (
                   <div className="font-mono text-[11px] text-[var(--wb-text-muted)]">
-                    USB-PD / Port Info: {preflightReport.usbPdInfo}
+                    USB-PD / Port Info:{' '}
+                    {typeof preflightReport.usbPdInfo === 'string'
+                      ? preflightReport.usbPdInfo
+                      : (() => {
+                          const raw = preflightReport.usbPdInfo as Record<string, unknown>;
+                          const v = typeof raw.voltageMv === 'number' ? `${(raw.voltageMv / 1000).toFixed(1)}V` : '';
+                          const c = typeof raw.currentMa === 'number' ? `${(raw.currentMa / 1000).toFixed(2)}A` : '';
+                          const role = typeof raw.role === 'string' ? raw.role : '';
+                          const power = [v, c].filter(Boolean).join(' / ');
+                          if (power && role) return `AppleHPM USB-PD · ${power} (${role})`;
+                          if (power) return `AppleHPM USB-PD · ${power}`;
+                          return 'AppleHPM USB-PD Controller Active';
+                        })()}
                   </div>
                 )}
               </>

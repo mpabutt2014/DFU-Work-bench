@@ -7575,8 +7575,10 @@ def analyze_panic_log(text: str) -> dict[str, Any]:
                     "severity": rule["severity"],
                     "title": rule["title"],
                     "detail": rule["detail"],
+                    "likelyCause": rule["detail"],
                     "matchedLines": matched_lines,
                     "remediation": rule["remediation"],
+                    "actions": rule["remediation"],
                 }
             )
 
@@ -7650,7 +7652,28 @@ def _inspect_usb_topology_for_ecid(
     return None
 
 
-async def _probe_apple_hpm_usb_pd() -> Optional[dict[str, Any]]:
+def _format_usb_pd_info(info: Optional[dict[str, Any]]) -> Optional[str]:
+    if not info or not isinstance(info, dict):
+        return None
+    parts: list[str] = []
+    vmv = info.get("voltageMv")
+    cma = info.get("currentMa")
+    role = str(info.get("role") or "").strip()
+    if isinstance(vmv, (int, float)) and vmv > 0:
+        parts.append(f"{vmv / 1000.0:.1f}V" if vmv >= 1000 else f"{int(vmv)}mV")
+    if isinstance(cma, (int, float)) and cma > 0:
+        parts.append(f"{cma / 1000.0:.2f}A" if cma >= 1000 else f"{int(cma)}mA")
+    power_str = " / ".join(parts)
+    if power_str and role:
+        return f"AppleHPM USB-PD · {power_str} ({role})"
+    if power_str:
+        return f"AppleHPM USB-PD · {power_str}"
+    if role:
+        return f"AppleHPM USB-PD · {role}"
+    return "AppleHPM USB-PD Controller Active"
+
+
+async def _probe_apple_hpm_usb_pd() -> Optional[str]:
     if not IS_MACOS or state.get("demo_mode"):
         return None
     rc, out, _ = await run_cmd(["/usr/sbin/ioreg", "-r", "-c", "AppleHPM", "-w", "0"], timeout=3.5)
@@ -7666,7 +7689,7 @@ async def _probe_apple_hpm_usb_pd() -> Optional[dict[str, Any]]:
         info["currentMa"] = int(m_curr.group(1))
     if m_role:
         info["role"] = m_role.group(1).strip()
-    return info
+    return _format_usb_pd_info(info)
 
 
 @app.get("/api/device/preflight")
@@ -7717,11 +7740,11 @@ async def device_preflight(
     # (b) USB link speed, hub detection, and AppleHPM USB-PD info
     usb_speed = "unknown"
     hub_detected = False
-    usb_pd_info: Optional[dict[str, Any]] = None
+    usb_pd_info: Optional[str] = None
     if state.get("demo_mode"):
         usb_speed = "super_speed (5 Gbps simulated)"
         hub_detected = False
-        usb_pd_info = {"present": True, "voltageMv": 20000, "currentMa": 3250, "role": "Source"}
+        usb_pd_info = "AppleHPM USB-PD · 20.0V / 3.25A (Source · Simulated)"
         checks.append(
             {
                 "id": "usb_link",
