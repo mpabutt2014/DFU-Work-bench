@@ -33,6 +33,7 @@ jobs:
     if: >-
       !startsWith(github.ref, 'refs/tags/v') &&
       !startsWith(github.event.head_commit.message, 'chore(release):') &&
+      !contains(github.event.head_commit.message, '[skip release]') &&
       github.actor != 'github-actions[bot]'
     outputs:
       version: ${{ steps.bump.outputs.version }}

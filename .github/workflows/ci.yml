@@ -9,10 +9,16 @@ on:
     branches:
       - main
       - master
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -56,7 +62,11 @@ jobs:
           shellcheck build_macos_apps.sh setup_and_run.sh backend/bootstrap_runtime.sh
 
   native-check:
-    runs-on: macos-latest
+    # Use macos-15-intel (4 vCPU / 14 GB RAM) instead of macos-latest (arm64)
+    # to avoid GitHub's macOS arm64 runner capacity starvation and concurrent
+    # runner contention with release-macos.yml on push to main.
+    runs-on: macos-15-intel
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
