@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -16,16 +16,20 @@ import {
 } from 'lucide-react';
 import type { AppUpdateStatus } from '../types';
 import { APP_VERSION } from '../version';
+import { compareSemver } from '../data/dfuPorts';
 import { AppGlassLogo } from './GlassIcons';
+import { ModalShell } from './ModalShell';
 
 export { APP_VERSION };
 const REPO_STORAGE_KEY = 'appledfu_github_repo';
+const DEFAULT_REPO_SLUG = 'mpabutt2014/DFU-Work-bench';
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 interface AppUpdateModalProps {
   open: boolean;
   onClose: () => void;
   apiBase?: string;
+  authToken?: string | null;
   bridgeOnline?: boolean;
   isDesktopApp?: boolean;
   onToolsUpdated?: () => void;
@@ -50,24 +54,6 @@ const TOOL_LABELS: Array<{ key: string; label: string }> = [
   { key: 'idevicerestore', label: 'idevicerestore' },
   { key: 'pyserial', label: 'pyserial' },
 ];
-
-function compareSemver(a: string, b: string): number {
-  const clean = (v: string) =>
-    v
-      .replace(/^v/i, '')
-      .split('-')[0]
-      .split('.')
-      .map((n) => parseInt(n, 10) || 0);
-  const pa = clean(a);
-  const pb = clean(b);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da > db) return 1;
-    if (da < db) return -1;
-  }
-  return 0;
-}
 
 function isSafeGithubUrl(rawUrl: string | null | undefined): string | null {
   if (!rawUrl) return null;
@@ -96,38 +82,65 @@ function detectDesktopRuntime(): boolean {
   );
 }
 
+function selectPreferredDmgAsset(
+  assets: Array<{ name?: string; browser_download_url?: string }>
+): { name?: string; browser_download_url?: string } | undefined {
+  const dmgs = assets.filter((a) => (a.name || '').toLowerCase().endsWith('.dmg'));
+  if (dmgs.length === 0) return undefined;
+
+  const universal = dmgs.find((a) => (a.name || '').toLowerCase().includes('universal'));
+  if (universal) return universal;
+
+  // Prefer arm64/aarch64 on Apple Silicon Macs when detectable, otherwise x64/x86_64
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
+  const platform = typeof navigator !== 'undefined' ? (navigator.platform || '').toLowerCase() : '';
+  const likelyIntel = ua.includes('x86_64') || ua.includes('x64') || platform.includes('x86');
+  const preferredTokens = likelyIntel ? ['x64', 'x86_64', 'intel'] : ['arm64', 'aarch64', 'apple'];
+  const archMatch = dmgs.find((a) => {
+    const lower = (a.name || '').toLowerCase();
+    return preferredTokens.some((tok) => lower.includes(tok));
+  });
+  return archMatch ?? dmgs[0];
+}
+
+function readStoredRepoSlug(): string {
+  try {
+    return localStorage.getItem(REPO_STORAGE_KEY) || DEFAULT_REPO_SLUG;
+  } catch {
+    return DEFAULT_REPO_SLUG;
+  }
+}
+
 export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
   open,
   onClose,
   apiBase = '',
+  authToken = null,
   bridgeOnline = false,
   isDesktopApp,
   onToolsUpdated,
 }) => {
   const desktopRuntime = isDesktopApp ?? detectDesktopRuntime();
 
-  const [repoInput, setRepoInput] = useState<string>(() => {
-    try {
-      return localStorage.getItem(REPO_STORAGE_KEY) || '';
-    } catch {
-      return '';
-    }
-  });
+  const [repoInput, setRepoInput] = useState<string>(() => readStoredRepoSlug());
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedBuildCmd, setCopiedBuildCmd] = useState(false);
   const [downloadingDmg, setDownloadingDmg] = useState(false);
-  const [downloadNote, setDownloadNote] = useState<string | null>(null);
+  const [downloadFeedback, setDownloadFeedback] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [toolsStatus, setToolsStatus] = useState<RuntimeToolsStatus | null>(null);
+  const [toolsError, setToolsError] = useState<string | null>(null);
+
+  const prevRunningRef = useRef<boolean>(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const cmdTimerRef = useRef<number | null>(null);
+  const buildTimerRef = useRef<number | null>(null);
 
   const [updateState, setUpdateState] = useState<AppUpdateStatus>(() => ({
     currentVersion: APP_VERSION,
-    repoSlug: (() => {
-      try {
-        return localStorage.getItem(REPO_STORAGE_KEY) || '';
-      } catch {
-        return '';
-      }
-    })(),
+    repoSlug: readStoredRepoSlug(),
     status: 'idle',
     latestVersion: null,
     releaseNotes: null,
@@ -138,20 +151,41 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     isTauriRuntime: desktopRuntime,
   }));
 
+  const buildHeaders = useCallback(
+    (extra?: Record<string, string>): Record<string, string> => {
+      const headers: Record<string, string> = { ...(extra ?? {}) };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      return headers;
+    },
+    [authToken]
+  );
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      if (cmdTimerRef.current !== null) window.clearTimeout(cmdTimerRef.current);
+      if (buildTimerRef.current !== null) window.clearTimeout(buildTimerRef.current);
+    };
+  }, []);
+
   const fetchToolsStatus = useCallback(async () => {
     if (!bridgeOnline) return;
     try {
-      const res = await fetch(`${apiBase}/api/runtime/install-status`);
+      const res = await fetch(`${apiBase}/api/runtime/install-status`, {
+        headers: buildHeaders(),
+      });
       if (!res.ok) return;
       const data = (await res.json()) as RuntimeToolsStatus;
       setToolsStatus(data);
-      if (!data.running && data.finished && onToolsUpdated) {
+      const wasRunning = prevRunningRef.current;
+      prevRunningRef.current = Boolean(data.running);
+      if (wasRunning && !data.running && data.finished && onToolsUpdated) {
         onToolsUpdated();
       }
     } catch {
       // Ignore transient poll errors
     }
-  }, [apiBase, bridgeOnline, onToolsUpdated]);
+  }, [apiBase, bridgeOnline, buildHeaders, onToolsUpdated]);
 
   useEffect(() => {
     if (!open || !bridgeOnline) return;
@@ -166,44 +200,53 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     return () => window.clearInterval(timer);
   }, [open, bridgeOnline, toolsStatus?.running, fetchToolsStatus]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const handleInstallToolsInApp = async () => {
     if (!bridgeOnline) return;
+    setToolsError(null);
     try {
-      const res = await fetch(`${apiBase}/api/runtime/install-tools`, { method: 'POST' });
-      if (res.ok) {
-        setToolsStatus((prev) => ({
-          running: true,
-          finished: false,
-          ok: null,
-          step: 'Installing & verifying macOS helper tools inside app...',
-          logs: prev?.logs ?? ['Starting in-app helper tool installer...'],
-          tools: prev?.tools ?? {},
-        }));
-        void fetchToolsStatus();
+      const res = await fetch(`${apiBase}/api/runtime/install-tools`, {
+        method: 'POST',
+        headers: buildHeaders(),
+      });
+      if (!res.ok) {
+        let detail = `Helper tool installer returned HTTP ${res.status}.`;
+        try {
+          const payload = (await res.json()) as { detail?: string };
+          if (payload?.detail) detail = payload.detail;
+        } catch {
+          // ignore JSON parse failure
+        }
+        setToolsError(detail);
+        return;
       }
-    } catch {
-      // ignore
+      prevRunningRef.current = true;
+      setToolsStatus((prev) => ({
+        running: true,
+        finished: false,
+        ok: null,
+        step: 'Installing & verifying macOS helper tools inside app...',
+        logs: prev?.logs ?? ['Starting in-app helper tool installer...'],
+        tools: prev?.tools ?? {},
+      }));
+      void fetchToolsStatus();
+    } catch (err) {
+      setToolsError(
+        err instanceof Error
+          ? `Could not start helper tool installer: ${err.message}`
+          : 'Network error while starting helper tool installer.'
+      );
     }
   };
 
   const handleDownloadDmgInApp = async (dmgUrl: string) => {
     setDownloadingDmg(true);
-    setDownloadNote(null);
+    setDownloadFeedback(null);
     try {
       const res = await fetch(`${apiBase}/api/updates/download-dmg`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ url: dmgUrl, openInstaller: true }),
       });
       const data = (await res.json()) as {
@@ -213,12 +256,21 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
         detail?: string;
       };
       if (!res.ok) {
-        setDownloadNote(data.detail || `Download failed (HTTP ${res.status}).`);
+        setDownloadFeedback({
+          kind: 'error',
+          text: data.detail || `Download failed (HTTP ${res.status}).`,
+        });
       } else {
-        setDownloadNote(`Downloaded ${data.filename || 'installer'} inside app updates folder and opened installer.`);
+        setDownloadFeedback({
+          kind: 'success',
+          text: `Downloaded ${data.filename || 'installer'} inside app updates folder and opened installer.`,
+        });
       }
     } catch (err) {
-      setDownloadNote(err instanceof Error ? err.message : 'Failed to download update inside app.');
+      setDownloadFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to download update inside app.',
+      });
     } finally {
       setDownloadingDmg(false);
     }
@@ -230,7 +282,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
       setUpdateState((prev) => ({
         ...prev,
         status: 'error',
-        errorMessage: 'Enter a valid GitHub repository in owner/repo format (e.g. yourname/appledfu-workbench).',
+        errorMessage: 'Enter a valid GitHub repository in owner/repo format (e.g. mpabutt2014/DFU-Work-bench).',
       }));
       return;
     }
@@ -240,6 +292,10 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     } catch {
       // ignore storage failure
     }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     setUpdateState((prev) => ({
       ...prev,
@@ -252,6 +308,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
       const apiUrl = `https://api.github.com/repos/${trimmed}/releases/latest`;
       const res = await fetch(apiUrl, {
         headers: { Accept: 'application/vnd.github+json' },
+        signal: controller.signal,
       });
 
       if (res.status === 404) {
@@ -259,6 +316,23 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
           ...prev,
           status: 'error',
           errorMessage: `No published GitHub Releases found for ${trimmed} yet. Push a change to main to auto-build the first macOS release.`,
+        }));
+        return;
+      }
+
+      if (res.status === 403) {
+        const remaining = res.headers.get('X-RateLimit-Remaining');
+        const resetEpoch = Number(res.headers.get('X-RateLimit-Reset') || '0');
+        const resetTime =
+          resetEpoch > 0 ? new Date(resetEpoch * 1000).toLocaleTimeString() : null;
+        const rateLimitMsg =
+          remaining === '0'
+            ? `GitHub API rate limit reached for unauthenticated requests.${resetTime ? ` Try again after ${resetTime}.` : ' Try again in a few minutes.'}`
+            : 'GitHub API returned HTTP 403 (forbidden or rate-limited). Try again shortly.';
+        setUpdateState((prev) => ({
+          ...prev,
+          status: 'error',
+          errorMessage: rateLimitMsg,
         }));
         return;
       }
@@ -281,9 +355,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
       };
 
       const latestTag = (data.tag_name || '').replace(/^v/i, '') || APP_VERSION;
-      const dmgAsset = (data.assets || []).find((a) =>
-        (a.name || '').toLowerCase().endsWith('.dmg')
-      );
+      const dmgAsset = selectPreferredDmgAsset(data.assets || []);
       const safeReleaseUrl = isSafeGithubUrl(data.html_url);
       const safeDmgUrl = isSafeGithubUrl(dmgAsset?.browser_download_url);
       const isNewer = compareSemver(latestTag, APP_VERSION) > 0;
@@ -299,6 +371,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
         errorMessage: null,
       }));
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setUpdateState((prev) => ({
         ...prev,
         status: 'error',
@@ -315,7 +388,11 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     try {
       await navigator.clipboard.writeText(cmd);
       setCopiedCmd(true);
-      window.setTimeout(() => setCopiedCmd(false), 1800);
+      if (cmdTimerRef.current !== null) window.clearTimeout(cmdTimerRef.current);
+      cmdTimerRef.current = window.setTimeout(() => {
+        setCopiedCmd(false);
+        cmdTimerRef.current = null;
+      }, 1800);
     } catch {
       // Clipboard blocked
     }
@@ -326,20 +403,24 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     try {
       await navigator.clipboard.writeText(cmd);
       setCopiedBuildCmd(true);
-      window.setTimeout(() => setCopiedBuildCmd(false), 1800);
+      if (buildTimerRef.current !== null) window.clearTimeout(buildTimerRef.current);
+      buildTimerRef.current = window.setTimeout(() => {
+        setCopiedBuildCmd(false);
+        buildTimerRef.current = null;
+      }, 1800);
     } catch {
       // Clipboard blocked
     }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-[2px]"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="app-updates-modal-title"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      titleId="app-updates-modal-title"
+      maxWidthClass="max-w-2xl"
     >
-      <div className="animate-modal-enter w-full max-w-2xl max-h-[90vh] flex flex-col rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] shadow-xl overflow-hidden">
+      <div className="max-h-[90vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-4 shrink-0">
           <div className="flex items-center gap-2.5">
@@ -394,6 +475,16 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
               </button>
             </div>
 
+            {toolsError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-2.5 text-xs text-red-700 dark:text-red-300"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{toolsError}</span>
+              </div>
+            )}
+
             <p className="text-[11px] text-[var(--wb-text-muted)] leading-relaxed">
               The app automatically installs and manages all USB-C DFU, Recovery, and Serial utilities inside{' '}
               <code className="font-mono text-[var(--wb-text-secondary)]">
@@ -444,7 +535,8 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
               htmlFor="github-repo-input"
               className="block text-xs font-medium text-[var(--wb-text-secondary)]"
             >
-              GitHub Releases Repository (`owner/repo`)
+              GitHub Releases Repository (
+              <code className="font-mono text-[var(--wb-text)]">owner/repo</code>)
             </label>
             <div className="flex flex-wrap items-center gap-2">
               <input
@@ -455,7 +547,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void handleCheckUpdates();
                 }}
-                placeholder="your-github-username/appledfu-workbench"
+                placeholder={DEFAULT_REPO_SLUG}
                 className="flex-1 min-w-[220px] rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-2 font-mono text-xs text-[var(--wb-text)] placeholder:text-[var(--wb-text-muted)] focus:border-blue-500 focus:outline-none"
               />
               <button
@@ -474,7 +566,10 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
 
           {/* Update Check Result */}
           {updateState.status === 'error' && updateState.errorMessage && (
-            <div className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
+            >
               <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <span>{updateState.errorMessage}</span>
             </div>
@@ -565,9 +660,16 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                 )}
               </div>
 
-              {downloadNote && (
-                <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-300">
-                  {downloadNote}
+              {downloadFeedback && (
+                <div
+                  role={downloadFeedback.kind === 'error' ? 'alert' : undefined}
+                  className={`rounded border px-2.5 py-1.5 text-[11px] font-mono ${
+                    downloadFeedback.kind === 'error'
+                      ? 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
+                      : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {downloadFeedback.text}
                 </div>
               )}
             </div>
@@ -589,7 +691,12 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                 </div>
 
                 <p className="text-[11px] text-[var(--wb-text-muted)] leading-relaxed">
-                  Push any change to `main` and GitHub Actions automatically assigns the next unique version number (e.g. `2.0.0` → `2.1.0` → `2.2.0`), builds the macOS `.app` &amp; `.dmg`, and publishes the GitHub Release:
+                  Push any change to <code className="font-mono text-[var(--wb-text-secondary)]">main</code> and GitHub Actions automatically assigns the next unique version number (e.g.{' '}
+                  <code className="font-mono text-[var(--wb-text-secondary)]">2.0.0</code> →{' '}
+                  <code className="font-mono text-[var(--wb-text-secondary)]">2.1.0</code> →{' '}
+                  <code className="font-mono text-[var(--wb-text-secondary)]">2.2.0</code>), builds the macOS{' '}
+                  <code className="font-mono text-[var(--wb-text-secondary)]">.app</code> &amp;{' '}
+                  <code className="font-mono text-[var(--wb-text-secondary)]">.dmg</code>, and publishes the GitHub Release:
                 </p>
 
                 <div className="flex items-center justify-between gap-2 rounded border border-[var(--wb-border)] bg-[var(--wb-terminal)] px-3 py-2 font-mono text-[11px] text-slate-200">
@@ -654,6 +761,6 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };

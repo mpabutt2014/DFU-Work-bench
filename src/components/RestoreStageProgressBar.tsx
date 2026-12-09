@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
+  Clock,
   Cpu,
   Download,
   HardDrive,
@@ -28,6 +29,7 @@ interface StageDefinition {
   icon: React.ComponentType<{ className?: string }>;
 }
 
+// Anchored stage patterns avoid premature jumps from generic words like "verify", "restoring", "flashing", "complete", "firmware"
 const RESTORE_STAGES: StageDefinition[] = [
   {
     key: 'ibss',
@@ -36,7 +38,8 @@ const RESTORE_STAGES: StageDefinition[] = [
     subtitle: 'Stage 1 Bootloader & DRAM Init',
     rangeStart: 5,
     rangeEnd: 30,
-    logPattern: /\b(ibss|securerom|dfu.*image|dram|stage\s*1|loading ipsw|loaded local)\b/i,
+    logPattern:
+      /(sending\s+ibss|loading\s+ibss|\bibss\b|securerom|dfu\s+boot|dram\s+init|stage\s*1\s+boot|loading\s+ipsw|loaded\s+local)/i,
     stagePattern: /\b(ibss|loading ipsw|securerom|dfu)\b/i,
     icon: Cpu,
   },
@@ -47,8 +50,9 @@ const RESTORE_STAGES: StageDefinition[] = [
     subtitle: 'APTicket / TSS & RestoreOS Handoff',
     rangeStart: 30,
     rangeEnd: 55,
-    logPattern: /\b(ibec|apticket|tss|personaliz|recovery|restoreos|ramdisk|devicetree)\b/i,
-    stagePattern: /\b(ibec|recovery|tss|handoff)\b/i,
+    logPattern:
+      /(sending\s+ibec|loading\s+ibec|\bibec\b|apticket|tss\s+(request|response|ticket)|personaliz(ing|ation)|waiting\s+for\s+restoreos|restoreos|sending\s+ramdisk|devicetree)/i,
+    stagePattern: /\b(ibec|recovery|tss|handoff|restoreos)\b/i,
     icon: Layers,
   },
   {
@@ -58,8 +62,9 @@ const RESTORE_STAGES: StageDefinition[] = [
     subtitle: 'Secure Enclave, LLB & SPI NOR',
     rangeStart: 55,
     rangeEnd: 78,
-    logPattern: /\b(sep|sepos|llb|nor|enclave|keybag|baseband|savage|yonkers|firmware)\b/i,
-    stagePattern: /\b(sep|llb|soc|enclave)\b/i,
+    logPattern:
+      /(updating\s+sep|sending\s+sep|\bsep\b|\bsepos\b|\bllb\b|spi\s*nor|flashing\s+nor|secure\s+enclave|keybag|baseband|savage|yonkers)/i,
+    stagePattern: /\b(sep|llb|soc|enclave|nor)\b/i,
     icon: ShieldCheck,
   },
   {
@@ -69,11 +74,20 @@ const RESTORE_STAGES: StageDefinition[] = [
     subtitle: 'APFS System Volume, NAND & Seal',
     rangeStart: 78,
     rangeEnd: 100,
-    logPattern: /\b(filesystem|apfs|nand|ans2|bridgeos|system volume|seal|verify|verifying|restoring|flashing|complete)\b/i,
-    stagePattern: /\b(filesystem|bridgeos|apfs|verify|verifying|seal|complete)\b/i,
+    logPattern:
+      /(restoring\s+filesystem|sending\s+filesystem|sealing\s+system\s+volume|system\s+volume\s+seal|updating\s+nand|formatting\s+apfs|\bapfs\b|\bnand\b|\bans2\b|bridgeos\s+(restore|system|volume)|restore\s+succeeded|restore\s+completed)/i,
+    stagePattern: /\b(filesystem|apfs|nand|seal|sealing|bridgeos\s+system)\b/i,
     icon: HardDrive,
   },
 ];
+
+const STAGE_KEY_TO_INDEX: Record<string, number> = {
+  ibss: 0,
+  ibec: 1,
+  sep: 2,
+  filesystem: 3,
+  seal: 3,
+};
 
 interface ParsedStageState {
   def: StageDefinition;
@@ -99,6 +113,13 @@ function parseInlinePercent(text: string): number | null {
   return null;
 }
 
+function formatDurationMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
+
 interface RestoreStageProgressBarProps {
   activeJob: RestoreJobState | null;
   apiBaseUrl: string;
@@ -111,9 +132,36 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
   previewMode = false,
 }) => {
   const [selectedStageKey, setSelectedStageKey] = useState<RestoreStageKey | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const isRestoreTrackable =
     activeJob !== null && (activeJob.mode === 'revive' || activeJob.mode === 'restore');
+
+  // Reset selected stage inspection drawer whenever a new job starts
+  useEffect(() => {
+    setSelectedStageKey(null);
+  }, [activeJob?.jobId]);
+
+  // Tick elapsed timer every second while job is running
+  useEffect(() => {
+    if (!isRestoreTrackable || activeJob?.status !== 'running' || !activeJob?.startedAt) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isRestoreTrackable, activeJob?.status, activeJob?.startedAt]);
+
+  const elapsedLabel = useMemo(() => {
+    if (!isRestoreTrackable || !activeJob?.startedAt) return null;
+    const startMs = Date.parse(activeJob.startedAt);
+    if (!Number.isFinite(startMs)) return null;
+    const endMs =
+      activeJob.status === 'running'
+        ? nowMs
+        : Number.isFinite(Date.parse(activeJob.updatedAt))
+          ? Date.parse(activeJob.updatedAt)
+          : nowMs;
+    return formatDurationMs(endMs - startMs);
+  }, [isRestoreTrackable, activeJob?.startedAt, activeJob?.updatedAt, activeJob?.status, nowMs]);
 
   const stageTelemetry = useMemo<ParsedStageState[]>(() => {
     if (!isRestoreTrackable || !activeJob) {
@@ -140,7 +188,6 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
     const safeLogs = Array.isArray(activeJob.logs) ? activeJob.logs : [];
     for (const rawLine of safeLogs) {
       const parsed = extractLogTimestampAndBody(String(rawLine ?? ''));
-      // Match from most specific / latest stage down to earliest so combined lines attribute cleanly
       let matchedAny = false;
       for (let i = RESTORE_STAGES.length - 1; i >= 0; i -= 1) {
         const st = RESTORE_STAGES[i];
@@ -152,14 +199,12 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
           }
           if (i > highestMatchedIndex) highestMatchedIndex = i;
           matchedAny = true;
-          // If line explicitly mentions both iBSS & iBEC, also record iBSS
           if (st.key === 'ibec' && /\bibss\b/i.test(parsed.text)) {
             buckets.ibss.push(parsed);
           }
           break;
         }
       }
-      // If an uncategorized progress line arrives while a stage is already active, attach to highest active stage
       if (!matchedAny && highestMatchedIndex >= 0) {
         const currentKey = RESTORE_STAGES[highestMatchedIndex].key;
         const pct = parseInlinePercent(parsed.text);
@@ -170,32 +215,40 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
       }
     }
 
-    // 2. Also incorporate current activeJob.stage string and overall progressPercent
-    const stageStr = String(activeJob.stage ?? '');
-    let stageIndexFromName = -1;
-    for (let i = RESTORE_STAGES.length - 1; i >= 0; i -= 1) {
-      if (RESTORE_STAGES[i].stagePattern.test(stageStr)) {
-        stageIndexFromName = i;
-        break;
+    // 2. Prefer explicit backend stageKey when provided; otherwise derive from stage name/logs/percent
+    const explicitKeyIdx =
+      activeJob.stageKey && activeJob.stageKey in STAGE_KEY_TO_INDEX
+        ? STAGE_KEY_TO_INDEX[activeJob.stageKey]
+        : -1;
+
+    let activeIdx = explicitKeyIdx;
+    if (activeIdx < 0) {
+      const stageStr = String(activeJob.stage ?? '');
+      let stageIndexFromName = -1;
+      for (let i = RESTORE_STAGES.length - 1; i >= 0; i -= 1) {
+        if (RESTORE_STAGES[i].stagePattern.test(stageStr)) {
+          stageIndexFromName = i;
+          break;
+        }
       }
+
+      let stageIndexFromPct = -1;
+      for (let i = 0; i < RESTORE_STAGES.length; i += 1) {
+        if (activeJob.progressPercent >= RESTORE_STAGES[i].rangeStart) {
+          stageIndexFromPct = i;
+        }
+      }
+
+      activeIdx = Math.max(highestMatchedIndex, stageIndexFromName, stageIndexFromPct);
     }
 
-    let stageIndexFromPct = -1;
-    for (let i = 0; i < RESTORE_STAGES.length; i += 1) {
-      if (activeJob.progressPercent >= RESTORE_STAGES[i].rangeStart) {
-        stageIndexFromPct = i;
-      }
-    }
-
-    const activeIdx = Math.max(highestMatchedIndex, stageIndexFromName, stageIndexFromPct);
-
-    // Check if diagnosis pinpoints a failing stage
+    // Pinpoint failing stage from diagnosis when failed
     let failedStageIdx = activeIdx >= 0 ? activeIdx : 0;
     if (activeJob.status === 'failed' && activeJob.diagnosis?.stage) {
       const diagLow = activeJob.diagnosis.stage.toLowerCase();
       if (diagLow.includes('filesystem') || diagLow.includes('apfs') || diagLow.includes('nand')) {
         failedStageIdx = 3;
-      } else if (diagLow.includes('sep') || diagLow.includes('llb')) {
+      } else if (/\bsep\b/.test(diagLow) || diagLow.includes('enclave') || diagLow.includes('llb')) {
         failedStageIdx = 2;
       } else if (diagLow.includes('ibec') || diagLow.includes('tss') || diagLow.includes('recovery')) {
         failedStageIdx = 1;
@@ -312,6 +365,14 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
       ? stageTelemetry.find((s) => s.def.key === selectedStageKey) ?? null
       : null;
 
+  const progressValueText = !isRestoreTrackable
+    ? 'Standby'
+    : activeJob?.status === 'completed'
+      ? 'Completed 100%'
+      : activeJob?.status === 'failed'
+        ? `Failed at ${activeStage?.def.label ?? activeJob.stage} (${overallPercent}%)`
+        : `${activeStage?.def.label ?? activeJob?.stage ?? 'Running'} — ${overallPercent}%`;
+
   return (
     <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
       {/* Header Bar */}
@@ -356,6 +417,15 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
         </div>
 
         <div className="flex items-center gap-3">
+          {elapsedLabel && (
+            <span
+              className="inline-flex items-center gap-1 font-mono text-xs text-[var(--wb-text-muted)] tabular-nums"
+              title="Elapsed restore duration"
+            >
+              <Clock className="h-3.5 w-3.5" />
+              <span>{elapsedLabel}</span>
+            </span>
+          )}
           <span className="font-mono text-xs font-semibold tabular-nums text-[var(--wb-text)]">
             {isRestoreTrackable ? `${overallPercent}%` : 'STANDBY'}
           </span>
@@ -380,6 +450,7 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
           aria-valuenow={overallPercent}
           aria-valuemin={0}
           aria-valuemax={100}
+          aria-valuetext={progressValueText}
           aria-label="DFU firmware restore stage progress"
         >
           {stageTelemetry.map(({ def, status, percent }) => {
@@ -433,18 +504,21 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
                   ? 'border-blue-600/60 bg-blue-500/8 dark:border-blue-500/70'
                   : status === 'completed'
                     ? 'border-emerald-600/40 bg-emerald-500/6 dark:border-emerald-500/40'
-                    : isSelected
-                      ? 'border-blue-600 dark:border-blue-500 bg-[var(--wb-elevated)]'
-                      : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] hover:border-[var(--wb-border-strong)]';
+                    : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] hover:border-[var(--wb-border-strong)]';
+
+            const selectionRing = isSelected
+              ? 'ring-2 ring-blue-500/75 ring-offset-1 ring-offset-[var(--wb-surface)]'
+              : '';
 
             return (
               <button
                 key={def.key}
                 type="button"
+                aria-expanded={isSelected}
                 onClick={() =>
                   setSelectedStageKey((prev) => (prev === def.key ? null : def.key))
                 }
-                className={`rounded-md border p-3.5 text-left transition-colors flex flex-col justify-between gap-2.5 ${borderClass}`}
+                className={`rounded-md border p-3.5 text-left transition-all flex flex-col justify-between gap-2.5 ${borderClass} ${selectionRing}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
@@ -519,7 +593,7 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
         </div>
       </div>
 
-      {/* Expandable Stage-Filtered WebSocket Log Drawer (intentionally dark terminal well) */}
+      {/* Expandable Stage-Filtered WebSocket Log Drawer */}
       {inspectedStage && (
         <div className="border-t border-[var(--wb-border)] bg-[var(--wb-terminal)] px-5 py-3.5 space-y-2 animate-modal-enter">
           <div className="flex items-center justify-between gap-2 text-xs">

@@ -1,6 +1,8 @@
 import type {
   ConnectedDevice,
+  DeviceMode,
   DfuErrorDiagnosis,
+  FirmwareKind,
   IpswStatusResponse,
   SerialLogFrame,
   SystemIpswScanResponse,
@@ -17,109 +19,230 @@ export interface DfuPortSpec {
   id: string;
   family: string;
   models: string;
+  aNumbers?: string[];
   dfuPortLocation: string;
   cableNote: string;
+  dfuCableNote?: string;
+  uartCableNote?: string;
+  warningNote?: string;
   architecture: 'Apple Silicon' | 'Intel T2';
   firmwareRequired: 'UniversalMac IPSW' | 'iBridgeOS IPSW';
-  chassisForm: 'macbook-left' | 'mac-desktop-rear' | 'imac-rear';
+  chassisForm: 'macbook-left' | 'mac-desktop-rear' | 'imac-rear' | 'mac-pro-top' | 'mac-pro-front';
   ports: ChassisPortDef[];
   keyCombo: string;
   vdmSupported: boolean;
 }
 
+const STANDARD_DFU_CABLE_NOTE =
+  'Standard USB-C data or charge cable (USB 2.0/3.x or passive TB4) works for DFU Revive/Restore; avoid active Thunderbolt 3 cables and USB hubs.';
+const STANDARD_UART_CABLE_NOTE =
+  'Full-pin passive USB-C Gen2 (10 Gbps+) or passive Thunderbolt 4 cable with SBU1/SBU2 lines required for 1.2V UART serial & macvdmtool VDM.';
+const APPLE_SILICON_LAPTOP_KEY_COMBO =
+  'Power 1s → Hold Power + L-Ctrl + L-Opt + R-Shift (10s) → Release 3 keys, keep holding Power (up to 10s until DFU appears)';
+const T2_LAPTOP_KEY_COMBO =
+  'Press Power → Immediately hold R-Shift + L-Opt + L-Ctrl + Power for 3s → Release all keys (screen remains black in DFU)';
+const DESKTOP_KEY_COMBO =
+  'Unplug AC power → Hold Power button → Reconnect AC power while holding → Release after 3s (amber status LED)';
+
 export const DFU_PORT_SPECS: DfuPortSpec[] = [
   {
-    id: 'mba-as',
-    family: 'MacBook Air (Apple Silicon)',
-    models: 'M1 (2020), M2 (2022–2023), M3 (2024), M4 (2025)',
-    dfuPortLocation: 'Left edge — Rear Thunderbolt/USB-C port (closest to hinge / MagSafe 3)',
-    cableNote: 'USB 3.x SuperSpeed or passive Thunderbolt 3/4 data cable (direct host-to-target)',
+    id: 'mba-m4-m5',
+    family: 'MacBook Air 13" & 15" (M4 2025 / M5)',
+    models: 'Mac16,12, Mac16,13 (M4 2025) & M5 MacBook Air',
+    aNumbers: ['A3240', 'A3241'],
+    dfuPortLocation:
+      'Left edge — FRONT / rightmost USB-C port (closest to palm rest / trackpad)',
+    cableNote:
+      'DFU: Standard USB-C data/charge cable works (avoid active TB3). UART/VDM: Full-pin passive USB-C Gen2 / TB4 cable.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    warningNote:
+      'Apple moved the DFU port forward starting with M4 MacBook Air (2025). Unlike M1–M3 MacBook Air, the rear port beside MagSafe 3 is NOT the DFU port.',
     architecture: 'Apple Silicon',
     firmwareRequired: 'UniversalMac IPSW',
     chassisForm: 'macbook-left',
     ports: [
       { id: 'ms3', label: 'MagSafe 3', isDfu: false, kind: 'magsafe' },
-      { id: 'tb1', label: 'TB / DFU Port', isDfu: true, kind: 'usb-c' },
-      { id: 'tb2', label: 'TB Port 2', isDfu: false, kind: 'usb-c' },
+      { id: 'tb1', label: 'TB Rear', isDfu: false, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Front / DFU', isDfu: true, kind: 'usb-c' },
     ],
-    keyCombo: 'Power 1s → Hold Power + L-Ctrl + L-Opt + R-Shift (10s) → Hold Power only (10s)',
+    keyCombo: APPLE_SILICON_LAPTOP_KEY_COMBO,
     vdmSupported: true,
   },
   {
-    id: 'mbp-14-16-as',
-    family: 'MacBook Pro 14" & 16" (Apple Silicon)',
-    models: 'M1 Pro/Max, M2 Pro/Max, M3/Pro/Max, M4/Pro/Max',
-    dfuPortLocation: 'Left edge — Rear Thunderbolt port (immediately beside MagSafe 3)',
-    cableNote: 'Connect directly to host Mac DFU/Thunderbolt port; bypass hubs and docks',
+    id: 'mba-m2-m3',
+    family: 'MacBook Air 13" & 15" (M2 / M3)',
+    models: 'Mac14,2, Mac14,15 (M2), Mac15,12, Mac15,13 (M3)',
+    aNumbers: ['A2681', 'A2941', 'A3113', 'A3114'],
+    dfuPortLocation:
+      'Left edge — Rear Thunderbolt/USB-C port (closest to MagSafe 3 / display hinge)',
+    cableNote:
+      'DFU: Standard USB-C data/charge cable works (avoid active TB3). UART/VDM: Full-pin passive USB-C Gen2 / TB4 cable.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
     architecture: 'Apple Silicon',
     firmwareRequired: 'UniversalMac IPSW',
     chassisForm: 'macbook-left',
     ports: [
       { id: 'ms3', label: 'MagSafe 3', isDfu: false, kind: 'magsafe' },
-      { id: 'tb1', label: 'TB / DFU Port', isDfu: true, kind: 'usb-c' },
-      { id: 'tb2', label: 'TB Port 2', isDfu: false, kind: 'usb-c' },
-      { id: 'aux', label: '3.5mm Audio', isDfu: false, kind: 'audio' },
+      { id: 'tb1', label: 'TB Rear / DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Front', isDfu: false, kind: 'usb-c' },
     ],
-    keyCombo: 'Power 1s → Hold Power + L-Ctrl + L-Opt + R-Shift (10s) → Hold Power only (10s)',
+    keyCombo: APPLE_SILICON_LAPTOP_KEY_COMBO,
     vdmSupported: true,
   },
   {
-    id: 'mbp-13-as',
-    family: 'MacBook Pro 13" (Apple Silicon)',
-    models: 'M1 (2020), M2 (2022) — 2 Thunderbolt ports',
-    dfuPortLocation: 'Left edge — Rear port (closest to display hinge)',
-    cableNote: 'SuperSpeed USB-C data cable required for USB-PD VDM & 1.2V UART',
+    id: 'mba-m1',
+    family: 'MacBook Air 13" (M1, 2020)',
+    models: 'MacBookAir10,1 (M1, 2020) — 2 USB-C/TB ports, no MagSafe 3',
+    aNumbers: ['A2337'],
+    dfuPortLocation:
+      'Left edge — Rear Thunderbolt/USB-C port (closest to display hinge; no MagSafe 3)',
+    cableNote:
+      'DFU: Standard USB-C data/charge cable works (avoid active TB3). UART/VDM: Full-pin passive USB-C Gen2 / TB4 cable.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
     architecture: 'Apple Silicon',
     firmwareRequired: 'UniversalMac IPSW',
     chassisForm: 'macbook-left',
     ports: [
-      { id: 'tb1', label: 'TB / DFU Port', isDfu: true, kind: 'usb-c' },
-      { id: 'tb2', label: 'TB Port 2', isDfu: false, kind: 'usb-c' },
+      { id: 'tb1', label: 'TB Rear / DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Front', isDfu: false, kind: 'usb-c' },
     ],
-    keyCombo: 'Power 1s → Hold Power + L-Ctrl + L-Opt + R-Shift (10s) → Hold Power only (10s)',
+    keyCombo: APPLE_SILICON_LAPTOP_KEY_COMBO,
     vdmSupported: true,
   },
   {
-    id: 'mbp-t2',
-    family: 'MacBook Pro 13" & 16" (Intel T2)',
-    models: '2018–2020 T2 Security Chip (iBridge2,x — ChipID 0x8012)',
-    dfuPortLocation: 'Left edge — Front port (closest to trackpad / user)',
-    cableNote: 'T2 BridgeOS Revive/Restore via cfgutil or idevicerestore using iBridge IPSW',
+    id: 'mba-t2',
+    family: 'MacBook Air 13" (Intel T2, 2018–2020)',
+    models: 'MacBookAir8,1, MacBookAir8,2, MacBookAir9,1 (iBridge2,x — ChipID 0x8012)',
+    aNumbers: ['A1932', 'A2179'],
+    dfuPortLocation: 'Left edge — Front Thunderbolt 3 port (closest to trackpad / palm rest)',
+    cableNote:
+      'T2 BridgeOS Revive/Restore via cfgutil/idevicerestore using iBridgeOS IPSW. Full-pin USB-C Gen2 / passive TB4 for VDM/UART.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
     architecture: 'Intel T2',
     firmwareRequired: 'iBridgeOS IPSW',
     chassisForm: 'macbook-left',
     ports: [
       { id: 'tb1', label: 'TB Rear', isDfu: false, kind: 'usb-c' },
-      { id: 'tb2', label: 'TB / T2 DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Front / T2 DFU', isDfu: true, kind: 'usb-c' },
     ],
-    keyCombo: 'Press Power → Hold R-Shift + L-Opt + L-Ctrl + Power (3s) → Release keys, hold Power',
+    keyCombo: T2_LAPTOP_KEY_COMBO,
     vdmSupported: true,
   },
   {
-    id: 'mini-m1-m2',
-    family: 'Mac mini (M1 / M2 / M2 Pro)',
-    models: 'Macmini9,1, Mac14,3, Mac14,12',
-    dfuPortLocation: 'Rear I/O — Thunderbolt port closest to Ethernet jack',
-    cableNote: 'Hold Power while plugging AC cord in; release after 3s (amber LED)',
+    id: 'mbp-14-m4-m5-base',
+    family: 'MacBook Pro 14" (Base M4 / M5)',
+    models: 'Mac16,1 (Base M4, 2024) & Base M5 14" MacBook Pro',
+    aNumbers: ['A3112'],
+    dfuPortLocation:
+      'Left edge — FRONT / rightmost USB-C port (closest to palm rest / 3.5mm audio)',
+    cableNote:
+      'DFU: Standard USB-C data/charge cable works (avoid active TB3). UART/VDM: Full-pin passive USB-C Gen2 / TB4 cable.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    warningNote:
+      'Known Base M4/M5 14" quirk (Mac16,1 / A3112): The rear port beside MagSafe 3 can falsely appear to enumerate, causing DFU/Revive errors. Always connect to the FRONT left-side port closest to the palm rest.',
     architecture: 'Apple Silicon',
     firmwareRequired: 'UniversalMac IPSW',
-    chassisForm: 'mac-desktop-rear',
+    chassisForm: 'macbook-left',
     ports: [
-      { id: 'pwr', label: 'AC Power', isDfu: false, kind: 'power' },
-      { id: 'eth', label: 'Ethernet', isDfu: false, kind: 'ethernet' },
-      { id: 'tb1', label: 'TB / DFU Port', isDfu: true, kind: 'usb-c' },
-      { id: 'tb2', label: 'TB Port 2', isDfu: false, kind: 'usb-c' },
-      { id: 'hdmi', label: 'HDMI', isDfu: false, kind: 'hdmi' },
+      { id: 'ms3', label: 'MagSafe 3', isDfu: false, kind: 'magsafe' },
+      { id: 'tb1', label: 'TB Rear', isDfu: false, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Front / DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'aux', label: '3.5mm Audio', isDfu: false, kind: 'audio' },
     ],
-    keyCombo: 'Unplug AC → Hold Power button → Reconnect AC → Hold 3s until amber status LED',
+    keyCombo: APPLE_SILICON_LAPTOP_KEY_COMBO,
     vdmSupported: true,
   },
   {
-    id: 'mini-m4',
+    id: 'mbp-14-16-as',
+    family: 'MacBook Pro 14" & 16" (M1–M3 & M4/M5 Pro/Max)',
+    models: 'MacBookPro18,1–Mac16,8 (M1/M2/M3 all models, M4/M5 Pro & Max)',
+    aNumbers: [
+      'A2442',
+      'A2485',
+      'A2779',
+      'A2780',
+      'A2918',
+      'A2991',
+      'A2992',
+      'A3185',
+      'A3186',
+      'A3401',
+      'A3403',
+    ],
+    dfuPortLocation: 'Left edge — Rear Thunderbolt port (immediately beside MagSafe 3)',
+    cableNote:
+      'Connect directly to host Mac without hubs. Standard USB-C data/charge cable works for DFU; full-pin Gen2/TB4 for UART/VDM.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    architecture: 'Apple Silicon',
+    firmwareRequired: 'UniversalMac IPSW',
+    chassisForm: 'macbook-left',
+    ports: [
+      { id: 'ms3', label: 'MagSafe 3', isDfu: false, kind: 'magsafe' },
+      { id: 'tb1', label: 'TB Rear / DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Front', isDfu: false, kind: 'usb-c' },
+      { id: 'aux', label: '3.5mm Audio', isDfu: false, kind: 'audio' },
+    ],
+    keyCombo: APPLE_SILICON_LAPTOP_KEY_COMBO,
+    vdmSupported: true,
+  },
+  {
+    id: 'mbp-13-as',
+    family: 'MacBook Pro 13" (M1 / M2)',
+    models: 'MacBookPro17,1 (M1, 2020), Mac14,7 (M2, 2022) — 2 Thunderbolt ports',
+    aNumbers: ['A2338'],
+    dfuPortLocation: 'Left edge — Rear Thunderbolt/USB-C port (closest to display hinge)',
+    cableNote:
+      'DFU: Standard USB-C data/charge cable works (avoid active TB3). UART/VDM: Full-pin passive USB-C Gen2 / TB4 cable.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    architecture: 'Apple Silicon',
+    firmwareRequired: 'UniversalMac IPSW',
+    chassisForm: 'macbook-left',
+    ports: [
+      { id: 'tb1', label: 'TB Rear / DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Front', isDfu: false, kind: 'usb-c' },
+    ],
+    keyCombo: APPLE_SILICON_LAPTOP_KEY_COMBO,
+    vdmSupported: true,
+  },
+  {
+    id: 'mbp-t2',
+    family: 'MacBook Pro 13", 15" & 16" (Intel T2, 2018–2020)',
+    models: 'MacBookPro15,1–MacBookPro16,4 (iBridge2,x — ChipID 0x8012)',
+    aNumbers: ['A1989', 'A1990', 'A2141', 'A2159', 'A2251', 'A2289'],
+    dfuPortLocation: 'Left edge — Front Thunderbolt 3 port (closest to trackpad / user)',
+    cableNote:
+      'T2 BridgeOS Revive/Restore via cfgutil or idevicerestore using iBridgeOS IPSW. Full-pin USB-C Gen2 / passive TB4 for VDM/UART.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    architecture: 'Intel T2',
+    firmwareRequired: 'iBridgeOS IPSW',
+    chassisForm: 'macbook-left',
+    ports: [
+      { id: 'tb1', label: 'TB Rear', isDfu: false, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Front / T2 DFU', isDfu: true, kind: 'usb-c' },
+    ],
+    keyCombo: T2_LAPTOP_KEY_COMBO,
+    vdmSupported: true,
+  },
+  {
+    id: 'mac-mini-m4',
     family: 'Mac mini (M4 / M4 Pro)',
-    models: 'Mac16,10, Mac16,11',
-    dfuPortLocation: 'Rear I/O — Center Thunderbolt port (Port 2 of 3)',
-    cableNote: 'Front USB-C ports are NOT wired to BootROM DFU controller',
+    models: 'Mac16,10 (M4), Mac16,11 (M4 Pro)',
+    aNumbers: ['A3238', 'A3239'],
+    dfuPortLocation: 'Rear I/O — Center Thunderbolt port (Port 2 of 3 rear Thunderbolt ports)',
+    cableNote:
+      'Front USB-C ports are NOT wired to the BootROM DFU controller. Use rear center Thunderbolt port.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    warningNote:
+      'Front USB-C ports do not support DFU or 1.2V UART. Use the center Thunderbolt port on the rear panel.',
     architecture: 'Apple Silicon',
     firmwareRequired: 'UniversalMac IPSW',
     chassisForm: 'mac-desktop-rear',
@@ -127,48 +250,183 @@ export const DFU_PORT_SPECS: DfuPortSpec[] = [
       { id: 'eth', label: 'Ethernet', isDfu: false, kind: 'ethernet' },
       { id: 'hdmi', label: 'HDMI', isDfu: false, kind: 'hdmi' },
       { id: 'tb1', label: 'TB Port 1', isDfu: false, kind: 'usb-c' },
-      { id: 'tb2', label: 'TB / DFU Center', isDfu: true, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Center / DFU', isDfu: true, kind: 'usb-c' },
       { id: 'tb3', label: 'TB Port 3', isDfu: false, kind: 'usb-c' },
     ],
-    keyCombo: 'Unplug AC → Hold Power button → Reconnect AC → Hold 3s until amber LED blinks',
+    keyCombo: DESKTOP_KEY_COMBO,
     vdmSupported: true,
   },
   {
-    id: 'studio-as',
-    family: 'Mac Studio (M1 / M2 / M3 / M4)',
-    models: 'Mac13,1, Mac13,2, Mac14,13, Mac14,14',
-    dfuPortLocation: 'Rear I/O — Thunderbolt port closest to the power button',
-    cableNote: 'Front USB-C / SD ports do not carry DFU or 1.2V UART signals',
+    id: 'mac-mini-m1-m2',
+    family: 'Mac mini (M1 / M2 / M2 Pro)',
+    models: 'Macmini9,1 (M1), Mac14,3 (M2, 2-port), Mac14,12 (M2 Pro, 4-port)',
+    aNumbers: ['A2348', 'A2686', 'A2816'],
+    dfuPortLocation:
+      'Rear I/O — Thunderbolt port closest to Ethernet (Port 1 on both 2-port M1/M2 and 4-port M2 Pro)',
+    cableNote:
+      'Hold Power while plugging AC cord in; release after 3s (amber LED). On 4-port M2 Pro, use the leftmost TB port beside Ethernet.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
     architecture: 'Apple Silicon',
     firmwareRequired: 'UniversalMac IPSW',
     chassisForm: 'mac-desktop-rear',
     ports: [
-      { id: 'tb1', label: 'TB / DFU Port', isDfu: true, kind: 'usb-c' },
-      { id: 'tb2', label: 'TB Port 2', isDfu: false, kind: 'usb-c' },
-      { id: 'tb3', label: 'TB Port 3', isDfu: false, kind: 'usb-c' },
-      { id: 'tb4', label: 'TB Port 4', isDfu: false, kind: 'usb-c' },
+      { id: 'pwr', label: 'AC Power', isDfu: false, kind: 'power' },
+      { id: 'eth', label: 'Ethernet', isDfu: false, kind: 'ethernet' },
+      { id: 'tb1', label: 'TB 1 / DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB 2 (–4)', isDfu: false, kind: 'usb-c' },
+      { id: 'hdmi', label: 'HDMI', isDfu: false, kind: 'hdmi' },
+    ],
+    keyCombo: DESKTOP_KEY_COMBO,
+    vdmSupported: true,
+  },
+  {
+    id: 'mac-mini-t2',
+    family: 'Mac mini (Intel T2, 2018)',
+    models: 'Macmini8,1 (Intel T2 2018 — iBridge2,5 / ChipID 0x8012)',
+    aNumbers: ['A1993'],
+    dfuPortLocation: 'Rear I/O — Rightmost Thunderbolt 3 port (Port 4, closest to HDMI)',
+    cableNote:
+      'Uses iBridgeOS IPSW. Connect to the rightmost rear Thunderbolt 3 port immediately beside HDMI.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    architecture: 'Intel T2',
+    firmwareRequired: 'iBridgeOS IPSW',
+    chassisForm: 'mac-desktop-rear',
+    ports: [
+      { id: 'eth', label: 'Ethernet', isDfu: false, kind: 'ethernet' },
+      { id: 'tb1', label: 'TB 1', isDfu: false, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB 2', isDfu: false, kind: 'usb-c' },
+      { id: 'tb3', label: 'TB 3', isDfu: false, kind: 'usb-c' },
+      { id: 'tb4', label: 'TB 4 / T2 DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'hdmi', label: 'HDMI', isDfu: false, kind: 'hdmi' },
+    ],
+    keyCombo: DESKTOP_KEY_COMBO,
+    vdmSupported: true,
+  },
+  {
+    id: 'mac-studio',
+    family: 'Mac Studio (M1 / M2 / M3 Ultra / M4 Max)',
+    models: 'Mac13,1, Mac13,2, Mac14,13, Mac14,14, Mac15,14 (M3 Ultra), Mac16,9 (M4 Max)',
+    aNumbers: ['A2615', 'A2901', 'A3118', 'A3389'],
+    dfuPortLocation:
+      'Rear I/O (facing rear) — Rightmost Thunderbolt port (Port 4, closest to 10GbE Ethernet)',
+    cableNote:
+      'Front USB-C / SD ports do not carry DFU or 1.2V UART signals. Use rear Thunderbolt Port 4 next to 10GbE.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    warningNote:
+      'Facing the rear of Mac Studio, the DFU port is Port 4 (rightmost Thunderbolt port, closest to 10GbE Ethernet) — NOT the port closest to the AC power cord.',
+    architecture: 'Apple Silicon',
+    firmwareRequired: 'UniversalMac IPSW',
+    chassisForm: 'mac-desktop-rear',
+    ports: [
+      { id: 'pwr', label: 'Power', isDfu: false, kind: 'power' },
+      { id: 'tb1', label: 'TB 1', isDfu: false, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB 2', isDfu: false, kind: 'usb-c' },
+      { id: 'tb3', label: 'TB 3', isDfu: false, kind: 'usb-c' },
+      { id: 'tb4', label: 'TB 4 / DFU', isDfu: true, kind: 'usb-c' },
       { id: 'eth', label: '10GbE', isDfu: false, kind: 'ethernet' },
     ],
-    keyCombo: 'Unplug AC → Hold Power button → Plug AC back in → Hold 3s until amber LED',
+    keyCombo: DESKTOP_KEY_COMBO,
     vdmSupported: true,
   },
   {
     id: 'imac-24-as',
-    family: 'iMac 24" (Apple Silicon)',
-    models: 'M1 (2021), M3 (2023), M4 (2024)',
-    dfuPortLocation: 'Rear lower edge — Port closest to the magnetic power cord',
-    cableNote: 'Verify SuperSpeed data capability (Apple braided charge cable will fail VDM)',
+    family: 'iMac 24" (M1 / M3 / M4)',
+    models:
+      'iMac21,1, iMac21,2 (M1), Mac15,4, Mac15,5 (M3), Mac16,2, Mac16,3 (M4 — 2-port & 4× TB4)',
+    aNumbers: ['A2438', 'A2439', 'A2873', 'A2874', 'A3137', 'A3138'],
+    dfuPortLocation:
+      'Rear lower-left I/O (facing rear) — Rightmost USB-C/Thunderbolt port closest to the magnetic power cord',
+    cableNote:
+      'Both 2-port and 4-port (including M4 4× TB4) models use the rightmost USB-C port closest to magnetic power.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    warningNote:
+      'Facing the rear of iMac 24", the ports sit to the LEFT of the magnetic power connector. Always use the rightmost USB-C/Thunderbolt port closest to magnetic power.',
     architecture: 'Apple Silicon',
     firmwareRequired: 'UniversalMac IPSW',
     chassisForm: 'imac-rear',
     ports: [
+      { id: 'tb4', label: 'TB4 / USB4', isDfu: false, kind: 'usb-c' },
+      { id: 'tb3', label: 'TB3', isDfu: false, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB2', isDfu: false, kind: 'usb-c' },
+      { id: 'tb1', label: 'TB1 / DFU', isDfu: true, kind: 'usb-c' },
       { id: 'pwr', label: 'Mag Power', isDfu: false, kind: 'power' },
-      { id: 'tb1', label: 'TB / DFU Port', isDfu: true, kind: 'usb-c' },
-      { id: 'tb2', label: 'TB Port 2', isDfu: false, kind: 'usb-c' },
-      { id: 'usb3', label: 'USB-C 3', isDfu: false, kind: 'usb-c' },
-      { id: 'usb4', label: 'USB-C 4', isDfu: false, kind: 'usb-c' },
     ],
-    keyCombo: 'Unplug magnetic power → Hold Power → Reattach magnetic power → Hold 3s',
+    keyCombo:
+      'Unplug magnetic power → Hold Power button → Reattach magnetic power while holding → Release after 3s',
+    vdmSupported: true,
+  },
+  {
+    id: 'imac-t2',
+    family: 'iMac 27" (2020) & iMac Pro (2017) (Intel T2)',
+    models: 'iMac20,1, iMac20,2 (2020), iMacPro1,1 (2017) — iBridge2,x / ChipID 0x8012',
+    aNumbers: ['A2115', 'A1862'],
+    dfuPortLocation:
+      'Rear I/O (facing rear) — Rightmost Thunderbolt 3 port closest to the Ethernet port',
+    cableNote:
+      'Uses iBridgeOS IPSW. Connect to the rightmost rear Thunderbolt 3 port adjacent to Ethernet.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    architecture: 'Intel T2',
+    firmwareRequired: 'iBridgeOS IPSW',
+    chassisForm: 'imac-rear',
+    ports: [
+      { id: 'tb1', label: 'TB 1', isDfu: false, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB 2 / T2 DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'eth', label: 'Ethernet', isDfu: false, kind: 'ethernet' },
+    ],
+    keyCombo: DESKTOP_KEY_COMBO,
+    vdmSupported: true,
+  },
+  {
+    id: 'mac-pro-tower',
+    family: 'Mac Pro Tower (M2 Ultra 2023 & Intel T2 2019)',
+    models: 'Mac14,8 (M2 Ultra 2023 — UniversalMac) & MacPro7,1 (Intel T2 2019 — iBridgeOS)',
+    aNumbers: ['A2786', 'A1991'],
+    dfuPortLocation:
+      'Top enclosure I/O — Thunderbolt port FARTHEST from the power button',
+    cableNote:
+      'M2 Ultra (Mac14,8) requires UniversalMac IPSW; Intel T2 2019 (MacPro7,1) requires iBridgeOS IPSW.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    warningNote:
+      'Mac Pro Tower uses the TOP Thunderbolt port FARTHEST from the power button. (Mac Pro Rack is the opposite: front port closest to power button.)',
+    architecture: 'Apple Silicon',
+    firmwareRequired: 'UniversalMac IPSW',
+    chassisForm: 'mac-pro-top',
+    ports: [
+      { id: 'pwr', label: 'Power Btn', isDfu: false, kind: 'power' },
+      { id: 'tb1', label: 'TB Near', isDfu: false, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Far / DFU', isDfu: true, kind: 'usb-c' },
+    ],
+    keyCombo: DESKTOP_KEY_COMBO,
+    vdmSupported: true,
+  },
+  {
+    id: 'mac-pro-rack',
+    family: 'Mac Pro Rack (M2 Ultra 2023 & Intel T2 2019)',
+    models: 'Mac14,8 (M2 Ultra 2023 — UniversalMac) & MacPro7,1 (Intel T2 2019 — iBridgeOS)',
+    aNumbers: ['A2787', 'A2304'],
+    dfuPortLocation:
+      'Front enclosure I/O — Thunderbolt port CLOSEST to the power button',
+    cableNote:
+      'M2 Ultra (Mac14,8) requires UniversalMac IPSW; Intel T2 2019 (MacPro7,1) requires iBridgeOS IPSW.',
+    dfuCableNote: STANDARD_DFU_CABLE_NOTE,
+    uartCableNote: STANDARD_UART_CABLE_NOTE,
+    warningNote:
+      'Mac Pro Rack uses the FRONT Thunderbolt port CLOSEST to the power button — opposite to the Mac Pro Tower.',
+    architecture: 'Apple Silicon',
+    firmwareRequired: 'UniversalMac IPSW',
+    chassisForm: 'mac-pro-front',
+    ports: [
+      { id: 'pwr', label: 'Power Btn', isDfu: false, kind: 'power' },
+      { id: 'tb1', label: 'TB Near / DFU', isDfu: true, kind: 'usb-c' },
+      { id: 'tb2', label: 'TB Far', isDfu: false, kind: 'usb-c' },
+    ],
+    keyCombo: DESKTOP_KEY_COMBO,
     vdmSupported: true,
   },
 ];
@@ -183,9 +441,9 @@ export const DFU_ERROR_CATALOG: DfuErrorDiagnosis[] = [
     rootCause:
       'Target dropped off the USB bus after iBEC booted. Common causes: shorted NAND power rail (PP2V5_NAND), failed ANS2/T2 NAND chip, or intermittent USB-C cable/port.',
     actions: [
-      'Replace cable with a short, direct SuperSpeed USB-C / passive Thunderbolt 3/4 cable (no hubs).',
+      'Replace cable with a short, direct USB-C data / passive Thunderbolt 4 cable (no hubs or active TB3 cables).',
       'Attach 115200-baud UART console before retrying to capture the exact iBoot/ANS2 panic line.',
-      'Measure PP2V5_NAND / PP0V9_NAND / PP1V8_SSD rails and inspect CD3217/SN2501 USB-C controllers.',
+      'Measure PP2V5_NAND / PP0V9_NAND / PP1V8_SSD rails and inspect CD3217/SN2501/ACE2 USB-C controllers.',
     ],
   },
   {
@@ -195,11 +453,66 @@ export const DFU_ERROR_CATALOG: DfuErrorDiagnosis[] = [
     stage: 'SecureROM → iBSS',
     severity: 'firmware',
     rootCause:
-      'Host could not transition the target from DFU to Recovery/RestoreOS — frequent on Apple Silicon Macs when macOS host is older than target IPSW or cable is in wrong port.',
+      'Host could not transition the target from DFU to Recovery/RestoreOS — frequent on Apple Silicon Macs when host macOS is older than target IPSW or cable is in the wrong port.',
     actions: [
-      'Confirm cable is plugged into the designated DFU port (left-rear on M-series MacBooks, left-front on Intel T2).',
+      'Confirm cable is plugged into the exact model-specific DFU port (front-left on M4/M5 Air & Base M4/M5 14" MBP; rear-left on M1–M3 Air & Pro/Max).',
       'Update host macOS / Apple Configurator / MobileDevice.framework to match or exceed target IPSW version.',
       'Attempt Erase & Restore if Revive repeatedly fails with 4042 on a corrupted APFS Preboot volume.',
+    ],
+  },
+  {
+    code: '4047',
+    domain: 'AMRestoreErrorDomain',
+    title: 'RestoreOS Handoff / Personalization Timeout on Apple Silicon',
+    stage: 'iBEC → RestoreOS / APFS Seal',
+    severity: 'firmware',
+    rootCause:
+      'Target failed to complete RestoreOS boot or APFS volume verification. Frequently triggered by outdated host macOS/Configurator, wrong DFU port (e.g., Base M4 14" rear port), or corrupted Preboot/NAND.',
+    actions: [
+      'Verify host macOS and Apple Configurator are updated to the latest release supporting the target IPSW.',
+      'Double-check the exact DFU port in the Port Locator (especially M4/M5 MacBook Air and Base M4 14" MacBook Pro).',
+      'If Revive repeatedly throws 4047, switch to Erase & Restore or capture 1.2V UART output to inspect NAND/SEP faults.',
+    ],
+  },
+  {
+    code: '4010',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Target Rejected Restore Session / Incompatible Host or Port',
+    stage: 'SecureROM → iBSS / USB Setup',
+    severity: 'firmware',
+    rootCause:
+      'Restore handshake aborted before stage 2 — typically caused by plugging into a non-DFU USB-C port, outdated host macOS/MobileDevice, or an incompatible IPSW build.',
+    actions: [
+      'Reconnect directly to the verified DFU port using a known-good passive USB-C cable (no hubs).',
+      'Confirm IPSW architecture matches target (UniversalMac for Apple Silicon, iBridgeOS for Intel T2).',
+      'Update host macOS / Apple Configurator and quit any competing Finder restore window.',
+    ],
+  },
+  {
+    code: '4045',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Target Failed to Transition Into Recovery / RestoreOS',
+    stage: 'DFU → Recovery Transition',
+    severity: 'firmware',
+    rootCause:
+      'Host timed out waiting for the target Mac to re-enumerate in Recovery/RestoreOS after sending initial boot stages, often due to host USB Accessory approval prompt or old host macOS.',
+    actions: [
+      'Check host macOS for an "Allow accessory to connect" dialog (System Settings → Privacy & Security → Allow accessories to connect: Always).',
+      'Update host macOS to at least the same major version as the target IPSW.',
+      'Retry with a direct cable into a primary host Thunderbolt/USB-C port.',
+    ],
+  },
+  {
+    code: '4037',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Device Locked or Activation / MDM Policy Blocked Restore',
+    stage: 'Pre-Restore Authorization',
+    severity: 'firmware',
+    rootCause:
+      'Target device is passcode-locked in Normal mode, or Activation Lock / enterprise supervision policy refused a non-DFU restore request.',
+    actions: [
+      'Place target Mac cleanly into BootROM DFU Mode (0x1227) rather than Normal mode before running Revive/Restore.',
+      'Verify Find My Mac / Activation Lock ownership credentials if performing Erase & Restore.',
     ],
   },
   {
@@ -217,44 +530,16 @@ export const DFU_ERROR_CATALOG: DfuErrorDiagnosis[] = [
     ],
   },
   {
-    code: '9',
+    code: '4005',
     domain: 'AMRestoreErrorDomain',
-    title: 'Unexpected USB Disconnect / NAND Write Timeout',
-    stage: 'RestoreOS → APFS / NAND',
+    title: 'Target Forced Reboot Into DFU Mid-Restore',
+    stage: 'RestoreOS Transition',
     severity: 'hardware',
     rootCause:
-      'USB transport timed out mid-flash. Occurs when target resets due to NAND write failure, SoC thermal/PMU brownout, or loose USB-C receptacle.',
+      'Target panicked and fell back into BootROM DFU while RestoreOS was initializing.',
     actions: [
-      'Test a fresh USB-C port on the host Mac and inspect the target DFU receptacle for debris/bent pins.',
-      'Check battery/charger supply on target Mac so VBUS never sags under NAND erase load.',
-      'Inspect UART serial output for ANS2 NVMe timeout or PMU brownout panic.',
-    ],
-  },
-  {
-    code: '21',
-    domain: 'AMRestoreErrorDomain',
-    title: 'Invalid Boot Stage or Firmware Architecture Mismatch',
-    stage: 'iBSS / APTicket Validation',
-    severity: 'firmware',
-    rootCause:
-      'Target rejected the uploaded iBSS image — typically caused by mismatched IPSW (e.g., UniversalMac on T2 or vice versa), tampered IPSW, or host firewall intercepting TSS.',
-    actions: [
-      'Verify firmware class matches SoC: Intel T2 (0x8012) requires iBridge IPSW; M1–M4 requires UniversalMac IPSW.',
-      'Re-verify IPSW SHA-1 hash in Local IPSW Manager and re-pull if corrupted.',
-      'Disable VPN/proxy/Little Snitch rules blocking gs.apple.com during TSS signing.',
-    ],
-  },
-  {
-    code: '75',
-    domain: 'AMRestoreErrorDomain',
-    title: 'APFS System Volume / Preboot Mount Failure During Revive',
-    stage: 'RestoreOS → APFS Preboot',
-    severity: 'firmware',
-    rootCause:
-      'Revive could not mount or repair the existing encrypted APFS Preboot/Recovery container without erasing user data.',
-    actions: [
-      'Retry Revive once with the latest signed UniversalMac / iBridge IPSW.',
-      'If 75 persists, the Preboot metadata or SEP keybag is unrecoverable — switch to Erase & Restore.',
+      'Verify host macOS is up to date and retry with a known-good direct USB-C cable.',
+      'Capture serial debug logs to identify whether PMU, SEP, or NAND triggered the watchdog reset.',
     ],
   },
   {
@@ -271,29 +556,29 @@ export const DFU_ERROR_CATALOG: DfuErrorDiagnosis[] = [
     ],
   },
   {
-    code: '53',
+    code: '3014',
     domain: 'AMRestoreErrorDomain',
-    title: 'Touch ID / SEP Biometric Enclave Verification Failure',
-    stage: 'SEP Firmware Personalization',
-    severity: 'hardware',
+    title: 'Apple TSS Personalization Server Verification Failed',
+    stage: 'TSS Personalization (gs.apple.com)',
+    severity: 'network',
     rootCause:
-      'SEP could not validate the paired Touch ID sensor or Mesa flex cable during restore verification.',
+      'Host could not validate the personalized APTicket response from Apple TSS servers due to TLS interception, proxy/VPN, clock skew, or transient Apple server outage.',
     actions: [
-      'Inspect Touch ID / Power button flex connector on logic board for liquid damage or loose seating.',
-      'Check UART log for AppleMesa / SEPOS calibration failure lines.',
+      'Disable VPN, corporate TLS proxy, or firewall rules (Little Snitch / LuLu) blocking gs.apple.com.',
+      'Verify host macOS date/time is synced automatically and retry after 60 seconds.',
     ],
   },
   {
-    code: '14',
+    code: '3004',
     domain: 'AMRestoreErrorDomain',
-    title: 'Corrupted IPSW Archive or USB Transfer Checksum Error',
-    stage: 'IPSW Extraction / USB Bulk Transfer',
-    severity: 'cable',
+    title: 'Unable to Contact Apple Firmware Signing Server',
+    stage: 'TSS Personalization (gs.apple.com)',
+    severity: 'network',
     rootCause:
-      'IPSW payload failed integrity check during streaming to target, or USB bulk transfer dropped packets.',
+      'Host had no internet connectivity or DNS resolution failed when requesting TSS blobs from gs.apple.com.',
     actions: [
-      'Delete the cached IPSW and re-download fresh from Apple CDN with SHA-1 verification.',
-      'Swap to a shorter shielded USB 3.x / Thunderbolt cable directly into the host Mac.',
+      'Verify active internet access on the host Mac and test connectivity to gs.apple.com.',
+      'Check /etc/hosts and local DNS resolver settings, then retry the restore.',
     ],
   },
   {
@@ -310,6 +595,58 @@ export const DFU_ERROR_CATALOG: DfuErrorDiagnosis[] = [
     ],
   },
   {
+    code: '2005',
+    domain: 'AMRestoreErrorDomain',
+    title: 'USB Bus Instability or Power Droop During Restore',
+    stage: 'USB Bulk Transfer',
+    severity: 'cable',
+    rootCause:
+      'USB connection became unstable or suffered VBUS power sag mid-transfer, commonly via unpowered hubs, long cables, or degraded USB-C receptacles.',
+    actions: [
+      'Connect host and target directly with a short (<1m) shielded USB-C cable; remove all hubs/docks.',
+      'Plug the target Mac into its own AC power adapter during the restore.',
+    ],
+  },
+  {
+    code: '2003',
+    domain: 'AMRestoreErrorDomain',
+    title: 'USB Transport Read/Write Failure',
+    stage: 'USB Bulk Transfer',
+    severity: 'cable',
+    rootCause:
+      'Host lost USB bulk endpoint communication while streaming firmware payloads to the target device.',
+    actions: [
+      'Swap to a different host USB-C port and a verified direct USB-C / passive TB4 cable.',
+      'Inspect target DFU port pins for oxidation, lint, or loose mechanical retention.',
+    ],
+  },
+  {
+    code: '1671',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Host Firmware Download / Extraction Interrupted',
+    stage: 'Host IPSW Preparation',
+    severity: 'network',
+    rootCause:
+      'Host failed while downloading, decompressing, or staging the IPSW update payload (often low free disk space or interrupted CDN download).',
+    actions: [
+      'Verify the host Mac has at least 25–35 GB free disk space for IPSW extraction.',
+      'Re-verify the cached IPSW SHA-1/SHA-256 hash or re-download cleanly in Local IPSW Manager.',
+    ],
+  },
+  {
+    code: '1109',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Network / Security Software Interrupted Personalization',
+    stage: 'TSS Personalization / USB Handoff',
+    severity: 'network',
+    rootCause:
+      'Security software, firewall, VPN, or unstable USB link interrupted firmware verification between host and Apple servers.',
+    actions: [
+      'Temporarily disable VPN, endpoint security filters, or custom firewall rules on the host Mac.',
+      'Reconnect directly via USB-C without hubs and retry.',
+    ],
+  },
+  {
     code: '100',
     domain: 'AMRestoreErrorDomain',
     title: 'RestoreOS Failed to Boot After iBEC Transfer',
@@ -323,16 +660,136 @@ export const DFU_ERROR_CATALOG: DfuErrorDiagnosis[] = [
     ],
   },
   {
-    code: '4005',
+    code: '78',
     domain: 'AMRestoreErrorDomain',
-    title: 'Target Forced Reboot Into DFU Mid-Restore',
-    stage: 'RestoreOS Transition',
+    title: 'Insufficient Target Storage or Corrupted APFS Container (Revive)',
+    stage: 'RestoreOS → APFS Container',
+    severity: 'firmware',
+    rootCause:
+      'Target internal SSD lacks sufficient free space or has unrepairable APFS snapshot/container metadata, preventing a non-destructive Revive.',
+    actions: [
+      'If user data is already backed up (or unrecoverable), switch from Revive to Erase & Restore.',
+      'Check UART logs if Erase & Restore also fails — may indicate read-only/failing NAND.',
+    ],
+  },
+  {
+    code: '75',
+    domain: 'AMRestoreErrorDomain',
+    title: 'APFS System Volume / Preboot Mount Failure During Revive',
+    stage: 'RestoreOS → APFS Preboot',
+    severity: 'firmware',
+    rootCause:
+      'Revive could not mount or repair the existing encrypted APFS Preboot/Recovery container without erasing user data.',
+    actions: [
+      'Retry Revive once with the latest signed UniversalMac / iBridge IPSW.',
+      'If 75 persists, the Preboot metadata or SEP keybag is unrecoverable — switch to Erase & Restore.',
+    ],
+  },
+  {
+    code: '53',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Legacy iPhone Touch ID / Biometric Pairing Verification Failure',
+    stage: 'SEP Firmware Personalization',
     severity: 'hardware',
     rootCause:
-      'Target panicked and fell back into BootROM DFU while RestoreOS was initializing.',
+      'Primarily a legacy iPhone Touch ID / Secure Enclave pairing failure. Note: on Apple Silicon Macs, a disconnected Touch ID sensor does NOT normally cause Error 53 — if seen on a Mac, inspect SEP/logic board faults or host security software.',
     actions: [
-      'Verify host macOS is up to date and retry with a known-good SuperSpeed USB-C cable.',
-      'Capture serial debug logs to identify whether PMU, SEP, or NAND triggered the watchdog reset.',
+      'On legacy iPhones: inspect the original paired Touch ID home button flex and logic board connector.',
+      'On Apple Silicon / T2 Macs: do not assume Touch ID flex alone caused Error 53 — capture UART logs for SEP/Mesa faults and verify IPSW integrity.',
+    ],
+  },
+  {
+    code: '21',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Boot Stage Rejected, Unapproved USB Accessory, or Host Interference',
+    stage: 'iBSS / USB Handoff / APTicket',
+    severity: 'firmware',
+    rootCause:
+      'Target rejected the boot stage or USB handoff was blocked — commonly caused by macOS USB Accessory approval blocking re-enumeration, wrong USB-C port, VM USB passthrough, mismatched IPSW architecture, or host firewall/antivirus.',
+    actions: [
+      'Set macOS System Settings → Privacy & Security → Allow accessories to connect to "Always" and replug into the exact DFU port.',
+      'Verify firmware class matches SoC (Intel T2 = iBridgeOS IPSW; Apple Silicon = UniversalMac IPSW) and avoid VM USB passthrough.',
+      'Disable VPN/firewall/security tools intercepting gs.apple.com and verify IPSW hash.',
+    ],
+  },
+  {
+    code: '14',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Corrupted IPSW Archive or USB Transfer Checksum Error',
+    stage: 'IPSW Extraction / USB Bulk Transfer',
+    severity: 'cable',
+    rootCause:
+      'IPSW payload failed integrity check during streaming to target, or USB bulk transfer dropped packets.',
+    actions: [
+      'Delete the cached IPSW and re-download fresh from Apple CDN with SHA-1/SHA-256 verification.',
+      'Swap to a shorter shielded USB-C / passive Thunderbolt 4 cable directly into the host Mac.',
+    ],
+  },
+  {
+    code: '10',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Host macOS / Apple Configurator Too Old for Target IPSW',
+    stage: 'Host Compatibility Check',
+    severity: 'firmware',
+    rootCause:
+      'The host Mac is running an older macOS or MobileDevice/Apple Configurator version that cannot personalize or restore the selected newer IPSW.',
+    actions: [
+      'Update host macOS and Apple Configurator to the latest release, then retry.',
+      'Alternatively, verify you are using a signed IPSW compatible with your host MobileDevice framework.',
+    ],
+  },
+  {
+    code: '9',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Unexpected USB Disconnect / NAND Write Timeout',
+    stage: 'RestoreOS → APFS / NAND',
+    severity: 'hardware',
+    rootCause:
+      'USB transport timed out mid-flash. Occurs when target resets due to NAND write failure, SoC thermal/PMU brownout, or loose USB-C receptacle.',
+    actions: [
+      'Test a fresh USB-C port on the host Mac and inspect the target DFU receptacle for debris/bent pins.',
+      'Check battery/charger supply on target Mac so VBUS never sags under NAND erase load.',
+      'Inspect UART serial output for ANS2 NVMe timeout or PMU brownout panic.',
+    ],
+  },
+  {
+    code: '6',
+    domain: 'AMRestoreErrorDomain',
+    title: 'Firmware Flash Interrupted / Unexpected Target Reset',
+    stage: 'RestoreOS → Firmware Write',
+    severity: 'hardware',
+    rootCause:
+      'Target disconnected unexpectedly during low-level firmware writing (NOR/NAND/SEP) or host USB port reset.',
+    actions: [
+      'Use a direct passive USB-C cable with target AC power connected and bypass all hubs.',
+      'Capture 1.2V UART output to see whether a hardware watchdog or NAND fault triggered the reset.',
+    ],
+  },
+  {
+    code: 'USB_BLOCKED',
+    domain: 'macOS Privacy & Security',
+    title: 'macOS Blocked USB Accessory Connection',
+    stage: 'Host USB Enumeration',
+    severity: 'cable',
+    rootCause:
+      'macOS "Allow accessories to connect" security policy blocked the target Mac when transitioning between DFU, Recovery, and RestoreOS (especially if the host Mac screen locked).',
+    actions: [
+      'Open System Settings → Privacy & Security → Allow accessories to connect → select "Always" (or "Ask Every Time" and click Allow).',
+      'Keep the host Mac unlocked while running DFU Revive or Restore, then unplug and replug the USB-C cable.',
+    ],
+  },
+  {
+    code: 'CFGUTIL_NO_DEV',
+    domain: 'Apple Configurator / cfgutil',
+    title: 'cfgutil Detected No Connected DFU / Recovery Device',
+    stage: 'USB Device Discovery',
+    severity: 'cable',
+    rootCause:
+      'cfgutil could not enumerate any target device on USB. Usually caused by plugging into a non-DFU port, charge-only/active TB3 cable, target not in DFU mode, or blocked USB accessory permission.',
+    actions: [
+      'Verify the exact DFU port for your Mac model in the DFU Port Locator (M4/M5 Air & Base M4 14" MBP use the FRONT left port!).',
+      'Confirm macOS allowed the USB accessory and avoid active Thunderbolt 3 cables or hubs.',
+      'Trigger DFU via macvdmtool or the manual hardware key combo, then click Refresh Devices.',
     ],
   },
   {
@@ -342,60 +799,233 @@ export const DFU_ERROR_CATALOG: DfuErrorDiagnosis[] = [
     stage: 'USB-PD VDM Trigger',
     severity: 'cable',
     rootCause:
-      'macvdmtool could not send the Apple proprietary VDM packet over CC/SBU lines (charge-only cable, Intel host without AppleHPM, or missing sudo).',
+      'macvdmtool could not send the Apple proprietary VDM packet over CC/SBU lines (charge-only/USB 2.0 cable lacking SBU pins, Intel host without AppleHPM, or missing root elevation).',
     actions: [
-      'Use a SuperSpeed USB 3.x or passive Thunderbolt 3/4 data cable (not Apple’s white 2.0 charging cable).',
-      'Enable macOS Admin Elevation toggle for root AppleHPM access, or use manual key combo on Intel hosts.',
+      'Use a full-pin passive USB-C Gen2 (10 Gbps+) or passive Thunderbolt 4 cable with SBU1/SBU2 lines.',
+      'Enable macOS Admin Elevation or grant permanent one-time macOS permissions, or use the manual key combo on Intel hosts.',
     ],
   },
 ];
+
+const NUMERIC_CATALOG_CODES = DFU_ERROR_CATALOG.map((e) => e.code).filter((c) => /^\d+$/.test(c));
+const LONG_NUMERIC_CODES = NUMERIC_CATALOG_CODES.filter((c) => Number(c) >= 1000).sort(
+  (a, b) => b.length - a.length
+);
+const SHORT_NUMERIC_CODES = NUMERIC_CATALOG_CODES.filter((c) => Number(c) < 1000).sort(
+  (a, b) => b.length - a.length
+);
+
+const APPLE_DOMAIN_CODE_RE =
+  /(?:AMRestoreErrorDomain|AMSupport[A-Za-z0-9_]*|AMDevice[A-Za-z0-9_]*|MobileDevice[A-Za-z0-9_]*)[^0-9\r\n-]{0,48}(-?\d{1,5})(?![0-9%.]|:\d)/i;
+const ERROR_CONTEXT_RE =
+  /\b(?:error|code|amrestore|amsupport|status|failed|failure|rc=|err=|domain)\b/i;
+const CONTEXT_CODE_RE =
+  /\b(?:error|err|code|status|rc)\s*(?:code)?\s*[:=(#\s]\s*(?<![-\d])(\d{1,5})(?![0-9%.]|:\d)\b/i;
+const LONG_CODE_RE =
+  LONG_NUMERIC_CODES.length > 0
+    ? new RegExp(`(?<![\\d:-])(${LONG_NUMERIC_CODES.join('|')})(?![\\d%.]|:\\d)`)
+    : null;
+const SHORT_CODE_RE =
+  SHORT_NUMERIC_CODES.length > 0
+    ? new RegExp(`(?<![\\d:-])(${SHORT_NUMERIC_CODES.join('|')})(?![\\d%.]|:\\d)`)
+    : null;
 
 export function decodeDfuErrorLocally(input: string): DfuErrorDiagnosis | null {
   const clean = input.trim();
   if (!clean) return null;
   const low = clean.toLowerCase();
 
-  // Direct code match first
+  // 1. Direct exact code match (e.g. "4013", "error 4047", "USB_BLOCKED", "VDM-HPM")
   const exactCode = DFU_ERROR_CATALOG.find(
-    (entry) => entry.code.toLowerCase() === low || `error ${entry.code}`.toLowerCase() === low
+    (entry) =>
+      entry.code.toLowerCase() === low || `error ${entry.code}`.toLowerCase() === low
   );
-  if (exactCode) return exactCode;
+  if (exactCode) return { ...exactCode, matchedLine: clean };
 
-  // Regex extraction from raw cfgutil / AMRestoreErrorDomain / console logs
-  const patterns = [
-    /AMRestoreErrorDomain[^0-9-]*(-?\d{1,5})/i,
-    /AMSupport[A-Za-z0-9_]*error[^0-9-]*(-?\d{1,5})/i,
-    /\berror\s*(?:code)?\s*[:=(#\s]\s*(-?\d{1,5})\b/i,
-    /\b(4013|4014|4042|4005|3194|2009|100|75|53|21|14|9)\b/,
-  ];
-  for (const pat of patterns) {
-    const m = clean.match(pat);
-    if (m && m[1]) {
-      const code = m[1].replace(/^-/, '');
-      const found = DFU_ERROR_CATALOG.find((e) => e.code === code);
-      if (found) return found;
+  const lines = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // 2. Structured Apple domain & contextual error extraction per line
+  for (const line of lines) {
+    // 2a. Explicit Apple error domain (allows signed negative Apple codes like AMRestoreErrorDomain error -9)
+    const domainMatch = line.match(APPLE_DOMAIN_CODE_RE);
+    if (domainMatch && domainMatch[1]) {
+      const normalized = domainMatch[1].replace(/^-/, '');
+      const found = DFU_ERROR_CATALOG.find((e) => e.code === normalized);
+      if (found) return { ...found, matchedLine: line };
+    }
+
+    // 2b. Explicit "error 4010" / "code: 78" / "rc=10" (preserves negative sign: refuses POSIX -9)
+    const ctxMatch = line.match(CONTEXT_CODE_RE);
+    if (ctxMatch && ctxMatch[1]) {
+      const found = DFU_ERROR_CATALOG.find((e) => e.code === ctxMatch[1]);
+      if (found) return { ...found, matchedLine: line };
+    }
+
+    // 2c. 4-digit known Apple error codes anywhere on the line (still avoiding % and timestamps)
+    if (LONG_CODE_RE) {
+      const longMatch = line.match(LONG_CODE_RE);
+      if (longMatch && longMatch[1]) {
+        const found = DFU_ERROR_CATALOG.find((e) => e.code === longMatch[1]);
+        if (found) return { ...found, matchedLine: line };
+      }
+    }
+
+    // 2d. Short codes (< 1000) ONLY when error/domain context is present on the SAME line
+    //     and never matching percentages (9%, 14%, 53%, 75%, 100%), timestamps (14:21:53), or POSIX -9.
+    if (SHORT_CODE_RE && ERROR_CONTEXT_RE.test(line)) {
+      const shortMatch = line.match(SHORT_CODE_RE);
+      if (shortMatch && shortMatch[1]) {
+        const found = DFU_ERROR_CATALOG.find((e) => e.code === shortMatch[1]);
+        if (found) return { ...found, matchedLine: line };
+      }
     }
   }
 
-  if (low.includes('vdm') || low.includes('applehpm') || low.includes('macvdmtool')) {
-    return DFU_ERROR_CATALOG.find((e) => e.code === 'VDM-HPM') ?? null;
-  }
-  if (low.includes('nand') || low.includes('ans2')) {
-    return DFU_ERROR_CATALOG.find((e) => e.code === '4013') ?? null;
-  }
-  if (low.includes('tss') || low.includes('gs.apple.com') || low.includes('signed')) {
-    return DFU_ERROR_CATALOG.find((e) => e.code === '3194') ?? null;
+  // 3. Domain-specific diagnostic keyword matching
+  for (const line of lines) {
+    const l = line.toLowerCase();
+    if (
+      l.includes('allow accessory') ||
+      l.includes('usb_blocked') ||
+      l.includes('accessories to connect') ||
+      l.includes('accessory blocked')
+    ) {
+      const entry = DFU_ERROR_CATALOG.find((e) => e.code === 'USB_BLOCKED');
+      if (entry) return { ...entry, matchedLine: line };
+    }
+    if (
+      l.includes('cfgutil_no_dev') ||
+      l.includes('no devices found') ||
+      (l.includes('cfgutil') && (l.includes('no device') || l.includes('0 devices')))
+    ) {
+      const entry = DFU_ERROR_CATALOG.find((e) => e.code === 'CFGUTIL_NO_DEV');
+      if (entry) return { ...entry, matchedLine: line };
+    }
+    if (l.includes('vdm') || l.includes('applehpm') || l.includes('macvdmtool')) {
+      const entry = DFU_ERROR_CATALOG.find((e) => e.code === 'VDM-HPM');
+      if (entry) return { ...entry, matchedLine: line };
+    }
+    if (l.includes('nand') || l.includes('ans2')) {
+      const entry = DFU_ERROR_CATALOG.find((e) => e.code === '4013');
+      if (entry) return { ...entry, matchedLine: line };
+    }
+    if (l.includes('gs.apple.com') || /\btss\b/.test(l) || l.includes('not signed')) {
+      const entry = DFU_ERROR_CATALOG.find((e) => e.code === '3194');
+      if (entry) return { ...entry, matchedLine: line };
+    }
   }
 
-  // Keyword match across title/rootCause
-  return (
-    DFU_ERROR_CATALOG.find(
+  // 4. Fallback text search across title/stage/rootCause ONLY for meaningful queries (>= 4 chars)
+  if (clean.length >= 4) {
+    const keywordMatch = DFU_ERROR_CATALOG.find(
       (e) =>
         e.title.toLowerCase().includes(low) ||
         e.stage.toLowerCase().includes(low) ||
         e.rootCause.toLowerCase().includes(low)
-    ) ?? null
-  );
+    );
+    if (keywordMatch) {
+      return { ...keywordMatch, matchedLine: lines[0] ?? clean };
+    }
+  }
+
+  return null;
+}
+
+export function inferFirmwareKind(filename: string, identifier?: string): FirmwareKind {
+  const fn = (filename || '').toLowerCase();
+  const id = (identifier || '').toLowerCase();
+
+  if (fn.includes('ibridge') || id.includes('ibridge')) {
+    return 'ibridge';
+  }
+  if (
+    fn.includes('universalmac') ||
+    /^(mac|imac|macbook|macmini|macpro|macstudio)/.test(id)
+  ) {
+    return 'universal_mac';
+  }
+  if (
+    fn.includes('iphone') ||
+    fn.includes('ipad') ||
+    fn.includes('ipod') ||
+    /^(iphone|ipad|ipod)/.test(id)
+  ) {
+    return 'ios';
+  }
+  return 'other';
+}
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (raw: string) => {
+    const cleaned = raw.trim().replace(/^v/i, '').split('+')[0];
+    const dashIdx = cleaned.indexOf('-');
+    const coreStr = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+    const preStr = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : '';
+    const core = coreStr.split('.').map((part) => parseInt(part, 10) || 0);
+    const pre = preStr ? preStr.split('.') : [];
+    return { core, pre };
+  };
+
+  const pa = parse(a);
+  const pb = parse(b);
+  const maxCore = Math.max(pa.core.length, pb.core.length);
+  for (let i = 0; i < maxCore; i += 1) {
+    const da = pa.core[i] ?? 0;
+    const db = pb.core[i] ?? 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+
+  // Semver 2.0.0: a pre-release version has lower precedence than a normal version
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+
+  const maxPre = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < maxPre; i += 1) {
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const numA = /^\d+$/.test(ia);
+    const numB = /^\d+$/.test(ib);
+    if (numA && numB) {
+      const na = Number(ia);
+      const nb = Number(ib);
+      if (na > nb) return 1;
+      if (na < nb) return -1;
+    } else if (numA !== numB) {
+      // Numeric identifiers always have lower precedence than non-numeric identifiers
+      return numA ? -1 : 1;
+    } else if (ia !== ib) {
+      return ia > ib ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+export function getUsbPidLabel(mode: DeviceMode, pid?: string): string {
+  const normPid = (pid || '').trim().toLowerCase().replace(/^0x/, '');
+  if (normPid === '1227') return '0x1227 (SecureROM DFU)';
+  if (normPid === '1281') return '0x1281 (iBoot Recovery)';
+  if (normPid === '1282') return '0x1282 (RestoreOS)';
+  if (normPid === '12a8') return '0x12A8 (Normal / usbmuxd)';
+  if (normPid === '1905') return '0x1905 (Apple T2 BridgeOS)';
+
+  switch (mode) {
+    case 'DFU':
+      return '0x1227 (SecureROM DFU)';
+    case 'Recovery':
+      return '0x1281 (iBoot Recovery)';
+    case 'RestoreOS':
+      return '0x1282 (RestoreOS)';
+    case 'Normal':
+    default:
+      return '0x12A8 (Normal USB)';
+  }
 }
 
 export const SERIAL_FILTER_TAGS = [
@@ -451,334 +1081,349 @@ export function formatDateShort(iso: string): string {
   }
 }
 
-/* Interactive Lab Preview fixtures (used ONLY when user explicitly opens Interactive Preview while local bridge :8765 is offline) */
-export const PREVIEW_DEVICES: ConnectedDevice[] = [
-  {
-    ecid: '0x000F9210A47B1104',
-    ecidDecimal: '4382725216080132',
-    udid: '00008103-001428C11A02801E',
-    productType: 'MacBookAir10,1',
-    modelName: 'MacBook Air (M1, 2020)',
-    chipId: '0x8103',
-    boardId: '0x22',
-    architecture: 'apple_silicon',
-    chipFamily: 'Apple M1 (T8103)',
-    requiredFirmwareKind: 'universal_mac',
-    fallbackApiIdentifier: 'MacBookAir10,1',
-    recommendedIpsw: 'UniversalMac_15.1.1_24B91_Restore.ipsw',
-    recommendedIpswVersion: '15.1.1',
-    recommendedIpswBuild: '24B91',
-    recommendedIpswKind: 'universal_mac',
-    bootromRegisters: {
-      srtg: 'iBoot-5281.0.0.100.45',
-      cpfm: '0x03 (Production)',
-      scep: '0x01',
-      sdom: '0x01 (Darwin)',
-      ibfl: '0x3C',
-      cprv: '0x11',
-      prod: 'Production',
-    },
-    mode: 'DFU',
-    serialNumber: 'FVFHX2M4Q6LR',
-    serialSource: 'cached',
-    usbLocation: '0x02100000 (Left Rear DFU Port)',
-    lastSyncedAt: new Date().toISOString(),
-    repairNotes: 'Arrived no-boot after interrupted macOS update. 20V 0.08A draw on USB-C ammeter; entered DFU cleanly via VDM.',
-    historyCount: 2,
-    sessionCount: 2,
-    passedCount: 1,
-    failedCount: 1,
-    lastSessionStatus: 'passed',
-    activeSessionLogFile: 'ECID_000F9210A47B1104_revive_attempt2.log',
-    sessionLogFiles: [
-      {
-        filename: 'ECID_000F9210A47B1104_revive_attempt2.log',
-        sizeBytes: 18420,
-        modifiedAt: new Date(Date.now() - 12 * 60000).toISOString(),
-      },
-      {
-        filename: 'ECID_000F9210A47B1104_revive_attempt1.log',
-        sizeBytes: 9120,
-        modifiedAt: new Date(Date.now() - 48 * 60000).toISOString(),
-      },
-    ],
-    history: [
-      {
-        id: 'att-m1-2',
-        attemptNumber: 2,
-        timestamp: new Date(Date.now() - 14 * 60000).toISOString(),
-        completedAt: new Date(Date.now() - 12 * 60000).toISOString(),
-        action: 'revive',
-        status: 'success',
-        outcome: 'passed',
-        summary: 'Revive (Preserve Data) passed via cfgutil — BootROM & SEP sealed cleanly',
-        toolUsed: 'cfgutil',
-        ipswFilename: 'UniversalMac_15.1.1_24B91_Restore.ipsw',
-        attemptLogFile: 'ECID_000F9210A47B1104_revive_attempt2.log',
-      },
-      {
-        id: 'att-m1-1',
-        attemptNumber: 1,
-        timestamp: new Date(Date.now() - 50 * 60000).toISOString(),
-        completedAt: new Date(Date.now() - 48 * 60000).toISOString(),
-        action: 'revive',
-        status: 'error',
-        outcome: 'failed',
-        summary: 'Revive failed via cfgutil (rc=1)',
-        failureReason: 'AMRestoreErrorDomain error 4042 — Gave up waiting for device to transition to Recovery.',
-        diagnosis: DFU_ERROR_CATALOG.find((e) => e.code === '4042') ?? null,
-        toolUsed: 'cfgutil',
-        ipswFilename: 'UniversalMac_15.1.1_24B91_Restore.ipsw',
-        attemptLogFile: 'ECID_000F9210A47B1104_revive_attempt1.log',
-      },
-    ],
-  },
-  {
-    ecid: '0x001C88407F2A0918',
-    ecidDecimal: '8031109964040472',
-    udid: '00008012-000B41C20E20001E',
-    productType: 'iBridge2,14',
-    modelName: 'Apple T2 Security Chip (MacBook Pro 16" 2019)',
-    chipId: '0x8012',
-    boardId: '0x08',
-    architecture: 'ibridge_t2',
-    chipFamily: 'Apple T2 Security Chip (iBridgeOS)',
-    requiredFirmwareKind: 'ibridge',
-    fallbackApiIdentifier: 'iBridge2,14',
-    recommendedIpsw: 'iBridge2,1_8.5_21P5072_Restore.ipsw',
-    recommendedIpswVersion: '8.5',
-    recommendedIpswBuild: '21P5072',
-    recommendedIpswKind: 'ibridge',
-    bootromRegisters: {
-      srtg: 'iBoot-3401.0.0.1.16',
-      cpfm: '0x03 (Production)',
-      scep: '0x01',
-      sdom: '0x01 (Darwin)',
-      ibfl: '0x3C',
-      cprv: '0x10',
-      prod: 'Production',
-    },
-    mode: 'DFU',
-    serialNumber: 'C02ZK3B8MD6T',
-    serialSource: 'cached',
-    usbLocation: '0x01100000 (Left Front T2 DFU Port)',
-    lastSyncedAt: new Date().toISOString(),
-    repairNotes: 'Stuck in 5V/20V loop after BridgeOS crash. Auto-matched iBridge2,1_8.5_21P5072_Restore.ipsw.',
-    historyCount: 1,
-    sessionCount: 1,
-    passedCount: 0,
-    failedCount: 1,
-    lastSessionStatus: 'failed',
-    activeSessionLogFile: 'ECID_001C88407F2A0918_revive_attempt1.log',
-    sessionLogFiles: [
-      {
-        filename: 'ECID_001C88407F2A0918_revive_attempt1.log',
-        sizeBytes: 12040,
-        modifiedAt: new Date(Date.now() - 25 * 60000).toISOString(),
-      },
-    ],
-    history: [
-      {
-        id: 'att-t2-1',
-        attemptNumber: 1,
-        timestamp: new Date(Date.now() - 27 * 60000).toISOString(),
-        completedAt: new Date(Date.now() - 25 * 60000).toISOString(),
-        action: 'revive',
-        status: 'error',
-        outcome: 'failed',
-        summary: 'Revive (Preserve Data) failed via cfgutil (rc=1)',
-        failureReason: 'AMRestoreErrorDomain error 4013 — Lost USB link during ANS2 NAND handoff.',
-        diagnosis: DFU_ERROR_CATALOG.find((e) => e.code === '4013') ?? null,
-        toolUsed: 'cfgutil',
-        ipswFilename: 'iBridge2,1_8.5_21P5072_Restore.ipsw',
-        attemptLogFile: 'ECID_001C88407F2A0918_revive_attempt1.log',
-      },
-    ],
-  },
-];
+/* Interactive Lab Preview fixture factory (used ONLY when user explicitly opens Interactive Preview while local bridge :8765 is offline) */
+export function createPreviewData(nowMs: number = Date.now()): {
+  devices: ConnectedDevice[];
+  ipswStatus: IpswStatusResponse;
+  systemScan: SystemIpswScanResponse;
+  serialFrames: SerialLogFrame[];
+} {
+  const iso = (offsetMs = 0) => new Date(nowMs + offsetMs).toISOString();
 
-export const PREVIEW_IPSW_STATUS: IpswStatusResponse = {
-  cacheDir: './ipsw_cache',
-  files: [
+  const devices: ConnectedDevice[] = [
     {
-      filename: 'UniversalMac_15.1.1_24B91_Restore.ipsw',
-      identifier: 'MacBookAir10,1',
-      supportedDevices: ['MacBookAir10,1', 'MacBookPro18,1', 'Mac15,6', 'Mac16,10'],
-      version: '15.1.1',
-      buildId: '24B91',
-      sizeBytes: 14_820_400_128,
-      sha1: '8a4e921b0c4f82e3d901a712c9a6302f4b18e7c4',
-      verified: true,
-      downloadedAt: new Date(Date.now() - 86400_000).toISOString(),
-      localPath: './ipsw_cache/UniversalMac_15.1.1_24B91_Restore.ipsw',
-      source: 'Apple Configurator Cache (Auto-Linked)',
-      firmwareKind: 'universal_mac',
+      ecid: '0x000F9210A47B1104',
+      ecidDecimal: '4382725216080132',
+      udid: '00008103-001428C11A02801E',
+      productType: 'MacBookAir10,1',
+      modelName: 'MacBook Air (M1, 2020)',
+      chipId: '0x8103',
+      boardId: '0x22',
+      architecture: 'apple_silicon',
+      chipFamily: 'Apple M1 (T8103)',
+      requiredFirmwareKind: 'universal_mac',
+      fallbackApiIdentifier: 'MacBookAir10,1',
+      recommendedIpsw: 'UniversalMac_15.3.2_24D81_Restore.ipsw',
+      recommendedIpswVersion: '15.3.2',
+      recommendedIpswBuild: '24D81',
+      recommendedIpswKind: 'universal_mac',
+      bootromRegisters: {
+        srtg: 'iBoot-5281.0.0.100.45',
+        cpfm: '0x03 (Production)',
+        scep: '0x01',
+        sdom: '0x01 (Darwin)',
+        ibfl: '0x3C',
+        cprv: '0x11',
+        prod: 'Production',
+      },
+      mode: 'DFU',
+      serialNumber: 'FVFHX2M4Q6LR',
+      serialSource: 'cached',
+      usbLocation: '0x02100000 (Left Rear DFU Port)',
+      lastSyncedAt: iso(),
+      repairNotes:
+        'Arrived no-boot after interrupted macOS Sequoia update. 20V 0.08A draw on USB-C ammeter; entered DFU cleanly via VDM.',
+      historyCount: 2,
+      sessionCount: 2,
+      passedCount: 1,
+      failedCount: 1,
+      lastSessionStatus: 'passed',
+      activeSessionLogFile: 'ECID_000F9210A47B1104_revive_attempt2.log',
+      sessionLogFiles: [
+        {
+          filename: 'ECID_000F9210A47B1104_revive_attempt2.log',
+          sizeBytes: 18420,
+          modifiedAt: iso(-12 * 60000),
+        },
+        {
+          filename: 'ECID_000F9210A47B1104_revive_attempt1.log',
+          sizeBytes: 9120,
+          modifiedAt: iso(-48 * 60000),
+        },
+      ],
+      history: [
+        {
+          id: 'att-m1-2',
+          attemptNumber: 2,
+          timestamp: iso(-14 * 60000),
+          completedAt: iso(-12 * 60000),
+          action: 'revive',
+          status: 'success',
+          outcome: 'passed',
+          summary: 'Revive (Preserve Data) passed via cfgutil — BootROM & SEP sealed cleanly',
+          toolUsed: 'cfgutil',
+          ipswFilename: 'UniversalMac_15.3.2_24D81_Restore.ipsw',
+          attemptLogFile: 'ECID_000F9210A47B1104_revive_attempt2.log',
+        },
+        {
+          id: 'att-m1-1',
+          attemptNumber: 1,
+          timestamp: iso(-50 * 60000),
+          completedAt: iso(-48 * 60000),
+          action: 'revive',
+          status: 'error',
+          outcome: 'failed',
+          summary: 'Revive failed via cfgutil (rc=1)',
+          failureReason:
+            'AMRestoreErrorDomain error 4042 — Gave up waiting for device to transition to Recovery.',
+          diagnosis: DFU_ERROR_CATALOG.find((e) => e.code === '4042') ?? null,
+          toolUsed: 'cfgutil',
+          ipswFilename: 'UniversalMac_15.3.2_24D81_Restore.ipsw',
+          attemptLogFile: 'ECID_000F9210A47B1104_revive_attempt1.log',
+        },
+      ],
     },
     {
-      filename: 'iBridge2,1_8.5_21P5072_Restore.ipsw',
-      identifier: 'iBridge2,14',
-      supportedDevices: ['iBridge2,1', 'iBridge2,14', 'iBridge2,16', 'iBridge2,19'],
-      version: '8.5',
-      buildId: '21P5072',
-      sizeBytes: 632_400_896,
-      sha1: '4f1c2e9d87b1203fa5c77e12a98810bc554e92a1',
-      verified: true,
-      downloadedAt: new Date(Date.now() - 172800_000).toISOString(),
-      localPath: './ipsw_cache/iBridge2,1_8.5_21P5072_Restore.ipsw',
-      source: 'Finder Restore Cache (Auto-Linked)',
-      firmwareKind: 'ibridge',
+      ecid: '0x001C88407F2A0918',
+      ecidDecimal: '8031109964040472',
+      udid: '00008012-000B41C20E20001E',
+      productType: 'iBridge2,14',
+      modelName: 'Apple T2 Security Chip (MacBook Pro 16" 2019)',
+      chipId: '0x8012',
+      boardId: '0x08',
+      architecture: 'ibridge_t2',
+      chipFamily: 'Apple T2 Security Chip (iBridgeOS)',
+      requiredFirmwareKind: 'ibridge',
+      fallbackApiIdentifier: 'iBridge2,14',
+      recommendedIpsw: 'iBridge2,1_9.3_22P3051_Restore.ipsw',
+      recommendedIpswVersion: '9.3',
+      recommendedIpswBuild: '22P3051',
+      recommendedIpswKind: 'ibridge',
+      bootromRegisters: {
+        srtg: 'iBoot-3401.0.0.1.16',
+        cpfm: '0x03 (Production)',
+        scep: '0x01',
+        sdom: '0x01 (Darwin)',
+        ibfl: '0x3C',
+        cprv: '0x10',
+        prod: 'Production',
+      },
+      mode: 'DFU',
+      serialNumber: 'C02ZK3B8MD6T',
+      serialSource: 'cached',
+      usbLocation: '0x01100000 (Left Front T2 DFU Port)',
+      lastSyncedAt: iso(),
+      repairNotes:
+        'Stuck in 5V/20V loop after BridgeOS crash. Auto-matched iBridge2,1_9.3_22P3051_Restore.ipsw.',
+      historyCount: 1,
+      sessionCount: 1,
+      passedCount: 0,
+      failedCount: 1,
+      lastSessionStatus: 'failed',
+      activeSessionLogFile: 'ECID_001C88407F2A0918_revive_attempt1.log',
+      sessionLogFiles: [
+        {
+          filename: 'ECID_001C88407F2A0918_revive_attempt1.log',
+          sizeBytes: 12040,
+          modifiedAt: iso(-25 * 60000),
+        },
+      ],
+      history: [
+        {
+          id: 'att-t2-1',
+          attemptNumber: 1,
+          timestamp: iso(-27 * 60000),
+          completedAt: iso(-25 * 60000),
+          action: 'revive',
+          status: 'error',
+          outcome: 'failed',
+          summary: 'Revive (Preserve Data) failed via cfgutil (rc=1)',
+          failureReason:
+            'AMRestoreErrorDomain error 4013 — Lost USB link during ANS2 NAND handoff.',
+          diagnosis: DFU_ERROR_CATALOG.find((e) => e.code === '4013') ?? null,
+          toolUsed: 'cfgutil',
+          ipswFilename: 'iBridge2,1_9.3_22P3051_Restore.ipsw',
+          attemptLogFile: 'ECID_001C88407F2A0918_revive_attempt1.log',
+        },
+      ],
     },
-  ],
-  matchingFiles: [],
-  ibridgeCount: 1,
-  universalMacCount: 1,
-  latestIbridge: {
-    filename: 'iBridge2,1_8.5_21P5072_Restore.ipsw',
-    identifier: 'iBridge2,14',
-    version: '8.5',
-    buildId: '21P5072',
-    sizeBytes: 632_400_896,
-    sha1: '4f1c2e9d87b1203fa5c77e12a98810bc554e92a1',
-    verified: true,
-    downloadedAt: new Date(Date.now() - 172800_000).toISOString(),
-    localPath: './ipsw_cache/iBridge2,1_8.5_21P5072_Restore.ipsw',
-    source: 'Finder Restore Cache (Auto-Linked)',
-    firmwareKind: 'ibridge',
-  },
-  latestUniversalMac: {
-    filename: 'UniversalMac_15.1.1_24B91_Restore.ipsw',
+  ];
+
+  const macFile = {
+    filename: 'UniversalMac_15.3.2_24D81_Restore.ipsw',
     identifier: 'MacBookAir10,1',
-    version: '15.1.1',
-    buildId: '24B91',
-    sizeBytes: 14_820_400_128,
+    supportedDevices: ['MacBookAir10,1', 'MacBookPro18,1', 'Mac15,6', 'Mac16,10', 'Mac16,12'],
+    version: '15.3.2',
+    buildId: '24D81',
+    sizeBytes: 15_340_820_480,
     sha1: '8a4e921b0c4f82e3d901a712c9a6302f4b18e7c4',
+    sha256: '3c1f648e910a2b7c54e8d2098765f1a23c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f',
     verified: true,
-    downloadedAt: new Date(Date.now() - 86400_000).toISOString(),
-    localPath: './ipsw_cache/UniversalMac_15.1.1_24B91_Restore.ipsw',
+    pinned: true,
+    signingStatus: 'signed' as const,
+    downloadedAt: iso(-86_400_000),
+    localPath: './ipsw_cache/UniversalMac_15.3.2_24D81_Restore.ipsw',
     source: 'Apple Configurator Cache (Auto-Linked)',
-    firmwareKind: 'universal_mac',
-  },
-  remoteLatest: null,
-  updateStatus: 'up_to_date',
-  onlineError: null,
-  timestamp: new Date().toISOString(),
-};
+    firmwareKind: 'universal_mac' as const,
+  };
 
-export const PREVIEW_SYSTEM_SCAN: SystemIpswScanResponse = {
-  folders: [
-    {
-      id: 'apple_configurator',
-      label: 'Apple Configurator Cache',
-      path: '~/Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware',
-      exists: true,
-      readable: true,
-      foundCount: 1,
-      error: null,
-    },
-    {
-      id: 'finder_mac',
-      label: 'Finder Mac Software Updates',
-      path: '~/Library/iTunes/Mac Software Updates',
-      exists: true,
-      readable: true,
-      foundCount: 1,
-      error: null,
-    },
-    {
-      id: 'downloads',
-      label: 'Downloads Folder',
-      path: '~/Downloads',
-      exists: true,
-      readable: true,
-      foundCount: 0,
-      error: null,
-    },
-  ],
-  discovered: [
-    {
-      ...PREVIEW_IPSW_STATUS.files[0],
-      alreadyInCache: true,
-      sourceId: 'apple_configurator',
-      sourcePath:
-        '~/Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware/UniversalMac_15.1.1_24B91_Restore.ipsw',
-    },
-    {
-      ...PREVIEW_IPSW_STATUS.files[1],
-      alreadyInCache: true,
-      sourceId: 'finder_mac',
-      sourcePath: '~/Library/iTunes/Mac Software Updates/iBridge2,1_8.5_21P5072_Restore.ipsw',
-    },
-  ],
-  summary: {
-    totalDiscovered: 2,
+  const bridgeFile = {
+    filename: 'iBridge2,1_9.3_22P3051_Restore.ipsw',
+    identifier: 'iBridge2,14',
+    supportedDevices: ['iBridge2,1', 'iBridge2,14', 'iBridge2,16', 'iBridge2,19'],
+    version: '9.3',
+    buildId: '22P3051',
+    sizeBytes: 648_210_432,
+    sha1: '4f1c2e9d87b1203fa5c77e12a98810bc554e92a1',
+    sha256: '9d2a1b3c4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef',
+    verified: true,
+    pinned: false,
+    signingStatus: 'signed' as const,
+    downloadedAt: iso(-172_800_000),
+    localPath: './ipsw_cache/iBridge2,1_9.3_22P3051_Restore.ipsw',
+    source: 'Finder Restore Cache (Auto-Linked)',
+    firmwareKind: 'ibridge' as const,
+  };
+
+  const ipswStatus: IpswStatusResponse = {
+    cacheDir: './ipsw_cache',
+    files: [macFile, bridgeFile],
+    matchingFiles: [macFile],
     ibridgeCount: 1,
     universalMacCount: 1,
-    spotlightExtraCount: 0,
-  },
-  settings: {
-    customFolders: [],
-    autoPullSystemIpsw: true,
-    autoDownloadMissingIpsw: true,
-    ecidLogMode: 'new_file',
-  },
-  timestamp: new Date().toISOString(),
-};
+    latestIbridge: bridgeFile,
+    latestUniversalMac: macFile,
+    remoteLatest: null,
+    updateStatus: 'up_to_date',
+    onlineError: null,
+    settings: {
+      customFolders: [],
+      autoPullSystemIpsw: true,
+      autoDownloadMissingIpsw: true,
+      autoUpdateFirmware: false,
+      ecidLogMode: 'new_file',
+      pinnedIpswFiles: [macFile.filename],
+    },
+    timestamp: iso(),
+  };
 
-export const PREVIEW_SERIAL_FRAMES: SerialLogFrame[] = [
-  {
-    id: 'ser-1',
-    timestamp: new Date(Date.now() - 8000).toISOString(),
-    source: 'system',
-    line: 'macvdmtool serial -> 1.2V UART debug console enabled on /dev/cu.debug-console (115200 8N1)',
-    severity: 'info',
-    matchedTags: [],
-  },
-  {
-    id: 'ser-2',
-    timestamp: new Date(Date.now() - 7200).toISOString(),
-    source: 'uart',
-    line: 'iBoot-10151.121.1 (t8103-Release) :: Secure Boot Stage 1 initialized',
-    severity: 'info',
-    matchedTags: ['iBoot'],
-  },
-  {
-    id: 'ser-3',
-    timestamp: new Date(Date.now() - 6400).toISOString(),
-    source: 'uart',
-    line: 'PMU: ACE2 USB-PD controller negotiated 20.0V / 3.25A (VBUS nominal)',
-    severity: 'info',
-    matchedTags: ['PMU'],
-  },
-  {
-    id: 'ser-4',
-    timestamp: new Date(Date.now() - 5600).toISOString(),
-    source: 'uart',
-    line: 'SEP: Loading SEPOS firmware hash 0x8F4C... verified via BootROM',
-    severity: 'info',
-    matchedTags: ['SEP'],
-  },
-  {
-    id: 'ser-5',
-    timestamp: new Date(Date.now() - 4800).toISOString(),
-    source: 'uart',
-    line: 'NAND: ANS2 NVMe namespace 1 online (512 GB, APFS container mounted)',
-    severity: 'info',
-    matchedTags: ['NAND'],
-  },
-  {
-    id: 'ser-6',
-    timestamp: new Date(Date.now() - 3600).toISOString(),
-    source: 'uart',
-    line: 'PMU: Warning — USB-C port 1 VCONN transient retry (recovered in 4ms)',
-    severity: 'warn',
-    matchedTags: ['PMU'],
-  },
-  {
-    id: 'ser-7',
-    timestamp: new Date(Date.now() - 2200).toISOString(),
-    source: 'uart',
-    line: 'panic(cpu 2 caller 0xfffffe0018a4c910): "ANS2 NAND controller timeout waiting for FTL commit"',
-    severity: 'panic',
-    matchedTags: ['panic', 'NAND'],
-  },
-];
+  const systemScan: SystemIpswScanResponse = {
+    folders: [
+      {
+        id: 'apple_configurator',
+        label: 'Apple Configurator Cache',
+        path: '~/Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware',
+        exists: true,
+        readable: true,
+        foundCount: 1,
+        error: null,
+      },
+      {
+        id: 'finder_mac',
+        label: 'Finder Mac Software Updates',
+        path: '~/Library/iTunes/Mac Software Updates',
+        exists: true,
+        readable: true,
+        foundCount: 1,
+        error: null,
+      },
+      {
+        id: 'downloads',
+        label: 'Downloads Folder',
+        path: '~/Downloads',
+        exists: true,
+        readable: true,
+        foundCount: 0,
+        error: null,
+      },
+    ],
+    discovered: [
+      {
+        ...macFile,
+        alreadyInCache: true,
+        sourceId: 'apple_configurator',
+        sourcePath:
+          '~/Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware/UniversalMac_15.3.2_24D81_Restore.ipsw',
+      },
+      {
+        ...bridgeFile,
+        alreadyInCache: true,
+        sourceId: 'finder_mac',
+        sourcePath:
+          '~/Library/iTunes/Mac Software Updates/iBridge2,1_9.3_22P3051_Restore.ipsw',
+      },
+    ],
+    summary: {
+      totalDiscovered: 2,
+      ibridgeCount: 1,
+      universalMacCount: 1,
+      spotlightExtraCount: 0,
+    },
+    settings: {
+      customFolders: [],
+      autoPullSystemIpsw: true,
+      autoDownloadMissingIpsw: true,
+      autoUpdateFirmware: false,
+      ecidLogMode: 'new_file',
+      pinnedIpswFiles: [macFile.filename],
+    },
+    timestamp: iso(),
+  };
+
+  const serialFrames: SerialLogFrame[] = [
+    {
+      id: 'ser-1',
+      timestamp: iso(-8000),
+      source: 'system',
+      line: 'macvdmtool serial -> 1.2V UART debug console enabled on /dev/cu.debug-console (115200 8N1)',
+      severity: 'info',
+      matchedTags: [],
+    },
+    {
+      id: 'ser-2',
+      timestamp: iso(-7200),
+      source: 'uart',
+      line: 'iBoot-11881.81.4 (t8103-Release) :: Secure Boot Stage 1 initialized',
+      severity: 'info',
+      matchedTags: ['iBoot'],
+    },
+    {
+      id: 'ser-3',
+      timestamp: iso(-6400),
+      source: 'uart',
+      line: 'PMU: ACE2 USB-PD controller negotiated 20.0V / 3.25A (VBUS nominal)',
+      severity: 'info',
+      matchedTags: ['PMU'],
+    },
+    {
+      id: 'ser-4',
+      timestamp: iso(-5600),
+      source: 'uart',
+      line: 'SEP: Loading SEPOS firmware hash 0x8F4C... verified via BootROM',
+      severity: 'info',
+      matchedTags: ['SEP'],
+    },
+    {
+      id: 'ser-5',
+      timestamp: iso(-4800),
+      source: 'uart',
+      line: 'NAND: ANS2 NVMe namespace 1 online (512 GB, APFS container mounted)',
+      severity: 'info',
+      matchedTags: ['NAND'],
+    },
+    {
+      id: 'ser-6',
+      timestamp: iso(-3600),
+      source: 'uart',
+      line: 'PMU: Warning — USB-C port 1 VCONN transient retry (recovered in 4ms)',
+      severity: 'warn',
+      matchedTags: ['PMU'],
+    },
+    {
+      id: 'ser-7',
+      timestamp: iso(-2200),
+      source: 'uart',
+      line: 'panic(cpu 2 caller 0xfffffe0018a4c910): "ANS2 NAND controller timeout waiting for FTL commit"',
+      severity: 'panic',
+      matchedTags: ['panic', 'NAND'],
+    },
+  ];
+
+  return { devices, ipswStatus, systemScan, serialFrames };
+}
+
+const initialPreview = createPreviewData();
+export const PREVIEW_DEVICES: ConnectedDevice[] = initialPreview.devices;
+export const PREVIEW_IPSW_STATUS: IpswStatusResponse = initialPreview.ipswStatus;
+export const PREVIEW_SYSTEM_SCAN: SystemIpswScanResponse = initialPreview.systemScan;
+export const PREVIEW_SERIAL_FRAMES: SerialLogFrame[] = initialPreview.serialFrames;

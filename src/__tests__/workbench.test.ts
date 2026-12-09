@@ -1,0 +1,180 @@
+import { describe, expect, it } from 'vitest';
+import {
+  DFU_PORT_SPECS,
+  compareSemver,
+  decodeDfuErrorLocally,
+  getUsbPidLabel,
+  inferFirmwareKind,
+} from '../data/dfuPorts';
+
+describe('DFU_PORT_SPECS hardware accuracy (Apple HT120694 / HT108900)', () => {
+  it('places MacBook Air M4/M5 DFU port on the front-left USB-C port with warning', () => {
+    const spec = DFU_PORT_SPECS.find((s) => s.id === 'mba-m4-m5');
+    expect(spec).toBeDefined();
+    expect(spec?.aNumbers).toEqual(expect.arrayContaining(['A3240', 'A3241']));
+    expect(spec?.dfuPortLocation.toLowerCase()).toContain('front');
+    expect(spec?.warningNote).toBeTruthy();
+
+    const usbPorts = spec!.ports.filter((p) => p.kind === 'usb-c');
+    expect(usbPorts).toHaveLength(2);
+    expect(usbPorts[0].isDfu).toBe(false);
+    expect(usbPorts[1].isDfu).toBe(true);
+  });
+
+  it('models M1 MacBook Air with NO MagSafe 3 and rear-left DFU port', () => {
+    const spec = DFU_PORT_SPECS.find((s) => s.id === 'mba-m1');
+    expect(spec).toBeDefined();
+    expect(spec?.aNumbers).toContain('A2337');
+    expect(spec?.ports.some((p) => p.kind === 'magsafe')).toBe(false);
+    expect(spec?.ports[0].isDfu).toBe(true);
+    expect(spec?.ports[1].isDfu).toBe(false);
+  });
+
+  it('places 14-inch Base M4/M5 MacBook Pro DFU port on the front-left port with quirk warning', () => {
+    const spec = DFU_PORT_SPECS.find((s) => s.id === 'mbp-14-m4-m5-base');
+    expect(spec).toBeDefined();
+    expect(spec?.models).toContain('Mac16,1');
+    expect(spec?.aNumbers).toContain('A3112');
+    expect(spec?.warningNote?.toLowerCase()).toContain('rear port');
+
+    const usbPorts = spec!.ports.filter((p) => p.kind === 'usb-c');
+    expect(usbPorts).toHaveLength(2);
+    expect(usbPorts[0].isDfu).toBe(false);
+    expect(usbPorts[1].isDfu).toBe(true);
+  });
+
+  it('places Mac Studio DFU port on the rightmost rear Thunderbolt port adjacent to 10GbE', () => {
+    const spec = DFU_PORT_SPECS.find((s) => s.id === 'mac-studio');
+    expect(spec).toBeDefined();
+    expect(spec?.models).toContain('Mac15,14');
+    expect(spec?.models).toContain('Mac16,9');
+
+    const ports = spec!.ports;
+    expect(ports[0].kind).toBe('power');
+    expect(ports[ports.length - 1].kind).toBe('ethernet');
+    const dfuIdx = ports.findIndex((p) => p.isDfu);
+    expect(dfuIdx).toBe(ports.length - 2);
+  });
+
+  it('places iMac 24-inch DFU port on the rightmost USB-C port adjacent to Mag Power', () => {
+    const spec = DFU_PORT_SPECS.find((s) => s.id === 'imac-24-as');
+    expect(spec).toBeDefined();
+    const ports = spec!.ports;
+    expect(ports[ports.length - 1].kind).toBe('power');
+    const dfuIdx = ports.findIndex((p) => p.isDfu);
+    expect(dfuIdx).toBe(ports.length - 2);
+  });
+
+  it('includes Intel T2 Air, Mini, iMac, MacBook Pro, and Mac Pro Tower & Rack models', () => {
+    const requiredIds = [
+      'mba-t2',
+      'mbp-t2',
+      'mac-mini-t2',
+      'imac-t2',
+      'mac-pro-tower',
+      'mac-pro-rack',
+    ];
+    for (const id of requiredIds) {
+      const spec = DFU_PORT_SPECS.find((s) => s.id === id);
+      expect(spec, `missing spec ${id}`).toBeDefined();
+      expect(spec?.dfuCableNote).toBeTruthy();
+      expect(spec?.uartCableNote).toBeTruthy();
+      expect(spec?.ports.some((p) => p.isDfu)).toBe(true);
+    }
+
+    const tower = DFU_PORT_SPECS.find((s) => s.id === 'mac-pro-tower')!;
+    const rack = DFU_PORT_SPECS.find((s) => s.id === 'mac-pro-rack')!;
+    expect(tower.dfuPortLocation.toLowerCase()).toContain('farthest');
+    expect(rack.dfuPortLocation.toLowerCase()).toContain('closest');
+  });
+});
+
+describe('decodeDfuErrorLocally', () => {
+  it('never false-matches percentages, timestamps, single letters, or bare POSIX -9', () => {
+    expect(
+      decodeDfuErrorLocally('Restoring 9% 14% 21% 53% 75% 100% at 14:21:53')
+    ).toBeNull();
+    expect(decodeDfuErrorLocally('child worker terminated with signal -9')).toBeNull();
+    expect(decodeDfuErrorLocally('a')).toBeNull();
+    expect(decodeDfuErrorLocally('e')).toBeNull();
+  });
+
+  it('matches Apple DFU error codes accurately and populates matchedLine', () => {
+    const cases: Array<{ input: string; expectedCode: string; expectedLine: string }> = [
+      {
+        input: '2025-03-01 12:00:01 info starting\nAMRestoreErrorDomain error 4047 - failed to seal',
+        expectedCode: '4047',
+        expectedLine: 'AMRestoreErrorDomain error 4047 - failed to seal',
+      },
+      {
+        input: 'cfgutil: error 4010 while handshaking',
+        expectedCode: '4010',
+        expectedLine: 'cfgutil: error 4010 while handshaking',
+      },
+      {
+        input: 'Restore failed with error 78 on APFS preboot',
+        expectedCode: '78',
+        expectedLine: 'Restore failed with error 78 on APFS preboot',
+      },
+      {
+        input: 'AMRestoreErrorDomain error 10: host macOS update required',
+        expectedCode: '10',
+        expectedLine: 'AMRestoreErrorDomain error 10: host macOS update required',
+      },
+      {
+        input: 'Operation stopped: error 4013',
+        expectedCode: '4013',
+        expectedLine: 'Operation stopped: error 4013',
+      },
+      {
+        input: 'AMRestoreErrorDomain error 9 - USB write timeout',
+        expectedCode: '9',
+        expectedLine: 'AMRestoreErrorDomain error 9 - USB write timeout',
+      },
+      {
+        input: 'AMRestoreErrorDomain error -9 - Apple signed negative code',
+        expectedCode: '9',
+        expectedLine: 'AMRestoreErrorDomain error -9 - Apple signed negative code',
+      },
+    ];
+
+    for (const c of cases) {
+      const diag = decodeDfuErrorLocally(c.input);
+      expect(diag, `expected match for ${c.input}`).not.toBeNull();
+      expect(diag?.code).toBe(c.expectedCode);
+      expect(diag?.matchedLine).toBe(c.expectedLine);
+    }
+  });
+});
+
+describe('inferFirmwareKind', () => {
+  it('classifies iBridge, UniversalMac, iOS, and other archives accurately', () => {
+    expect(inferFirmwareKind('iBridge2,1_9.3_22P3051_Restore.ipsw')).toBe('ibridge');
+    expect(inferFirmwareKind('', 'iBridge2,14')).toBe('ibridge');
+    expect(inferFirmwareKind('UniversalMac_15.3.2_24D81_Restore.ipsw')).toBe('universal_mac');
+    expect(inferFirmwareKind('', 'Mac16,12')).toBe('universal_mac');
+    expect(inferFirmwareKind('iPhone16,2_18.2_Restore.ipsw')).toBe('ios');
+    expect(inferFirmwareKind('iPad14,5_18.2_Restore.ipsw')).toBe('ios');
+    expect(inferFirmwareKind('custom_archive.ipsw')).toBe('other');
+  });
+});
+
+describe('compareSemver', () => {
+  it('orders major/minor/patch, v-prefixes, and pre-release versions per SemVer 2.0.0', () => {
+    expect(compareSemver('2.8.0', '2.9.0')).toBeLessThan(0);
+    expect(compareSemver('2.9.0', '2.8.0')).toBeGreaterThan(0);
+    expect(compareSemver('2.1.0-rc.1', '2.1.0')).toBeLessThan(0);
+    expect(compareSemver('2.1.0', '2.1.0-rc.1')).toBeGreaterThan(0);
+    expect(compareSemver('2.1.0-alpha.1', '2.1.0-beta.1')).toBeLessThan(0);
+    expect(compareSemver('v2.8.0', '2.8.0')).toBe(0);
+  });
+});
+
+describe('getUsbPidLabel', () => {
+  it('returns clear USB PID labels for DFU, Recovery, RestoreOS, and Normal modes', () => {
+    expect(getUsbPidLabel('DFU')).toContain('0x1227');
+    expect(getUsbPidLabel('Recovery')).toContain('0x1281');
+    expect(getUsbPidLabel('RestoreOS')).toContain('0x1282');
+    expect(getUsbPidLabel('Normal', '0x1905')).toContain('0x1905');
+  });
+});

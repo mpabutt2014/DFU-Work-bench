@@ -1,17 +1,53 @@
 import Cocoa
+import Darwin
+import Security
 import WebKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var engineProcess: Process?
+    private var engineLogHandle: FileHandle?
     private let appURL = URL(string: "http://127.0.0.1:8765/")!
     private let healthURL = URL(string: "http://127.0.0.1:8765/api/health")!
+
+    private let authToken: String = {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return (UUID().uuidString + UUID().uuidString)
+            .replacingOccurrences(of: "-", with: "")
+            .lowercased()
+    }()
 
     private var appSupportDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         return base.appendingPathComponent("AppleDFU Workbench", isDirectory: true)
+    }
+
+    private var engineLogURL: URL {
+        let logsBase = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Logs", isDirectory: true)
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs", isDirectory: true)
+        let dir = logsBase.appendingPathComponent("AppleDFU Workbench", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("engine.log")
+    }
+
+    private func openEngineLogFileHandle() -> FileHandle? {
+        let url = engineLogURL
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            fm.createFile(atPath: url.path, contents: nil)
+        }
+        guard let handle = try? FileHandle(forWritingTo: url) else {
+            return nil
+        }
+        _ = try? handle.seekToEnd()
+        return handle
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -27,8 +63,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func applicationWillTerminate(_ notification: Notification) {
         if let proc = engineProcess, proc.isRunning {
             proc.terminate()
-            proc.waitUntilExit()
+            let deadline = Date().addingTimeInterval(3.0)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
         }
+        try? engineLogHandle?.close()
+        engineLogHandle = nil
     }
 
     private func setupWindow() {
@@ -44,16 +88,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.center()
 
         let config = WKWebViewConfiguration()
-        // Identify native standalone desktop mode so the UI never shows browser/terminal bridge prompts
+        // Identify native standalone desktop mode & inject per-launch loopback auth token in main frame only
         let desktopMarker = WKUserScript(
-            source: "window.__APPLEDFU_DESKTOP__ = true; window.__APPLEDFU_RUNTIME__ = 'xcode';",
+            source: "window.__APPLEDFU_DESKTOP__ = true; window.__APPLEDFU_RUNTIME__ = 'xcode'; window.__APPLEDFU_AUTH_TOKEN__ = '\(authToken)';",
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
+            forMainFrameOnly: true
         )
         config.userContentController.addUserScript(desktopMarker)
+        #if DEBUG
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        #else
+        config.preferences.setValue(false, forKey: "developerExtrasEnabled")
+        #endif
 
         webView = WKWebView(frame: contentRect, configuration: config)
+        webView.setValue(false, forKey: "drawsBackground")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.autoresizingMask = [.width, .height]
@@ -245,13 +294,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     private func updateSplashStatus(_ status: String) {
-        let safe = status
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "'", with: "\\'")
+        let cleaned = status
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: [cleaned], options: []),
+              let jsonArray = String(data: jsonData, encoding: .utf8) else {
+            return
+        }
         DispatchQueue.main.async {
             self.webView.evaluateJavaScript(
-                "var el = document.getElementById('status'); if (el) el.textContent = '\(safe)';",
+                "var el = document.getElementById('status'); if (el) el.textContent = (\(jsonArray))[0];",
                 completionHandler: nil
             )
         }
@@ -290,12 +344,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return alive
     }
 
-    private func runBootstrapIfNeeded(bootstrapURL: URL, dataDir: URL) {
-        let fm = FileManager.default
-        let venvPython = dataDir.appendingPathComponent("venv/bin/python")
-        let needsPrepare = !fm.isExecutableFile(atPath: venvPython.path)
+    private func hasRequiredPythonPackages(pythonURL: URL) -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: pythonURL.path) else {
+            return false
+        }
+        let proc = Process()
+        proc.executableURL = pythonURL
+        proc.arguments = [
+            "-c",
+            "import fastapi, uvicorn, aiohttp, serial, multipart, pydantic, websockets"
+        ]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
 
-        if !needsPrepare {
+    private func runBootstrapIfNeeded(bootstrapURL: URL, dataDir: URL) {
+        let venvPython = dataDir.appendingPathComponent("venv/bin/python")
+        if hasRequiredPythonPackages(pythonURL: venvPython) {
             return
         }
 
@@ -318,6 +390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             if data.isEmpty { return }
             if let text = String(data: data, encoding: .utf8) {
                 let lastLine = text
+                    .replacingOccurrences(of: "\r", with: "\n")
                     .split(separator: "\n")
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .last(where: { !$0.isEmpty })
@@ -342,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if fm.fileExists(atPath: marker.path) {
             return
         }
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/bash")
             proc.arguments = [bootstrapURL.path, "--tools-only"]
@@ -350,8 +423,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             env["APPLEDFU_DATA_DIR"] = dataDir.path
             env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(env["PATH"] ?? "")"
             proc.environment = env
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
+            let logHandle = self?.openEngineLogFileHandle()
+            proc.standardOutput = logHandle ?? FileHandle.nullDevice
+            proc.standardError = logHandle ?? FileHandle.nullDevice
             do {
                 try proc.run()
                 proc.waitUntilExit()
@@ -361,6 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             } catch {
                 // User can re-run from inside the App Tools manager anytime
             }
+            try? logHandle?.close()
         }
     }
 
@@ -408,13 +483,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 env["APPLEDFU_HOST"] = "127.0.0.1"
                 env["APPLEDFU_PORT"] = "8765"
                 env["APPLEDFU_DATA_DIR"] = dataDir.path
+                env["APPLEDFU_AUTH_TOKEN"] = self.authToken
                 if let distDir = resources.distDir {
                     env["APPLEDFU_DIST_DIR"] = distDir.path
                 }
                 env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(env["PATH"] ?? "")"
                 proc.environment = env
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
+
+                let logHandle = self.openEngineLogFileHandle()
+                self.engineLogHandle = logHandle
+                proc.standardOutput = logHandle ?? FileHandle.nullDevice
+                proc.standardError = logHandle ?? FileHandle.nullDevice
 
                 do {
                     try proc.run()
@@ -461,12 +540,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    // Keep ALL navigation strictly inside the app window — never launch Safari or Chrome
+    private func isLocalAppURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        if scheme == "about" || scheme == "file" || scheme == "blob" || scheme == "data" {
+            return true
+        }
+        if (scheme == "http" || scheme == "https"),
+           let host = url.host?.lowercased(),
+           (host == "127.0.0.1" || host == "localhost") {
+            return true
+        }
+        return false
+    }
+
+    // Keep local workbench navigation inside the app window, but open external links in the default browser
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           !isLocalAppURL(url) {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
         decisionHandler(.allow)
     }
 
@@ -477,7 +577,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         if let reqURL = navigationAction.request.url {
-            webView.load(URLRequest(url: reqURL))
+            if isLocalAppURL(reqURL) {
+                webView.load(URLRequest(url: reqURL))
+            } else if let scheme = reqURL.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" {
+                NSWorkspace.shared.open(reqURL)
+            }
         }
         return nil
     }

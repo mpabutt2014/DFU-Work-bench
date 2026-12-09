@@ -8,6 +8,8 @@
     <string>AppleDFU Workbench</string>
     <key>CFBundleExecutable</key>
     <string>AppleDFUWorkbench</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.appledfu.workbench.xcode</string>
     <key>CFBundleInfoDictionaryVersion</key>

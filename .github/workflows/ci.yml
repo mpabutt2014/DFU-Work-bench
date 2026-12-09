@@ -22,7 +22,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install dependencies
+      - name: Install frontend dependencies
         run: |
           if [ -f package-lock.json ]; then
             npm ci
@@ -33,8 +33,51 @@ jobs:
       - name: Type-check frontend
         run: npm run lint
 
+      - name: Run frontend tests
+        run: npm test
+
       - name: Build production bundle
         run: npm run build
 
-      - name: Syntax-check local Python bridge
-        run: python3 -m py_compile backend/server.py
+      - name: Syntax-check & test Python hardware bridge
+        run: |
+          set -euo pipefail
+          python3 -m py_compile backend/server.py
+          python3 -m venv /tmp/ci-venv
+          /tmp/ci-venv/bin/pip install --quiet -r backend/requirements.txt pytest httpx
+          /tmp/ci-venv/bin/pytest backend/tests
+
+      - name: Lint shell scripts with shellcheck
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
+          shellcheck build_macos_apps.sh setup_and_run.sh backend/bootstrap_runtime.sh
+
+  native-check:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        continue-on-error: true
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Check Tauri v2 Rust shell
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo check --manifest-path src-tauri/Cargo.toml
+
+      - name: Type-check Xcode Swift shell & validate plists
+        run: |
+          set -euo pipefail
+          xcrun swiftc -typecheck -framework Cocoa -framework WebKit xcode-macos/Sources/main.swift
+          plutil -lint xcode-macos/Info.plist xcode-macos/AppleDFUWorkbench.entitlements src-tauri/Entitlements.plist

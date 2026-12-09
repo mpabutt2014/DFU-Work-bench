@@ -4,7 +4,6 @@
   "description": "Least-privilege capabilities for AppleDFU Workbench main window",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "process:allow-restart"
+    "core:default"
   ]
 }

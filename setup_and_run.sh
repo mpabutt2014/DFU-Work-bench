@@ -21,17 +21,17 @@ FRONTEND_HOST="127.0.0.1"
 FRONTEND_PORT="5173"
 
 # ANSI formatting
-BOLD="\033[1m"
-CYAN="\033[0;36m"
-GREEN="\033[0;32m"
-YELLOW="\033[0;33m"
-RED="\033[0;31m"
-RESET="\033[0m"
+BOLD=$'\033[1m'
+CYAN=$'\033[0;36m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[0;33m'
+RED=$'\033[0;31m'
+RESET=$'\033[0m'
 
-log_info()  { printf "${CYAN}[INFO]${RESET}  %s\n" "$1"; }
-log_ok()    { printf "${GREEN}[OK]${RESET}    %s\n" "$1"; }
-log_warn()  { printf "${YELLOW}[WARN]${RESET}  %s\n" "$1"; }
-log_err()   { printf "${RED}[ERR]${RESET}   %s\n" "$1" >&2; }
+log_info()  { printf '%s[INFO]%s  %s\n' "${CYAN}" "${RESET}" "$1"; }
+log_ok()    { printf '%s[OK]%s    %s\n' "${GREEN}" "${RESET}" "$1"; }
+log_warn()  { printf '%s[WARN]%s  %s\n' "${YELLOW}" "${RESET}" "$1"; }
+log_err()   { printf '%s[ERR]%s   %s\n' "${RED}" "${RESET}" "$1" >&2; }
 
 cleanup() {
   echo ""
@@ -47,9 +47,9 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo ""
-printf "${BOLD}================================================================${RESET}\n"
-printf "${BOLD}  AppleDFU & Serial Workbench — Local macOS Setup & Launcher${RESET}\n"
-printf "${BOLD}================================================================${RESET}\n"
+printf '%s================================================================%s\n' "${BOLD}" "${RESET}"
+printf '%s  AppleDFU & Serial Workbench — Local macOS Setup & Launcher%s\n' "${BOLD}" "${RESET}"
+printf '%s================================================================%s\n' "${BOLD}" "${RESET}"
 echo ""
 
 OS_NAME="$(uname -s)"
@@ -107,6 +107,7 @@ if [[ "${OS_NAME}" == "Darwin" ]]; then
     "libusbmuxd"
     "libimobiledevice"
     "libirecovery"
+    "idevicerestore"
     "picocom"
     "automake"
     "autoconf"
@@ -248,18 +249,28 @@ log_ok "Frontend packages installed."
 # ------------------------------------------------------------------------------
 # 8. Launch FastAPI Hardware Bridge (:8765) & Vite UI (:5173)
 # ------------------------------------------------------------------------------
-# Stop any stale bridge or Vite dev server left running on ports 8765 / 5173
+# Stop only existing AppleDFU Workbench backend/Vite listeners on ports 8765 / 5173
 if command -v lsof >/dev/null 2>&1; then
   for PORT_TO_CLEAN in "${BACKEND_PORT}" "${FRONTEND_PORT}"; do
-    OLD_PIDS="$(lsof -ti "tcp:${PORT_TO_CLEAN}" 2>/dev/null || true)"
+    OLD_PIDS="$(lsof -ti "tcp:${PORT_TO_CLEAN}" -sTCP:LISTEN 2>/dev/null || true)"
     if [[ -n "${OLD_PIDS}" ]]; then
-      log_warn "Stopping stale process on port ${PORT_TO_CLEAN}..."
       while IFS= read -r pid; do
-        if [[ -n "${pid}" ]]; then
+        if [[ -z "${pid}" ]]; then
+          continue
+        fi
+        CMD_LINE="$(ps -p "${pid}" -o command= 2>/dev/null || true)"
+        if [[ "${PORT_TO_CLEAN}" == "${BACKEND_PORT}" ]] && [[ "${CMD_LINE}" == *"backend.server"* || "${CMD_LINE}" == *"backend/server.py"* || "${CMD_LINE}" == *"${ROOT_DIR}"* ]]; then
+          log_warn "Stopping stale workbench backend process (PID ${pid}) on port ${PORT_TO_CLEAN}..."
           kill "${pid}" 2>/dev/null || true
+          sleep 0.4
+        elif [[ "${PORT_TO_CLEAN}" == "${FRONTEND_PORT}" ]] && [[ "${CMD_LINE}" == *"vite"* || "${CMD_LINE}" == *"${ROOT_DIR}"* ]]; then
+          log_warn "Stopping stale workbench Vite process (PID ${pid}) on port ${PORT_TO_CLEAN}..."
+          kill "${pid}" 2>/dev/null || true
+          sleep 0.4
+        else
+          log_warn "Port ${PORT_TO_CLEAN} is in use by an unrelated process (PID ${pid}); leaving it untouched."
         fi
       done <<< "${OLD_PIDS}"
-      sleep 0.4
     fi
   done
 fi
@@ -278,7 +289,7 @@ BACKEND_PID=$!
 
 # Wait until FastAPI responds on /api/health
 BRIDGE_READY=0
-for i in $(seq 1 40); do
+for _ in $(seq 1 40); do
   if ! kill -0 "${BACKEND_PID}" 2>/dev/null; then
     break
   fi
@@ -304,7 +315,7 @@ log_info "Starting Vite Workbench UI on http://${FRONTEND_HOST}:${FRONTEND_PORT}
 ) &
 FRONTEND_PID=$!
 
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   if curl -fsS "http://${FRONTEND_HOST}:${FRONTEND_PORT}" >/dev/null 2>&1; then
     log_ok "Workbench UI is live at http://${FRONTEND_HOST}:${FRONTEND_PORT}"
     break
@@ -313,12 +324,12 @@ for i in $(seq 1 30); do
 done
 
 echo ""
-printf "${GREEN}${BOLD}AppleDFU & Serial Workbench is running!${RESET}\n"
-printf "  Workbench UI : http://${FRONTEND_HOST}:${FRONTEND_PORT}\n"
-printf "  Local Bridge : http://${BACKEND_HOST}:${BACKEND_PORT}\n"
-printf "  IPSW Cache   : ${IPSW_CACHE_DIR}\n"
-printf "  Device DB    : ${DEVICE_DB_DIR}/devices.json\n"
-printf "  Serial Logs  : ${SERIAL_LOGS_DIR}\n"
+printf '%s%sAppleDFU & Serial Workbench is running!%s\n' "${GREEN}" "${BOLD}" "${RESET}"
+printf '  Workbench UI : http://%s:%s\n' "${FRONTEND_HOST}" "${FRONTEND_PORT}"
+printf '  Local Bridge : http://%s:%s\n' "${BACKEND_HOST}" "${BACKEND_PORT}"
+printf '  IPSW Cache   : %s\n' "${IPSW_CACHE_DIR}"
+printf '  Device DB    : %s/devices.json\n' "${DEVICE_DB_DIR}"
+printf '  Serial Logs  : %s\n' "${SERIAL_LOGS_DIR}"
 echo "  Press Ctrl+C to stop both services cleanly."
 echo ""
 

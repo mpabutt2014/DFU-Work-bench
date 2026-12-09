@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
+  ArrowRight,
   CheckCircle2,
+  Download,
   Menu,
   Moon,
   RefreshCw,
+  Square,
   Sun,
   X,
 } from 'lucide-react';
@@ -26,16 +30,15 @@ import type {
   SerialBaudRate,
   SerialCaptureMode,
   SerialLogFrame,
+  SerialPortMeta,
   SystemIpswScanResponse,
   WorkbenchPage,
   WorkbenchTheme,
 } from './types';
 import {
-  PREVIEW_DEVICES,
-  PREVIEW_IPSW_STATUS,
-  PREVIEW_SERIAL_FRAMES,
-  PREVIEW_SYSTEM_SCAN,
+  createPreviewData,
   decodeDfuErrorLocally,
+  inferFirmwareKind,
 } from './data/dfuPorts';
 import { BridgeSetupOverlay } from './components/BridgeSetupOverlay';
 import { ActiveUsbTargetPage } from './components/ActiveUsbTargetPage';
@@ -78,12 +81,59 @@ const IS_DESKTOP_APP =
   typeof window !== 'undefined' &&
   ('__APPLEDFU_DESKTOP__' in window || '__TAURI_INTERNALS__' in window || '__TAURI__' in window);
 
+function getAuthToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = (window as unknown as { __APPLEDFU_AUTH_TOKEN__?: unknown }).__APPLEDFU_AUTH_TOKEN__;
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function buildWsUrl(path: string): string {
+  const token = getAuthToken();
+  if (!token) return `${WS_BASE}${path}`;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${WS_BASE}${path}${sep}token=${encodeURIComponent(token)}`;
+}
+
+function withAuthHeaders(headersInit?: HeadersInit): Headers {
+  const headers = new Headers(headersInit ?? undefined);
+  const token = getAuthToken();
+  if (token) {
+    headers.set('X-Workbench-Token', token);
+  }
+  return headers;
+}
+
+const VALID_PAGES: readonly WorkbenchPage[] = [
+  'active-target',
+  'info-puller',
+  'dfu-restore',
+  'ipsw-manager',
+  'serial-console',
+  'ecid-sessions',
+  'dfu-guide',
+];
+
+function parsePageFromHash(): WorkbenchPage {
+  if (typeof window === 'undefined') return 'active-target';
+  const raw = window.location.hash.replace(/^#\/?/, '').trim() as WorkbenchPage;
+  return VALID_PAGES.includes(raw) ? raw : 'active-target';
+}
+
 const MAX_SERIAL_FRAMES = 2500;
+const MAX_CONCURRENT_TOASTS = 3;
+const WS_BACKOFF_SCHEDULE_MS = [1500, 3000, 6000, 12000] as const;
 
 interface ToastMessage {
   id: string;
   tone: 'info' | 'success' | 'error';
   text: string;
+}
+
+function formatElapsed(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return mins > 0 ? `${mins}m ${String(rem).padStart(2, '0')}s` : `${rem}s`;
 }
 
 function getPreferredIpswForDevice(
@@ -101,16 +151,9 @@ function getPreferredIpswForDevice(
   }
 
   const reqKind = device.requiredFirmwareKind;
-  if (reqKind === 'ibridge' || reqKind === 'universal_mac') {
+  if (reqKind === 'ibridge' || reqKind === 'universal_mac' || reqKind === 'ios') {
     const strictMatch = status.files.find((f) => {
-      const low = f.filename.toLowerCase();
-      const k =
-        f.firmwareKind ??
-        (low.includes('ibridge')
-          ? 'ibridge'
-          : low.includes('universalmac')
-            ? 'universal_mac'
-            : 'other');
+      const k = f.firmwareKind ?? inferFirmwareKind(f.filename, f.identifier);
       return k === reqKind;
     });
     // NEVER silently fall back to an incompatible architecture's IPSW!
@@ -120,8 +163,32 @@ function getPreferredIpswForDevice(
   return status.matchingFiles[0]?.filename ?? '';
 }
 
+function isIpswCompatibleWithDevice(
+  filename: string,
+  status: IpswStatusResponse | null,
+  device: ConnectedDevice | null
+): boolean {
+  if (!status || !filename) return false;
+  const entry = status.files.find((f) => f.filename === filename);
+  if (!entry) return false;
+  const reqKind = device?.requiredFirmwareKind;
+  if (!reqKind || reqKind === 'other') return true;
+  const entryKind = entry.firmwareKind ?? inferFirmwareKind(entry.filename, entry.identifier);
+  if (entryKind === 'other') return true;
+  return entryKind === reqKind;
+}
+
+const EMPTY_INFO_PULL_STATE: InfoPullLiveState = {
+  pullId: null,
+  running: false,
+  stages: [],
+  logs: [],
+  report: null,
+  error: null,
+};
+
 export function App() {
-  const [activePage, setActivePage] = useState<WorkbenchPage>('active-target');
+  const [activePage, setActivePage] = useState<WorkbenchPage>(() => parsePageFromHash());
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [theme, setTheme] = useState<WorkbenchTheme>(() => {
     if (typeof window === 'undefined') return 'glass-light';
@@ -139,6 +206,28 @@ export function App() {
 
   const isDarkTheme = theme === 'dark' || theme === 'glass-dark';
   const isGlassTheme = theme === 'glass-light' || theme === 'glass-dark';
+
+  // Sync URL hash <-> activePage
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const expected = `#${activePage}`;
+    if (window.location.hash !== expected) {
+      try {
+        window.history.replaceState(null, '', expected);
+      } catch {
+        window.location.hash = expected;
+      }
+    }
+  }, [activePage]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onHashChange = () => {
+      setActivePage(parsePageFromHash());
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -190,35 +279,83 @@ export function App() {
   const [serialPort, setSerialPort] = useState<string | null>(null);
   const [serialBaudrate, setSerialBaudrate] = useState<SerialBaudRate>(115200);
   const [availablePorts, setAvailablePorts] = useState<string[]>([]);
+  const [portDetails, setPortDetails] = useState<SerialPortMeta[]>([]);
   const [activeLogFile, setActiveLogFile] = useState<string | null>(null);
   const [savedSerialLogs, setSavedSerialLogs] = useState<SavedSerialLogFile[]>([]);
 
-  const [infoPullState, setInfoPullState] = useState<InfoPullLiveState>({
-    pullId: null,
-    running: false,
-    stages: [],
-    logs: [],
-    report: null,
-    error: null,
-  });
+  const [infoPullState, setInfoPullState] = useState<InfoPullLiveState>(EMPTY_INFO_PULL_STATE);
   const infoPullTimersRef = useRef<number[]>([]);
+  const previewRestoreTimersRef = useRef<number[]>([]);
+  const infoPullInFlightRef = useRef(false);
+  const settledPullIdsRef = useRef<Set<string>>(new Set());
 
-  const [toast, setToast] = useState<ToastMessage | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
+  // Preserve manual IPSW selection per ECID across background ipswStatus refreshes
+  const manualIpswByEcidRef = useRef<Record<string, string>>({});
+
+  // Stacked toast queue (up to 3 concurrent; errors persist 12s)
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
   const autoScanTriggeredRef = useRef(false);
+
+  // Elapsed timer tick for persistent global job / download banner
+  const [elapsedNowMs, setElapsedNowMs] = useState(() => Date.now());
+  const downloadStartedAtRef = useRef<number | null>(null);
+
+  const clearPreviewRestoreTimers = useCallback(() => {
+    previewRestoreTimersRef.current.forEach((id) => window.clearTimeout(id));
+    previewRestoreTimersRef.current = [];
+  }, []);
+
+  const clearInfoPullTimers = useCallback(() => {
+    infoPullTimersRef.current.forEach((id) => window.clearTimeout(id));
+    infoPullTimersRef.current = [];
+  }, []);
 
   useEffect(() => {
     return () => {
-      infoPullTimersRef.current.forEach((id) => window.clearTimeout(id));
-      infoPullTimersRef.current = [];
+      clearInfoPullTimers();
+      clearPreviewRestoreTimers();
+      toastTimersRef.current.forEach((tid) => window.clearTimeout(tid));
+      toastTimersRef.current.clear();
     };
+  }, [clearInfoPullTimers, clearPreviewRestoreTimers]);
+
+  const dismissToast = useCallback((id: string) => {
+    const tid = toastTimersRef.current.get(id);
+    if (tid !== undefined) {
+      window.clearTimeout(tid);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
   const showToast = useCallback(
     (tone: ToastMessage['tone'], text: string) => {
-      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-      setToast({ id: String(Date.now()), tone, text });
-      toastTimerRef.current = window.setTimeout(() => setToast(null), 5000);
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const durationMs = tone === 'error' ? 12000 : 5000;
+
+      setToasts((prev) => {
+        const next = [...prev, { id, tone, text }];
+        if (next.length <= MAX_CONCURRENT_TOASTS) return next;
+        // Prefer evicting oldest non-error toast so critical failure verdicts remain visible
+        const evictIdx = next.findIndex((t) => t.tone !== 'error');
+        const removeIdx = evictIdx >= 0 ? evictIdx : 0;
+        const removed = next[removeIdx];
+        if (removed) {
+          const oldTimer = toastTimersRef.current.get(removed.id);
+          if (oldTimer !== undefined) {
+            window.clearTimeout(oldTimer);
+            toastTimersRef.current.delete(removed.id);
+          }
+        }
+        return next.filter((_, idx) => idx !== removeIdx);
+      });
+
+      const tid = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, durationMs);
+      toastTimersRef.current.set(id, tid);
     },
     []
   );
@@ -232,19 +369,76 @@ export function App() {
     return devices[0];
   }, [devices, selectedEcid]);
 
+  const effectiveFirmwareAuto = firmwareAuto ?? ipswStatus?.firmwareAuto ?? null;
+  const isJobRunning = activeJob?.status === 'running';
+  const isBgDownloading = effectiveFirmwareAuto?.phase === 'downloading';
+
+  useEffect(() => {
+    if (isBgDownloading) {
+      if (downloadStartedAtRef.current === null) {
+        downloadStartedAtRef.current = Date.now();
+      }
+    } else {
+      downloadStartedAtRef.current = null;
+    }
+  }, [isBgDownloading]);
+
+  useEffect(() => {
+    if (!isJobRunning && !isBgDownloading) return;
+    setElapsedNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setElapsedNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isJobRunning, isBgDownloading]);
+
+  const resetPreviewArtifacts = useCallback(() => {
+    clearInfoPullTimers();
+    clearPreviewRestoreTimers();
+    setSerialFrames([]);
+    setSerialActive(false);
+    setSerialPort(null);
+    setAvailablePorts([]);
+    setPortDetails([]);
+    setActiveLogFile(null);
+    setActiveJob(null);
+    setInfoPullState(EMPTY_INFO_PULL_STATE);
+    setDevices([]);
+    setSelectedEcid(null);
+    setDbRecords([]);
+    setIpswStatus(null);
+    setSystemScan(null);
+    setSelectedIpsw('');
+    manualIpswByEcidRef.current = {};
+  }, [clearInfoPullTimers, clearPreviewRestoreTimers]);
+
   // Enter Interactive Lab Preview Mode when user clicks it while local bridge is offline
   const enterPreviewMode = useCallback(() => {
+    clearInfoPullTimers();
+    clearPreviewRestoreTimers();
+    const preview = createPreviewData();
     setPreviewMode(true);
     setOverlayDismissed(true);
-    setDevices(PREVIEW_DEVICES);
-    setSelectedEcid(PREVIEW_DEVICES[0].ecid);
-    setIpswStatus(PREVIEW_IPSW_STATUS);
-    setSystemScan(PREVIEW_SYSTEM_SCAN);
-    setSelectedIpsw(PREVIEW_DEVICES[0].recommendedIpsw ?? '');
-    setSerialFrames(PREVIEW_SERIAL_FRAMES);
+    setDevices(preview.devices);
+    setSelectedEcid(preview.devices[0].ecid);
+    setIpswStatus(preview.ipswStatus);
+    setSystemScan(preview.systemScan);
+    setSelectedIpsw(preview.devices[0].recommendedIpsw ?? '');
+    manualIpswByEcidRef.current = {};
+    setSerialFrames(preview.serialFrames);
     setAvailablePorts(['/dev/cu.debug-console (Lab Preview)']);
+    setPortDetails([
+      {
+        path: '/dev/cu.debug-console (Lab Preview)',
+        description: 'Apple USB-C 1.2V UART Debug Console (Simulated)',
+        manufacturer: 'Apple Inc.',
+        vid: '0x05ac',
+        pid: '0x1227',
+        isAppleDebug: true,
+      },
+    ]);
     setDbRecords(
-      PREVIEW_DEVICES.map((d) => ({
+      preview.devices.map((d) => ({
         ecid: d.ecid,
         ecidDecimal: d.ecidDecimal,
         serialNumber: d.serialNumber,
@@ -269,7 +463,7 @@ export function App() {
       'info',
       'Interactive Lab Preview active. Start ./setup_and_run.sh on macOS to connect live USB hardware.'
     );
-  }, [showToast]);
+  }, [clearInfoPullTimers, clearPreviewRestoreTimers, showToast]);
 
   const safeBridgeFetch = useCallback(
     async (
@@ -287,7 +481,8 @@ export function App() {
         return null;
       }
       try {
-        return await fetch(`${API_BASE}${path}`, init);
+        const headers = withAuthHeaders(init?.headers);
+        return await fetch(`${API_BASE}${path}`, { ...init, headers });
       } catch {
         setBridgeOnline(false);
         setLastBridgeError('Local bridge unreachable (Failed to fetch)');
@@ -303,6 +498,19 @@ export function App() {
     [bridgeOnline, showToast]
   );
 
+  const handleSelectIpsw = useCallback(
+    (filename: string) => {
+      setSelectedIpsw(filename);
+      const key = activeDevice?.ecid ?? '__global__';
+      if (filename) {
+        manualIpswByEcidRef.current[key] = filename;
+      } else {
+        delete manualIpswByEcidRef.current[key];
+      }
+    },
+    [activeDevice?.ecid]
+  );
+
   const fetchDevices = useCallback(async () => {
     if (previewMode && !bridgeOnline) return;
     const res = await safeBridgeFetch('/api/devices', undefined, {
@@ -311,11 +519,16 @@ export function App() {
     });
     if (!res || !res.ok) return;
     const data = (await res.json()) as { devices: ConnectedDevice[] };
-    setDevices(data.devices ?? []);
-    if (data.devices?.length && !selectedEcid) {
-      setSelectedEcid(data.devices[0].ecid);
+    const list = data.devices ?? [];
+    setDevices(list);
+    if (list.length === 0) {
+      setSelectedEcid(null);
+    } else {
+      setSelectedEcid((prev) =>
+        prev && list.some((d) => d.ecid === prev) ? prev : list[0].ecid
+      );
     }
-  }, [selectedEcid, previewMode, bridgeOnline, safeBridgeFetch]);
+  }, [previewMode, bridgeOnline, safeBridgeFetch]);
 
   const fetchDbRecords = useCallback(async () => {
     if (previewMode && !bridgeOnline) return;
@@ -326,11 +539,7 @@ export function App() {
   }, [previewMode, bridgeOnline, safeBridgeFetch]);
 
   const fetchIpswStatus = useCallback(
-    async (
-      identifier?: string,
-      checkOnline = false,
-      firmwareKind?: string
-    ) => {
+    async (identifier?: string, checkOnline = false, firmwareKind?: string) => {
       if (previewMode && !bridgeOnline) return;
       const params = new URLSearchParams();
       if (identifier && identifier !== 'Unknown') params.set('identifier', identifier);
@@ -349,19 +558,15 @@ export function App() {
         setFirmwareAuto(data.firmwareAuto);
       }
       setSelectedIpsw((prev) => {
-        if (prev && data.files.some((f) => f.filename === prev)) {
-          const preferred = getPreferredIpswForDevice(data, activeDevice);
-          if (activeDevice?.requiredFirmwareKind) {
-            const prevFile = data.files.find((f) => f.filename === prev);
-            const prevKind = prevFile?.firmwareKind;
-            if (
-              prevKind &&
-              (prevKind === 'ibridge' || prevKind === 'universal_mac') &&
-              prevKind !== activeDevice.requiredFirmwareKind
-            ) {
-              return preferred;
-            }
-          }
+        const key = activeDevice?.ecid ?? '__global__';
+        const manualPick = manualIpswByEcidRef.current[key];
+        if (manualPick && isIpswCompatibleWithDevice(manualPick, data, activeDevice)) {
+          return manualPick;
+        }
+        if (manualPick && !data.files.some((f) => f.filename === manualPick)) {
+          delete manualIpswByEcidRef.current[key];
+        }
+        if (prev && isIpswCompatibleWithDevice(prev, data, activeDevice)) {
           return prev;
         }
         return getPreferredIpswForDevice(data, activeDevice);
@@ -397,11 +602,13 @@ export function App() {
     if (portsRes?.ok) {
       const pData = (await portsRes.json()) as {
         ports: string[];
+        portDetails?: SerialPortMeta[];
         active: boolean;
         activePort: string | null;
         activeLogFile: string | null;
       };
       setAvailablePorts(pData.ports ?? []);
+      setPortDetails(Array.isArray(pData.portDetails) ? pData.portDetails : []);
       setSerialActive(Boolean(pData.active));
       setSerialPort(pData.activePort ?? null);
       setActiveLogFile(pData.activeLogFile ?? null);
@@ -412,15 +619,24 @@ export function App() {
     }
   }, [previewMode, bridgeOnline, safeBridgeFetch]);
 
+  const previewModeRef = useRef(previewMode);
+  previewModeRef.current = previewMode;
+
   const probeBridge = useCallback(async () => {
     setIsProbing(true);
     try {
       const controller = new AbortController();
       const timeout = window.setTimeout(() => controller.abort(), 3000);
-      const res = await fetch(`${API_BASE}/api/health`, { signal: controller.signal });
+      const res = await fetch(`${API_BASE}/api/health`, {
+        signal: controller.signal,
+        headers: withAuthHeaders(),
+      });
       window.clearTimeout(timeout);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as BridgeHealth;
+      if (previewModeRef.current) {
+        resetPreviewArtifacts();
+      }
       setHealth(data);
       setBridgeOnline(true);
       setPreviewMode(false);
@@ -436,28 +652,28 @@ export function App() {
     } finally {
       setIsProbing(false);
     }
-  }, []);
+  }, [resetPreviewArtifacts]);
 
-  // Initial bridge probe & periodic reconnect check
+  // Initial bridge probe & periodic reconnect check (paused while intentionally in Preview Mode)
   useEffect(() => {
     void probeBridge();
   }, [probeBridge]);
 
   useEffect(() => {
-    if (bridgeOnline) return;
+    if (bridgeOnline || previewMode) return;
     const interval = window.setInterval(() => {
       void probeBridge();
     }, IS_DESKTOP_APP ? 1200 : 6000);
     return () => window.clearInterval(interval);
-  }, [bridgeOnline, probeBridge]);
+  }, [bridgeOnline, previewMode, probeBridge]);
 
   const fetchPermissions = useCallback(
     async (autoGateIfNeeded = false) => {
       if (!bridgeOnline) return;
       setPermChecking(true);
       try {
-        const res = await fetch(`${API_BASE}/api/permissions/diagnose`);
-        if (!res.ok) return;
+        const res = await safeBridgeFetch('/api/permissions/diagnose', undefined, { silent: true });
+        if (!res || !res.ok) return;
         const data = (await res.json()) as PermissionDiagnosticReport;
         setPermReport(data);
         setPermError(null);
@@ -471,7 +687,7 @@ export function App() {
         setPermChecking(false);
       }
     },
-    [bridgeOnline]
+    [bridgeOnline, safeBridgeFetch]
   );
 
   const handleGrantAllPermissions = useCallback(async () => {
@@ -479,9 +695,15 @@ export function App() {
     setPermError(null);
     setPermGrantLogs(['Starting one-time consolidated macOS permission setup...']);
     try {
-      const res = await fetch(`${API_BASE}/api/permissions/grant-all`, {
-        method: 'POST',
-      });
+      const res = await safeBridgeFetch(
+        '/api/permissions/grant-all',
+        { method: 'POST' },
+        { silent: true, actionLabel: 'Grant permissions' }
+      );
+      if (!res) {
+        setPermError('Local macOS bridge is unreachable.');
+        return;
+      }
       const data = (await res.json()) as {
         ok?: boolean;
         error?: string;
@@ -512,21 +734,21 @@ export function App() {
     } finally {
       setPermGranting(false);
     }
-  }, [probeBridge, showToast]);
+  }, [probeBridge, safeBridgeFetch, showToast]);
 
   const handleOpenPermissionSettings = useCallback(
     async (pane: 'full_disk_access' | 'usb_accessories' | 'privacy_root') => {
-      try {
-        await fetch(`${API_BASE}/api/permissions/open-settings`, {
+      await safeBridgeFetch(
+        '/api/permissions/open-settings',
+        {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ pane }),
-        });
-      } catch {
-        // Ignore
-      }
+        },
+        { silent: true }
+      );
     },
-    []
+    [safeBridgeFetch]
   );
 
   // Initial live data load once bridge connects
@@ -546,18 +768,24 @@ export function App() {
       void (async () => {
         setIsScanningSystem(true);
         try {
-          const scanRes = await fetch(`${API_BASE}/api/ipsw/system-scan?deep=true`);
-          if (scanRes.ok) {
+          const scanRes = await safeBridgeFetch('/api/ipsw/system-scan?deep=true', undefined, {
+            silent: true,
+          });
+          if (scanRes?.ok) {
             const scanData = (await scanRes.json()) as SystemIpswScanResponse;
             setSystemScan(scanData);
             const uncached = scanData.discovered.filter((d) => !d.alreadyInCache);
             if (uncached.length > 0 && scanData.settings?.autoPullSystemIpsw !== false) {
-              const pullRes = await fetch(`${API_BASE}/api/ipsw/pull-system`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ mode: 'link', deepMacScan: true }),
-              });
-              if (pullRes.ok) {
+              const pullRes = await safeBridgeFetch(
+                '/api/ipsw/pull-system',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ mode: 'link', deepMacScan: true }),
+                },
+                { silent: true }
+              );
+              if (pullRes?.ok) {
                 const pullData = (await pullRes.json()) as {
                   pulledCount: number;
                   scan: SystemIpswScanResponse;
@@ -580,11 +808,25 @@ export function App() {
         }
       })();
     }
-  }, [bridgeOnline, fetchDevices, fetchDbRecords, fetchIpswStatus, fetchSerialPortsAndLogs, showToast]);
+  }, [
+    bridgeOnline,
+    fetchDevices,
+    fetchDbRecords,
+    fetchIpswStatus,
+    fetchPermissions,
+    fetchSerialPortsAndLogs,
+    safeBridgeFetch,
+    showToast,
+  ]);
 
-  // Auto-select compatible IPSW whenever activeDevice switches (e.g. M1 <-> T2)
+  // Auto-select compatible IPSW whenever activeDevice switches (preserving user manual choice per ECID)
   useEffect(() => {
     if (!activeDevice) return;
+    const manualPick = manualIpswByEcidRef.current[activeDevice.ecid];
+    if (manualPick && isIpswCompatibleWithDevice(manualPick, ipswStatus, activeDevice)) {
+      setSelectedIpsw(manualPick);
+      return;
+    }
     const preferred = getPreferredIpswForDevice(ipswStatus, activeDevice);
     setSelectedIpsw(preferred);
   }, [activeDevice?.ecid, activeDevice?.recommendedIpsw, activeDevice?.requiredFirmwareKind, ipswStatus]);
@@ -607,29 +849,74 @@ export function App() {
     fetchIpswStatus,
   ]);
 
+  // Latest refs for stable WebSocket lifecycle (prevents reconnect storms on device/callback changes)
+  const activeDeviceRef = useRef(activeDevice);
+  activeDeviceRef.current = activeDevice;
+  const selectedEcidRef = useRef(selectedEcid);
+  selectedEcidRef.current = selectedEcid;
+  const fetchDevicesRef = useRef(fetchDevices);
+  fetchDevicesRef.current = fetchDevices;
+  const fetchDbRecordsRef = useRef(fetchDbRecords);
+  fetchDbRecordsRef.current = fetchDbRecords;
+  const fetchIpswStatusRef = useRef(fetchIpswStatus);
+  fetchIpswStatusRef.current = fetchIpswStatus;
+  const probeBridgeRef = useRef(probeBridge);
+  probeBridgeRef.current = probeBridge;
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+
   // WebSocket Subscriptions (Telemetry, Job Logs, Serial Stream)
+  // Depends ONLY on [bridgeOnline] with per-socket exponential backoff reconnect (1.5s -> 3s -> 6s -> 12s).
   useEffect(() => {
     if (!bridgeOnline) return;
     let alive = true;
-    const sockets: WebSocket[] = [];
+    const activeSockets = new Set<WebSocket>();
+    const reconnectTimers = new Set<number>();
 
     const openSocket = (path: string, onMessage: (data: Record<string, unknown>) => void) => {
-      const ws = new WebSocket(`${WS_BASE}${path}`);
-      sockets.push(ws);
-      ws.onmessage = (event) => {
-        try {
-          onMessage(JSON.parse(event.data as string) as Record<string, unknown>);
-        } catch {
-          // ignore malformed frame
-        }
+      let attempt = 0;
+
+      const connect = () => {
+        if (!alive) return;
+        const ws = new WebSocket(buildWsUrl(path));
+        activeSockets.add(ws);
+
+        ws.onopen = () => {
+          attempt = 0;
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            onMessage(JSON.parse(event.data as string) as Record<string, unknown>);
+          } catch {
+            // ignore malformed frame
+          }
+        };
+
+        ws.onerror = () => {
+          // onclose handles reconnect backoff cleanly
+        };
+
+        ws.onclose = () => {
+          activeSockets.delete(ws);
+          if (!alive) return;
+          const delayMs =
+            WS_BACKOFF_SCHEDULE_MS[Math.min(attempt, WS_BACKOFF_SCHEDULE_MS.length - 1)];
+          attempt += 1;
+          const tid = window.setTimeout(() => {
+            reconnectTimers.delete(tid);
+            if (!alive) return;
+            // Re-probe bridge health on higher backoff tiers in case daemon went down
+            if (attempt >= 2) {
+              void probeBridgeRef.current();
+            }
+            connect();
+          }, delayMs);
+          reconnectTimers.add(tid);
+        };
       };
-      ws.onclose = () => {
-        if (alive) {
-          window.setTimeout(() => {
-            if (alive) void probeBridge();
-          }, 2500);
-        }
-      };
+
+      connect();
     };
 
     openSocket('/ws/telemetry', (msg) => {
@@ -637,7 +924,11 @@ export function App() {
         const fa = msg.firmwareAuto as FirmwareAutoState;
         setFirmwareAuto(fa);
         if (fa.phase === 'ready' && fa.selectedFilename) {
-          void fetchIpswStatus(fa.targetIdentifier ?? undefined, false, fa.firmwareKind ?? undefined);
+          void fetchIpswStatusRef.current(
+            fa.targetIdentifier ?? undefined,
+            false,
+            fa.firmwareKind ?? undefined
+          );
         }
         return;
       }
@@ -650,7 +941,9 @@ export function App() {
         if (typeof msg.serialActive === 'boolean') setSerialActive(msg.serialActive);
         if ('serialPort' in msg) setSerialPort((msg.serialPort as string | null) ?? null);
         if ('serialLogFile' in msg) setActiveLogFile((msg.serialLogFile as string | null) ?? null);
-        if (list.length > 0) {
+        if (list.length === 0) {
+          setSelectedEcid(null);
+        } else {
           setSelectedEcid((prev) =>
             prev && list.some((d) => d.ecid === prev) ? prev : list[0].ecid
           );
@@ -665,6 +958,7 @@ export function App() {
       ecid?: string;
       mode?: RestoreJobState['mode'];
       stage?: string;
+      stageKey?: RestoreJobState['stageKey'];
       progressPercent?: number;
       toolUsed?: string;
       status: RestoreJobState['status'];
@@ -672,6 +966,7 @@ export function App() {
       attemptLogFile?: string;
       failureReason?: string;
       diagnosis?: DfuErrorDiagnosis | null;
+      startedAt?: string | null;
       updatedAt: string;
       lines: string[];
     } | null = null;
@@ -681,7 +976,7 @@ export function App() {
       jobFlushTimer = null;
       const batch = pendingJobUpdate;
       pendingJobUpdate = null;
-      if (!batch || !alive) return;
+      if (!batch) return;
 
       setActiveJob((prev) => {
         const sameJob = Boolean(prev && prev.jobId === batch.jobId);
@@ -694,14 +989,22 @@ export function App() {
           ecid: batch.ecid ?? prev?.ecid ?? '',
           mode: batch.mode ?? prev?.mode ?? 'revive',
           stage: batch.stage ?? prev?.stage ?? 'Running',
+          stageKey:
+            batch.stageKey !== undefined
+              ? batch.stageKey
+              : sameJob
+                ? (prev?.stageKey ?? null)
+                : null,
           progressPercent: safePct,
           toolUsed: batch.toolUsed ?? prev?.toolUsed ?? 'cfgutil',
           status: batch.status,
-          verdict: batch.verdict ?? (sameJob ? prev?.verdict ?? null : null),
-          attemptLogFile: batch.attemptLogFile ?? (sameJob ? prev?.attemptLogFile ?? null : null),
-          failureReason: batch.failureReason ?? (sameJob ? prev?.failureReason ?? null : null),
-          diagnosis: batch.diagnosis !== undefined ? batch.diagnosis : sameJob ? prev?.diagnosis ?? null : null,
+          verdict: batch.verdict ?? (sameJob ? (prev?.verdict ?? null) : null),
+          attemptLogFile: batch.attemptLogFile ?? (sameJob ? (prev?.attemptLogFile ?? null) : null),
+          failureReason: batch.failureReason ?? (sameJob ? (prev?.failureReason ?? null) : null),
+          diagnosis:
+            batch.diagnosis !== undefined ? batch.diagnosis : sameJob ? (prev?.diagnosis ?? null) : null,
           logs: mergedLogs,
+          startedAt: batch.startedAt ?? (sameJob ? (prev?.startedAt ?? batch.updatedAt) : batch.updatedAt),
           updatedAt: batch.updatedAt,
         };
       });
@@ -712,7 +1015,7 @@ export function App() {
 
     const flushPendingSerial = () => {
       serialFlushTimer = null;
-      if (!alive || pendingSerialBatch.length === 0) return;
+      if (pendingSerialBatch.length === 0) return;
       const batch = pendingSerialBatch;
       pendingSerialBatch = [];
       setSerialFrames((prev) => {
@@ -724,6 +1027,10 @@ export function App() {
     openSocket('/ws/logs', (msg) => {
       if (msg.type === 'info_pull_progress') {
         const pullId = String(msg.pullId ?? '');
+        // Guard against stale trailing WS progress frames arriving after HTTP POST /api/device/pull-info settled
+        if (!infoPullInFlightRef.current || (pullId && settledPullIdsRef.current.has(pullId))) {
+          return;
+        }
         const line = String(msg.message ?? '');
         const stages = Array.isArray(msg.stages) ? (msg.stages as InfoPullStageResult[]) : undefined;
         setInfoPullState((prev) => {
@@ -742,11 +1049,13 @@ export function App() {
       if (msg.type === 'job_snapshot' && msg.job && typeof msg.job === 'object') {
         const rawJob = msg.job as Partial<RestoreJobState>;
         const rawPct = Number(rawJob.progressPercent ?? 0);
+        const nowIso = new Date().toISOString();
         setActiveJob({
           jobId: String(rawJob.jobId ?? 'job'),
           ecid: String(rawJob.ecid ?? ''),
           mode: (rawJob.mode as RestoreJobState['mode']) ?? 'revive',
           stage: String(rawJob.stage ?? 'Running'),
+          stageKey: (rawJob.stageKey as RestoreJobState['stageKey']) ?? null,
           progressPercent: Number.isFinite(rawPct) ? Math.min(100, Math.max(0, Math.round(rawPct))) : 0,
           toolUsed: String(rawJob.toolUsed ?? 'cfgutil'),
           status: (rawJob.status as RestoreJobState['status']) ?? 'running',
@@ -755,7 +1064,8 @@ export function App() {
           failureReason: rawJob.failureReason ?? null,
           diagnosis: rawJob.diagnosis ?? null,
           logs: Array.isArray(rawJob.logs) ? rawJob.logs.map((l) => String(l)).slice(-300) : [],
-          updatedAt: new Date().toISOString(),
+          startedAt: rawJob.startedAt ?? nowIso,
+          updatedAt: rawJob.updatedAt ?? nowIso,
         });
         return;
       }
@@ -765,6 +1075,11 @@ export function App() {
         const status = (msg.status as RestoreJobState['status']) ?? 'running';
         const line = `[${ts}] ${String(msg.message ?? '')}`;
         const verdict = (msg.verdict as RestoreJobState['verdict']) ?? undefined;
+        const stageKey =
+          typeof msg.stageKey === 'string'
+            ? (msg.stageKey as RestoreJobState['stageKey'])
+            : undefined;
+        const startedAt = typeof msg.startedAt === 'string' ? msg.startedAt : undefined;
         const attemptLogFile =
           typeof msg.attemptLogFile === 'string' ? msg.attemptLogFile : undefined;
         const failureReason =
@@ -777,6 +1092,7 @@ export function App() {
             ecid: msg.ecid ? String(msg.ecid) : undefined,
             mode: (msg.mode as RestoreJobState['mode']) ?? undefined,
             stage: msg.stage ? String(msg.stage) : undefined,
+            stageKey,
             progressPercent: msg.progressPercent !== undefined ? Number(msg.progressPercent) : undefined,
             toolUsed: msg.toolUsed ? String(msg.toolUsed) : undefined,
             status,
@@ -784,6 +1100,7 @@ export function App() {
             attemptLogFile,
             failureReason,
             diagnosis,
+            startedAt,
             updatedAt: ts,
             lines: [line],
           };
@@ -791,6 +1108,8 @@ export function App() {
           if (msg.ecid) pendingJobUpdate.ecid = String(msg.ecid);
           if (msg.mode) pendingJobUpdate.mode = msg.mode as RestoreJobState['mode'];
           if (msg.stage) pendingJobUpdate.stage = String(msg.stage);
+          if (stageKey !== undefined) pendingJobUpdate.stageKey = stageKey;
+          if (startedAt !== undefined) pendingJobUpdate.startedAt = startedAt;
           if (msg.progressPercent !== undefined) pendingJobUpdate.progressPercent = Number(msg.progressPercent);
           if (msg.toolUsed) pendingJobUpdate.toolUsed = String(msg.toolUsed);
           pendingJobUpdate.status = status;
@@ -810,13 +1129,19 @@ export function App() {
             window.clearTimeout(jobFlushTimer);
           }
           flushPendingJobUpdate();
-          void fetchDbRecords();
-          void fetchDevices();
-          void fetchIpswStatus(undefined, false);
+          void fetchDbRecordsRef.current();
+          void fetchDevicesRef.current();
+          void fetchIpswStatusRef.current(undefined, false);
           if (verdict === 'passed') {
-            showToast('success', `VERDICT: PASSED — ${String(msg.message ?? 'Operation succeeded.')}`);
+            showToastRef.current(
+              'success',
+              `VERDICT: PASSED — ${String(msg.message ?? 'Operation succeeded.')}`
+            );
           } else if (verdict === 'failed') {
-            showToast('error', `VERDICT: FAILED — ${failureReason || String(msg.message ?? 'Operation failed.')}`);
+            showToastRef.current(
+              'error',
+              `VERDICT: FAILED — ${failureReason || String(msg.message ?? 'Operation failed.')}`
+            );
           }
         } else if (jobFlushTimer === null) {
           jobFlushTimer = window.setTimeout(flushPendingJobUpdate, 100);
@@ -847,12 +1172,23 @@ export function App() {
     });
 
     return () => {
+      if (jobFlushTimer !== null) {
+        window.clearTimeout(jobFlushTimer);
+        jobFlushTimer = null;
+      }
+      if (serialFlushTimer !== null) {
+        window.clearTimeout(serialFlushTimer);
+        serialFlushTimer = null;
+      }
+      flushPendingJobUpdate();
+      flushPendingSerial();
       alive = false;
-      if (jobFlushTimer !== null) window.clearTimeout(jobFlushTimer);
-      if (serialFlushTimer !== null) window.clearTimeout(serialFlushTimer);
-      sockets.forEach((s) => s.close());
+      reconnectTimers.forEach((tid) => window.clearTimeout(tid));
+      reconnectTimers.clear();
+      activeSockets.forEach((s) => s.close());
+      activeSockets.clear();
     };
-  }, [bridgeOnline, probeBridge, fetchDbRecords, fetchDevices, fetchIpswStatus, showToast]);
+  }, [bridgeOnline]);
 
   // Action Handlers
   const handleSaveSerial = async (ecid: string, serialNumber: string) => {
@@ -872,12 +1208,12 @@ export function App() {
               report: {
                 ...prev.report,
                 serialNumber,
-                serialSource: 'cached',
+                serialSource: 'manual',
               },
             }
           : prev
       );
-      showToast('success', `Serial ${serialNumber} cached (Lab Preview).`);
+      showToast('success', `Serial ${serialNumber} saved manually (Lab Preview).`);
       return;
     }
     const res = await safeBridgeFetch(
@@ -901,7 +1237,7 @@ export function App() {
             report: {
               ...prev.report,
               serialNumber,
-              serialSource: 'cached',
+              serialSource: 'manual',
             },
           }
         : prev
@@ -914,9 +1250,9 @@ export function App() {
     ecid?: string;
     probes: Record<InfoPullProbeKey, boolean>;
     serialPort?: string;
+    allowActiveSerialTx?: boolean;
   }) => {
-    infoPullTimersRef.current.forEach((id) => window.clearTimeout(id));
-    infoPullTimersRef.current = [];
+    clearInfoPullTimers();
 
     const initialStages: InfoPullStageResult[] = [
       {
@@ -959,7 +1295,9 @@ export function App() {
 
     if (previewMode && !bridgeOnline) {
       const target =
-        devices.find((d) => options.ecid && d.ecid === options.ecid) ?? activeDevice ?? PREVIEW_DEVICES[0];
+        devices.find((d) => options.ecid && d.ecid === options.ecid) ??
+        activeDevice ??
+        createPreviewData().devices[0];
       const pullId = `preview-${Date.now().toString(36).slice(-6)}`;
       const startedAt = new Date().toISOString();
       const isT2 = target.requiredFirmwareKind === 'ibridge' || target.architecture === 'ibridge_t2';
@@ -1200,6 +1538,7 @@ export function App() {
     }
 
     // Live local macOS bridge execution
+    infoPullInFlightRef.current = true;
     setInfoPullState((prev) => ({
       pullId: null,
       running: true,
@@ -1209,55 +1548,70 @@ export function App() {
       error: null,
     }));
 
-    const res = await safeBridgeFetch(
-      '/api/device/pull-info',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ecid: options.ecid || null,
-          probes: options.probes,
-          serialPort: options.serialPort || null,
-        }),
-      },
-      { actionLabel: 'Pull Device Info' }
-    );
-
-    if (!res) {
-      setInfoPullState((prev) => ({
-        ...prev,
-        running: false,
-        error: 'Local macOS bridge is unreachable. Launch ./setup_and_run.sh or enter Interactive Lab Preview.',
-      }));
-      return;
-    }
-
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { detail?: string };
-      const msg = err.detail ?? `Hardware Info Pull failed (HTTP ${res.status}).`;
-      setInfoPullState((prev) => ({ ...prev, running: false, error: msg }));
-      showToast('error', msg);
-      return;
-    }
-
-    const report = (await res.json()) as DeviceInfoPullReport;
-    setInfoPullState({
-      pullId: report.pullId,
-      running: false,
-      stages: report.stages ?? [],
-      logs: report.logs ?? [],
-      report,
-      error: null,
-    });
-
-    if (report.detected) {
-      showToast(
-        'success',
-        `Pulled ${report.modelName} (${report.ecid})${report.serialNumber ? ` · SN ${report.serialNumber}` : ''}.`
+    try {
+      const res = await safeBridgeFetch(
+        '/api/device/pull-info',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ecid: options.ecid || null,
+            probes: options.probes,
+            serialPort: options.serialPort || null,
+            allowActiveSerialTx: Boolean(options.allowActiveSerialTx),
+          }),
+        },
+        { actionLabel: 'Pull Device Info' }
       );
-      await Promise.all([fetchDevices(), fetchDbRecords()]);
-    } else {
-      showToast('info', 'Diagnostic pull finished — no Apple device detected on USB-C.');
+
+      if (!res) {
+        infoPullInFlightRef.current = false;
+        setInfoPullState((prev) => ({
+          ...prev,
+          running: false,
+          error: 'Local macOS bridge is unreachable. Launch ./setup_and_run.sh or enter Interactive Lab Preview.',
+        }));
+        return;
+      }
+
+      if (!res.ok) {
+        infoPullInFlightRef.current = false;
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        const msg = err.detail ?? `Hardware Info Pull failed (HTTP ${res.status}).`;
+        setInfoPullState((prev) => ({ ...prev, running: false, error: msg }));
+        showToast('error', msg);
+        return;
+      }
+
+      const report = (await res.json()) as DeviceInfoPullReport;
+      infoPullInFlightRef.current = false;
+      if (report.pullId) {
+        settledPullIdsRef.current.add(report.pullId);
+        if (settledPullIdsRef.current.size > 50) {
+          const oldest = settledPullIdsRef.current.values().next().value;
+          if (oldest) settledPullIdsRef.current.delete(oldest);
+        }
+      }
+      setInfoPullState({
+        pullId: report.pullId,
+        running: false,
+        stages: report.stages ?? [],
+        logs: report.logs ?? [],
+        report,
+        error: null,
+      });
+
+      if (report.detected) {
+        showToast(
+          'success',
+          `Pulled ${report.modelName} (${report.ecid})${report.serialNumber ? ` · SN ${report.serialNumber}` : ''}.`
+        );
+        await Promise.all([fetchDevices(), fetchDbRecords()]);
+      } else {
+        showToast('info', 'Diagnostic pull finished — no Apple device detected on USB-C.');
+      }
+    } finally {
+      infoPullInFlightRef.current = false;
     }
   };
 
@@ -1269,6 +1623,9 @@ export function App() {
     if (previewMode && !bridgeOnline) {
       setDevices((prev) =>
         prev.map((d) => (d.ecid === ecid ? { ...d, repairNotes } : d))
+      );
+      setDbRecords((prev) =>
+        prev.map((r) => (r.ecid === ecid ? { ...r, repairNotes } : r))
       );
       showToast('success', 'Repair notes saved (Lab Preview).');
       return;
@@ -1336,7 +1693,8 @@ export function App() {
 
   const handleTriggerDfu = async () => {
     if (previewMode && !bridgeOnline) {
-      const target = activeDevice ?? PREVIEW_DEVICES[0];
+      const target = activeDevice ?? createPreviewData().devices[0];
+      const nowIso = new Date().toISOString();
       setDevices((prev) =>
         prev.map((d) => (d.ecid === target.ecid ? { ...d, mode: 'DFU' } : d))
       );
@@ -1350,11 +1708,12 @@ export function App() {
         status: 'completed',
         verdict: 'passed',
         logs: [
-          `[${new Date().toISOString()}] [macvdmtool] Sent USB-PD VDM 'dfu' packet via AppleHPM`,
-          `[${new Date().toISOString()}] [irecovery] Target ${target.ecid} enumerated at USB 05AC:1227 (SecureROM DFU)`,
-          `[${new Date().toISOString()}] VERDICT: PASSED — Target confirmed in DFU Mode.`,
+          `[${nowIso}] [macvdmtool] Sent USB-PD VDM 'dfu' packet via AppleHPM`,
+          `[${nowIso}] [irecovery] Target ${target.ecid} enumerated at USB 05AC:1227 (SecureROM DFU)`,
+          `[${nowIso}] VERDICT: PASSED — Target confirmed in DFU Mode.`,
         ],
-        updatedAt: new Date().toISOString(),
+        startedAt: nowIso,
+        updatedAt: nowIso,
       });
       showToast('success', `DFU Mode triggered for ${target.modelName} (Lab Preview).`);
       return;
@@ -1388,7 +1747,10 @@ export function App() {
       setFirmwareAuto(data.firmwareAuto);
     }
     if (data.detectedDevice?.recommendedIpsw) {
-      setSelectedIpsw(data.detectedDevice.recommendedIpsw);
+      const targetKey = data.detectedDevice.ecid;
+      if (!manualIpswByEcidRef.current[targetKey]) {
+        setSelectedIpsw(data.detectedDevice.recommendedIpsw);
+      }
     }
     if (data.verdict === 'failed') {
       showToast('error', data.failureReason ?? 'DFU Mode verification failed.');
@@ -1414,7 +1776,8 @@ export function App() {
 
   const handleRestartDevice = async () => {
     if (previewMode && !bridgeOnline) {
-      const target = activeDevice ?? PREVIEW_DEVICES[0];
+      const target = activeDevice ?? createPreviewData().devices[0];
+      const nowIso = new Date().toISOString();
       setDevices((prev) =>
         prev.map((d) => (d.ecid === target.ecid ? { ...d, mode: 'Normal' } : d))
       );
@@ -1428,10 +1791,11 @@ export function App() {
         status: 'completed',
         verdict: 'passed',
         logs: [
-          `[${new Date().toISOString()}] [macvdmtool] Sent USB-PD reset command to ${target.ecid}`,
-          `[${new Date().toISOString()}] [usb-enum] Target Mac restarted cleanly into Normal boot mode.`,
+          `[${nowIso}] [macvdmtool] Sent USB-PD reset command to ${target.ecid}`,
+          `[${nowIso}] [usb-enum] Target Mac restarted cleanly into Normal boot mode.`,
         ],
-        updatedAt: new Date().toISOString(),
+        startedAt: nowIso,
+        updatedAt: nowIso,
       });
       showToast('success', `Restart command sent to ${target.modelName} (Lab Preview).`);
       return;
@@ -1460,7 +1824,8 @@ export function App() {
 
   const handleEnterRecovery = async () => {
     if (previewMode && !bridgeOnline) {
-      const target = activeDevice ?? PREVIEW_DEVICES[0];
+      const target = activeDevice ?? createPreviewData().devices[0];
+      const nowIso = new Date().toISOString();
       setDevices((prev) =>
         prev.map((d) => (d.ecid === target.ecid ? { ...d, mode: 'Recovery' } : d))
       );
@@ -1474,10 +1839,11 @@ export function App() {
         status: 'completed',
         verdict: 'passed',
         logs: [
-          `[${new Date().toISOString()}] [ideviceenterrecovery] Sent Recovery Mode request to ${target.ecid}`,
-          `[${new Date().toISOString()}] [usb-enum] Target enumerated as Apple Recovery Mode (05AC:1281).`,
+          `[${nowIso}] [ideviceenterrecovery] Sent Recovery Mode request to ${target.ecid}`,
+          `[${nowIso}] [usb-enum] Target enumerated as Apple Recovery Mode (05AC:1281).`,
         ],
-        updatedAt: new Date().toISOString(),
+        startedAt: nowIso,
+        updatedAt: nowIso,
       });
       showToast('success', `${target.modelName} switched to Recovery Mode (Lab Preview).`);
       return;
@@ -1511,35 +1877,46 @@ export function App() {
     }
     const effectiveIpsw = selectedIpsw || activeDevice.recommendedIpsw || 'AUTO';
     if (previewMode && !bridgeOnline) {
+      clearPreviewRestoreTimers();
       const previewIpsw =
         effectiveIpsw !== 'AUTO'
           ? effectiveIpsw
           : activeDevice.requiredFirmwareKind === 'ibridge'
-            ? 'iBridge2,1_8.5_21P5072_Restore.ipsw'
-            : 'UniversalMac_15.1.1_24B91_Restore.ipsw';
+            ? 'iBridge2,1_9.3_22P3051_Restore.ipsw'
+            : 'UniversalMac_15.3.2_24D81_Restore.ipsw';
       const label = mode === 'revive' ? 'Revive (Preserve Data)' : 'Erase & Restore';
       const jobId = `${mode}-${Date.now().toString().slice(-4)}`;
       const logFile = `ECID_${activeDevice.ecid.slice(-8)}_${mode}_preview.log`;
       const targetEcid = activeDevice.ecid;
       const chipLabel = activeDevice.chipFamily ?? activeDevice.chipId;
-      const steps: Array<{ stage: string; pct: number; line: string }> = [
+      const startedAt = new Date().toISOString();
+      const steps: Array<{
+        stage: string;
+        stageKey: RestoreJobState['stageKey'];
+        pct: number;
+        line: string;
+      }> = [
         {
           stage: 'Sending iBSS',
+          stageKey: 'ibss',
           pct: 22,
           line: `[device-uart] [iBSS] Uploaded signed iBSS stage 1 to SecureROM (100%) — DRAM calibrated`,
         },
         {
           stage: 'Sending iBEC',
+          stageKey: 'ibec',
           pct: 46,
           line: `[device-uart] [iBEC] Verified Apple TSS APTicket & booted signed iBEC into RestoreOS (100%)`,
         },
         {
           stage: 'Flashing SEP',
+          stageKey: 'sep',
           pct: 70,
           line: `[device-uart] [SEP] Flashed SEPOS enclave, LLB, and SPI NOR for ${chipLabel} (100%)`,
         },
         {
           stage: 'Restoring Filesystem',
+          stageKey: 'filesystem',
           pct: 92,
           line: `[device-uart] [APFS] Restoring filesystem system volume (${label}) & verifying APFS seal (94%)`,
         },
@@ -1551,36 +1928,41 @@ export function App() {
         ecid: targetEcid,
         mode,
         stage: 'Loading IPSW',
+        stageKey: 'ibss',
         progressPercent: 10,
         toolUsed: 'cfgutil -v (Preview)',
         status: 'running',
         verdict: null,
         attemptLogFile: logFile,
-        logs: [`[${new Date().toISOString()}] [cfgutil] Auto-matched & loaded ./ipsw_cache/${previewIpsw}`],
-        updatedAt: new Date().toISOString(),
+        logs: [`[${startedAt}] [cfgutil] Auto-matched & loaded ./ipsw_cache/${previewIpsw}`],
+        startedAt,
+        updatedAt: startedAt,
       });
 
       steps.forEach((step, idx) => {
-        window.setTimeout(() => {
+        const tid = window.setTimeout(() => {
           setActiveJob((prev) => {
             if (!prev || prev.jobId !== jobId || prev.status === 'failed') return prev;
             return {
               ...prev,
               stage: step.stage,
+              stageKey: step.stageKey,
               progressPercent: step.pct,
               logs: [...prev.logs, `[${new Date().toISOString()}] ${step.line}`],
               updatedAt: new Date().toISOString(),
             };
           });
         }, (idx + 1) * 700);
+        previewRestoreTimersRef.current.push(tid);
       });
 
-      window.setTimeout(() => {
+      const doneTid = window.setTimeout(() => {
         setActiveJob((prev) => {
           if (!prev || prev.jobId !== jobId || prev.status === 'failed') return prev;
           return {
             ...prev,
             stage: 'Complete',
+            stageKey: 'seal',
             progressPercent: 100,
             status: 'completed',
             verdict: 'passed',
@@ -1597,6 +1979,7 @@ export function App() {
         );
         showToast('success', `${label} completed cleanly (Lab Preview).`);
       }, (steps.length + 1) * 700);
+      previewRestoreTimersRef.current.push(doneTid);
       return;
     }
 
@@ -1650,6 +2033,7 @@ export function App() {
 
   const handleAbortJob = async () => {
     if (previewMode && !bridgeOnline) {
+      clearPreviewRestoreTimers();
       setActiveJob((prev) =>
         prev
           ? {
@@ -1658,6 +2042,7 @@ export function App() {
               stage: 'Aborted',
               verdict: 'failed',
               failureReason: 'Aborted by technician.',
+              updatedAt: new Date().toISOString(),
             }
           : null
       );
@@ -1710,7 +2095,11 @@ export function App() {
         (activeDevice?.productType && activeDevice.productType !== 'Unknown'
           ? activeDevice.productType
           : activeDevice?.fallbackApiIdentifier ?? 'MacBookAir10,1');
-      await fetchIpswStatus(targetId, true, activeDevice?.requiredFirmwareKind);
+      // Derive firmwareKind from the explicitly requested identifier so checking iBridge never sends universal_mac (and vice versa)
+      const inferredFromId = identifier ? inferFirmwareKind('', identifier) : 'other';
+      const targetKind =
+        inferredFromId !== 'other' ? inferredFromId : activeDevice?.requiredFirmwareKind;
+      await fetchIpswStatus(targetId, true, targetKind);
       showToast('info', `Checked Apple signed firmware catalog for ${targetId}.`);
     } finally {
       setIsCheckingUpdates(false);
@@ -1770,11 +2159,34 @@ export function App() {
   };
 
   const handleDeleteIpsw = async (filename: string) => {
+    // Clear any manual selection pointing to the deleted file
+    for (const [k, v] of Object.entries(manualIpswByEcidRef.current)) {
+      if (v === filename) delete manualIpswByEcidRef.current[k];
+    }
+
     if (previewMode && !bridgeOnline) {
-      setIpswStatus((prev) =>
-        prev ? { ...prev, files: prev.files.filter((f) => f.filename !== filename) } : prev
-      );
+      setIpswStatus((prev) => {
+        if (!prev) return prev;
+        const remaining = prev.files.filter((f) => f.filename !== filename);
+        const remainingMatching = prev.matchingFiles.filter((f) => f.filename !== filename);
+        const ibridges = remaining.filter(
+          (f) => (f.firmwareKind ?? inferFirmwareKind(f.filename, f.identifier)) === 'ibridge'
+        );
+        const macs = remaining.filter(
+          (f) => (f.firmwareKind ?? inferFirmwareKind(f.filename, f.identifier)) === 'universal_mac'
+        );
+        return {
+          ...prev,
+          files: remaining,
+          matchingFiles: remainingMatching,
+          ibridgeCount: ibridges.length,
+          universalMacCount: macs.length,
+          latestIbridge: ibridges[0] ?? null,
+          latestUniversalMac: macs[0] ?? null,
+        };
+      });
       if (selectedIpsw === filename) setSelectedIpsw('');
+      showToast('info', `Removed ${filename} from cache (Lab Preview).`);
       return;
     }
     const res = await safeBridgeFetch(
@@ -1787,8 +2199,57 @@ export function App() {
       showToast('error', `Failed to delete ${filename}.`);
       return;
     }
+    if (selectedIpsw === filename) setSelectedIpsw('');
     showToast('info', `Removed ${filename} from local IPSW cache.`);
     await fetchIpswStatus(undefined, false);
+  };
+
+  const handlePinIpsw = async (filename: string, pinned: boolean) => {
+    if (previewMode && !bridgeOnline) {
+      setIpswStatus((prev) => {
+        if (!prev) return prev;
+        const nextFiles = prev.files.map((f) =>
+          f.filename === filename ? { ...f, pinned } : f
+        );
+        const nextPinned = nextFiles.filter((f) => f.pinned).map((f) => f.filename);
+        return {
+          ...prev,
+          files: nextFiles,
+          matchingFiles: prev.matchingFiles.map((f) =>
+            f.filename === filename ? { ...f, pinned } : f
+          ),
+          settings: prev.settings
+            ? { ...prev.settings, pinnedIpswFiles: nextPinned }
+            : prev.settings,
+        };
+      });
+      showToast(
+        'info',
+        `${pinned ? 'Pinned' : 'Unpinned'} ${filename} (Lab Preview).`
+      );
+      return;
+    }
+    const res = await safeBridgeFetch(
+      '/api/ipsw/pin',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename, pinned }),
+      },
+      { actionLabel: pinned ? 'Pin IPSW' : 'Unpin IPSW' }
+    );
+    if (!res) return;
+    if (!res.ok) {
+      showToast('error', `Failed to ${pinned ? 'pin' : 'unpin'} ${filename}.`);
+      return;
+    }
+    showToast(
+      'success',
+      pinned
+        ? `Pinned ${filename} — protected from automatic build pruning.`
+        : `Unpinned ${filename}.`
+    );
+    await fetchIpswStatus(activeDevice?.productType, false, activeDevice?.requiredFirmwareKind);
   };
 
   const handlePullSystemIpsw = async (sourcePaths?: string[], mode: 'link' | 'copy' = 'link') => {
@@ -1826,7 +2287,15 @@ export function App() {
 
   const handleAddCustomFolder = async (folderPath: string) => {
     if (previewMode && !bridgeOnline) {
-      showToast('info', 'Custom folder scanning requires the local macOS bridge.');
+      setSystemScan((prev) => {
+        if (!prev) return prev;
+        const nextFolders = Array.from(new Set([...(prev.settings.customFolders ?? []), folderPath]));
+        return {
+          ...prev,
+          settings: { ...prev.settings, customFolders: nextFolders },
+        };
+      });
+      showToast('info', `Added ${folderPath} (Lab Preview).`);
       return;
     }
     const existing = systemScan?.settings?.customFolders ?? [];
@@ -1849,11 +2318,71 @@ export function App() {
     await fetchSystemScan();
   };
 
+  const handleRemoveCustomFolder = async (folderPath: string) => {
+    if (previewMode && !bridgeOnline) {
+      setSystemScan((prev) => {
+        if (!prev) return prev;
+        const nextFolders = (prev.settings.customFolders ?? []).filter((f) => f !== folderPath);
+        return {
+          ...prev,
+          settings: { ...prev.settings, customFolders: nextFolders },
+        };
+      });
+      showToast('info', `Removed custom folder ${folderPath} (Lab Preview).`);
+      return;
+    }
+    const existing = systemScan?.settings?.customFolders ?? [];
+    const next = existing.filter((f) => f !== folderPath);
+    const res = await safeBridgeFetch(
+      '/api/settings',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customFolders: next }),
+      },
+      { actionLabel: 'Remove custom folder' }
+    );
+    if (!res) return;
+    if (!res.ok) {
+      showToast('error', 'Failed to remove custom folder.');
+      return;
+    }
+    showToast('info', `Removed ${folderPath} from custom IPSW scan folders.`);
+    await fetchSystemScan();
+  };
+
   const handleUpdateAutoSetting = async (
     key: 'autoPullSystemIpsw' | 'autoDownloadMissingIpsw' | 'autoUpdateFirmware',
     value: boolean
   ) => {
     if (previewMode && !bridgeOnline) {
+      setIpswStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings: {
+                customFolders: prev.settings?.customFolders ?? [],
+                autoPullSystemIpsw: prev.settings?.autoPullSystemIpsw ?? true,
+                autoDownloadMissingIpsw: prev.settings?.autoDownloadMissingIpsw ?? true,
+                autoUpdateFirmware: prev.settings?.autoUpdateFirmware ?? false,
+                ecidLogMode: prev.settings?.ecidLogMode ?? ecidLogMode,
+                pinnedIpswFiles: prev.settings?.pinnedIpswFiles ?? [],
+                [key]: value,
+              },
+            }
+          : prev
+      );
+      setSystemScan((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings: {
+                ...prev.settings,
+                [key]: value,
+              },
+            }
+          : prev
+      );
       showToast('info', `Updated ${key} (${value ? 'ON' : 'OFF'}) in Lab Preview.`);
       return;
     }
@@ -1867,7 +2396,7 @@ export function App() {
       { actionLabel: 'Update firmware automation' }
     );
     if (!res || !res.ok) return;
-    showToast('success', `Firmware automation preference saved.`);
+    showToast('success', 'Firmware automation preference saved.');
     await fetchIpswStatus(activeDevice?.productType, false, activeDevice?.requiredFirmwareKind);
   };
 
@@ -2075,6 +2604,22 @@ export function App() {
   ];
 
   const showSetupOverlay = !bridgeOnline && !overlayDismissed && !previewMode;
+  const authToken = getAuthToken();
+
+  const showActiveJobBanner = isJobRunning && activePage !== 'dfu-restore';
+  const showDownloadBanner = !showActiveJobBanner && isBgDownloading && activePage !== 'ipsw-manager';
+
+  const activeJobElapsedSec = useMemo(() => {
+    if (!activeJob || activeJob.status !== 'running') return 0;
+    const startMs = activeJob.startedAt ? Date.parse(activeJob.startedAt) : Date.parse(activeJob.updatedAt);
+    if (!Number.isFinite(startMs)) return 0;
+    return Math.max(0, Math.floor((elapsedNowMs - startMs) / 1000));
+  }, [activeJob, elapsedNowMs]);
+
+  const bgDownloadElapsedSec = useMemo(() => {
+    if (!isBgDownloading || downloadStartedAtRef.current === null) return 0;
+    return Math.max(0, Math.floor((elapsedNowMs - downloadStartedAtRef.current) / 1000));
+  }, [isBgDownloading, elapsedNowMs]);
 
   return (
     <div
@@ -2304,7 +2849,7 @@ export function App() {
         </div>
       </aside>
 
-      {/* Mobile Nav Drawer */}
+      {/* Mobile Nav Drawer (Full Feature Parity with Desktop Sidebar) */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-40 lg:hidden flex">
           <div
@@ -2339,14 +2884,31 @@ export function App() {
                       setActivePage(item.id);
                       setMobileNavOpen(false);
                     }}
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors ${
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors ${
                       active
                         ? 'wb-glass-nav-active bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border-strong)]'
                         : 'border border-transparent text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface-alt)] hover:text-[var(--wb-text)]'
                     }`}
                   >
-                    <GlassWorkbenchIcon name={item.glassIcon} active={active} size="sm" />
-                    <span>{item.label}</span>
+                    <span className="flex items-center gap-2.5 truncate">
+                      <GlassWorkbenchIcon name={item.glassIcon} active={active} size="sm" />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.meta && (
+                      <span
+                        className={`font-mono text-[10px] font-semibold tabular-nums shrink-0 ${
+                          item.meta === 'DFU'
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : item.meta === 'LIVE' || item.meta === 'OK'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : item.meta === 'PULL'
+                                ? 'text-blue-600 dark:text-blue-400'
+                                : 'text-[var(--wb-text-muted)]'
+                        }`}
+                      >
+                        {item.meta}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -2381,7 +2943,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setTheme('light')}
-                  className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
                     theme === 'light'
                       ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border)]'
                       : 'border border-transparent text-[var(--wb-text-muted)]'
@@ -2393,7 +2955,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setTheme('dark')}
-                  className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
                     theme === 'dark'
                       ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] border border-[var(--wb-border)]'
                       : 'border border-transparent text-[var(--wb-text-muted)]'
@@ -2403,6 +2965,38 @@ export function App() {
                   <span>Titanium</span>
                 </button>
               </div>
+
+              {bridgeOnline && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    setPermBlocking(false);
+                    setPermModalOpen(true);
+                    void fetchPermissions(false);
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2.5 py-2 text-xs font-medium text-[var(--wb-text-secondary)]"
+                >
+                  <span className="inline-flex items-center gap-2 truncate">
+                    <GlassWorkbenchIcon
+                      name="permissions"
+                      active={permReport?.requiredReady !== false}
+                      size="xs"
+                    />
+                    <span className="truncate">macOS Permissions</span>
+                  </span>
+                  <span
+                    className={`font-mono text-[10px] font-semibold shrink-0 ${
+                      permReport?.requiredReady !== false
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-400'
+                    }`}
+                  >
+                    {permReport ? (permReport.requiredReady ? 'READY' : 'SETUP') : '...'}
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
@@ -2411,12 +3005,55 @@ export function App() {
                 }}
                 className="flex w-full items-center justify-between rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2.5 py-2 text-xs font-medium text-[var(--wb-text-secondary)]"
               >
-                <span className="inline-flex items-center gap-2">
+                <span className="inline-flex items-center gap-2 truncate">
                   <GlassWorkbenchIcon name="updates" size="xs" />
-                  <span>Updates &amp; macOS App</span>
+                  <span className="truncate">
+                    {IS_DESKTOP_APP ? 'Helper Tools & Updates' : 'Updates & macOS App'}
+                  </span>
                 </span>
-                <span className="font-mono text-[10px]">v{APP_VERSION}</span>
+                <span className="font-mono text-[10px] shrink-0">v{APP_VERSION}</span>
               </button>
+
+              <div className="space-y-1.5 border-t border-[var(--wb-border)] pt-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[var(--wb-text-muted)]">
+                    {IS_DESKTOP_APP ? 'Built-In Engine' : 'Hardware Bridge'}
+                  </span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      bridgeOnline
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : previewMode
+                          ? 'text-blue-600 dark:text-blue-400'
+                          : 'text-amber-700 dark:text-amber-400'
+                    }`}
+                  >
+                    {bridgeOnline
+                      ? IS_DESKTOP_APP
+                        ? 'READY'
+                        : 'ONLINE'
+                      : previewMode
+                        ? 'PREVIEW'
+                        : IS_DESKTOP_APP
+                          ? 'STARTING'
+                          : 'OFFLINE'}
+                  </span>
+                </div>
+                {!bridgeOnline && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileNavOpen(false);
+                      setOverlayDismissed(false);
+                      void probeBridge();
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)]"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
+                    <span>{IS_DESKTOP_APP ? 'Reconnect Engine' : 'Connect Local Bridge'}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </aside>
         </div>
@@ -2465,6 +3102,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
+                  resetPreviewArtifacts();
                   setPreviewMode(false);
                   setOverlayDismissed(false);
                   void probeBridge();
@@ -2506,169 +3144,277 @@ export function App() {
           </div>
         </header>
 
-        {/* Inline Notification Banner */}
-        {toast && (
-          <div className="px-4 sm:px-8 pt-4">
-            <div
-              className={`animate-modal-enter flex items-center justify-between gap-3 rounded-md border px-4 py-2.5 text-xs ${
-                toast.tone === 'success'
-                  ? 'border-emerald-600/35 bg-emerald-500/10 text-emerald-900 dark:border-emerald-500/40 dark:text-emerald-200'
-                  : toast.tone === 'error'
-                    ? 'border-red-600/35 bg-red-500/10 text-red-900 dark:border-red-500/40 dark:text-red-200'
-                    : 'border-blue-600/35 bg-blue-500/10 text-blue-900 dark:border-blue-500/40 dark:text-blue-200'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                {toast.tone === 'success' ? (
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                ) : (
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                )}
-                <span>{toast.text}</span>
+        {/* Persistent Global Active-Job / Background-Download Mini-Banner */}
+        {showActiveJobBanner && activeJob && (
+          <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 sm:px-6 py-2">
+            <div className="mx-auto max-w-6xl flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                <Activity className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 animate-pulse shrink-0" />
+                <span className="font-semibold text-[var(--wb-text)] truncate">
+                  {activeJob.mode === 'restore'
+                    ? 'Erase & Restore'
+                    : activeJob.mode === 'revive'
+                      ? 'Revive'
+                      : activeJob.mode.toUpperCase()}
+                  : {activeJob.stage}
+                </span>
+                <span className="font-mono font-semibold tabular-nums text-amber-700 dark:text-amber-300 shrink-0">
+                  {activeJob.progressPercent}%
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-[var(--wb-text-muted)] shrink-0">
+                  {formatElapsed(activeJobElapsedSec)}
+                </span>
+                <div className="hidden sm:block h-1.5 w-28 overflow-hidden rounded-full bg-[var(--wb-border)] shrink-0">
+                  <div
+                    className="h-full bg-amber-500 transition-all duration-300"
+                    style={{ width: `${activeJob.progressPercent}%` }}
+                  />
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setActivePage('dfu-restore')}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)]"
+                >
+                  <span>View Job</span>
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleAbortJob()}
+                  className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/12 px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-500/20 dark:text-red-300"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span>Abort</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {showDownloadBanner && effectiveFirmwareAuto && (
+          <div className="border-b border-blue-500/30 bg-blue-500/10 px-4 sm:px-6 py-2">
+            <div className="mx-auto max-w-6xl flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                <Download className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 animate-pulse shrink-0" />
+                <span className="font-semibold text-[var(--wb-text)] truncate">
+                  Downloading IPSW:{' '}
+                  {effectiveFirmwareAuto.selectedFilename ?? effectiveFirmwareAuto.message}
+                </span>
+                <span className="font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-300 shrink-0">
+                  {Math.round(effectiveFirmwareAuto.downloadProgress ?? 0)}%
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-[var(--wb-text-muted)] shrink-0">
+                  {formatElapsed(bgDownloadElapsedSec)}
+                </span>
+                <div className="hidden sm:block h-1.5 w-28 overflow-hidden rounded-full bg-[var(--wb-border)] shrink-0">
+                  <div
+                    className="h-full bg-blue-500 transition-all duration-300"
+                    style={{
+                      width: `${Math.min(100, Math.max(0, Math.round(effectiveFirmwareAuto.downloadProgress ?? 0)))}%`,
+                    }}
+                  />
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => setToast(null)}
-                className="text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
-                aria-label="Dismiss notification"
+                onClick={() => setActivePage('ipsw-manager')}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] shrink-0"
               >
-                <X className="h-3.5 w-3.5" />
+                <span>View Job</span>
+                <ArrowRight className="h-3 w-3" />
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Stacked Notification Queue (up to 3 concurrent; errors stay 12s) */}
+        {toasts.length > 0 && (
+          <div className="px-4 sm:px-8 pt-4 space-y-2" aria-live="polite">
+            {toasts.map((t) => (
+              <div
+                key={t.id}
+                role={t.tone === 'error' ? 'alert' : 'status'}
+                className={`animate-modal-enter flex items-center justify-between gap-3 rounded-md border px-4 py-2.5 text-xs ${
+                  t.tone === 'success'
+                    ? 'border-emerald-600/35 bg-emerald-500/10 text-emerald-900 dark:border-emerald-500/40 dark:text-emerald-200'
+                    : t.tone === 'error'
+                      ? 'border-red-600/35 bg-red-500/10 text-red-900 dark:border-red-500/40 dark:text-red-200'
+                      : 'border-blue-600/35 bg-blue-500/10 text-blue-900 dark:border-blue-500/40 dark:text-blue-200'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {t.tone === 'success' ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 shrink-0" />
+                  )}
+                  <span className="break-words">{t.text}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => dismissToast(t.id)}
+                  className="text-[var(--wb-text-muted)] hover:text-[var(--wb-text)] shrink-0"
+                  aria-label="Dismiss notification"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
           </div>
         )}
 
         {/* Dedicated Single-Focus Page Viewport */}
         <main className="flex-1 mx-auto w-full max-w-6xl px-4 sm:px-8 py-6">
           <div key={activePage} className="animate-page-enter">
-          {activePage === 'active-target' && (
-            <ActiveUsbTargetPage
-              health={health}
-              bridgeOnline={bridgeOnline}
-              previewMode={previewMode}
-              devices={devices}
-              activeDevice={activeDevice}
-              onSelectDevice={setSelectedEcid}
-              onSaveSerial={handleSaveSerial}
-              onSaveNotes={handleSaveNotes}
-              ecidLogMode={ecidLogMode}
-              onChangeEcidLogMode={handleChangeEcidLogMode}
-              onCreateNewEcidLog={handleCreateNewEcidLog}
-              onNavigate={setActivePage}
-              onRefreshDevices={fetchDevices}
-              activeJob={activeJob}
-              apiBaseUrl={API_BASE}
-            />
-          )}
+            {activePage === 'active-target' && (
+              <ActiveUsbTargetPage
+                health={health}
+                bridgeOnline={bridgeOnline}
+                previewMode={previewMode}
+                devices={devices}
+                activeDevice={activeDevice}
+                onSelectDevice={setSelectedEcid}
+                onSaveSerial={handleSaveSerial}
+                onSaveNotes={handleSaveNotes}
+                ecidLogMode={ecidLogMode}
+                onChangeEcidLogMode={handleChangeEcidLogMode}
+                onCreateNewEcidLog={handleCreateNewEcidLog}
+                onNavigate={setActivePage}
+                onRefreshDevices={fetchDevices}
+                activeJob={activeJob}
+                apiBaseUrl={API_BASE}
+                authToken={authToken}
+                serialActive={serialActive}
+                serialPort={serialPort}
+              />
+            )}
 
-          {activePage === 'info-puller' && (
-            <InfoPullerPage
-              health={health}
-              activeDevice={activeDevice}
-              devices={devices}
-              availablePorts={availablePorts}
-              onSelectDevice={setSelectedEcid}
-              pullState={infoPullState}
-              onRunInfoPull={handleRunInfoPull}
-              onClearPullConsole={handleClearPullConsole}
-              onSaveSerial={handleSaveSerial}
-              onNavigate={setActivePage}
-              previewMode={previewMode}
-            />
-          )}
+            {activePage === 'info-puller' && (
+              <InfoPullerPage
+                health={health}
+                activeDevice={activeDevice}
+                devices={devices}
+                availablePorts={availablePorts}
+                onRefreshSerialPorts={fetchSerialPortsAndLogs}
+                onSelectDevice={setSelectedEcid}
+                pullState={infoPullState}
+                onRunInfoPull={handleRunInfoPull}
+                onClearPullConsole={handleClearPullConsole}
+                onSaveSerial={handleSaveSerial}
+                onNavigate={setActivePage}
+                previewMode={previewMode}
+              />
+            )}
 
-          {activePage === 'dfu-restore' && (
-            <DfuRestorePage
-              health={health}
-              activeDevice={activeDevice}
-              devices={devices}
-              onSelectDevice={setSelectedEcid}
-              ipswStatus={ipswStatus}
-              firmwareAuto={firmwareAuto}
-              selectedIpsw={selectedIpsw}
-              onSelectIpsw={setSelectedIpsw}
-              useElevation={useElevation}
-              onToggleElevation={setUseElevation}
-              onTriggerDfu={handleTriggerDfu}
-              onRestartDevice={handleRestartDevice}
-              onEnterRecovery={handleEnterRecovery}
-              onStartRevive={() => handleExecuteRestore('revive')}
-              onRequestEraseRestore={() => setEraseModalOpen(true)}
-              onAbortJob={handleAbortJob}
-              onAutoResolveIpsw={handleAutoResolveIpsw}
-              onSaveSerial={handleSaveSerial}
-              onRefreshDevices={fetchDevices}
-              onDecodeDfuError={handleDecodeDfuError}
-              isAutoResolving={isAutoResolving}
-              activeJob={activeJob}
-              apiBaseUrl={API_BASE}
-              previewMode={previewMode}
-              onNavigate={setActivePage}
-            />
-          )}
+            {activePage === 'dfu-restore' && (
+              <DfuRestorePage
+                health={health}
+                activeDevice={activeDevice}
+                devices={devices}
+                onSelectDevice={setSelectedEcid}
+                ipswStatus={ipswStatus}
+                firmwareAuto={effectiveFirmwareAuto}
+                selectedIpsw={selectedIpsw}
+                onSelectIpsw={handleSelectIpsw}
+                useElevation={useElevation}
+                onToggleElevation={setUseElevation}
+                onTriggerDfu={handleTriggerDfu}
+                onRestartDevice={handleRestartDevice}
+                onEnterRecovery={handleEnterRecovery}
+                onStartRevive={() => handleExecuteRestore('revive')}
+                onRequestEraseRestore={() => setEraseModalOpen(true)}
+                onAbortJob={handleAbortJob}
+                onAutoResolveIpsw={handleAutoResolveIpsw}
+                onSaveSerial={handleSaveSerial}
+                onRefreshDevices={fetchDevices}
+                onDecodeDfuError={handleDecodeDfuError}
+                isAutoResolving={isAutoResolving}
+                activeJob={activeJob}
+                serialFrames={serialFrames}
+                apiBaseUrl={API_BASE}
+                authToken={authToken}
+                previewMode={previewMode}
+                onNavigate={setActivePage}
+              />
+            )}
 
-          {activePage === 'ipsw-manager' && (
-            <IpswManagerPage
-              activeDevice={activeDevice}
-              ipswStatus={ipswStatus}
-              firmwareAuto={firmwareAuto}
-              systemScan={systemScan}
-              selectedIpsw={selectedIpsw}
-              onSelectIpsw={setSelectedIpsw}
-              onCheckUpdates={handleCheckUpdates}
-              onDownloadLatest={handleDownloadLatest}
-              onUploadIpsw={handleUploadIpsw}
-              onDeleteIpsw={handleDeleteIpsw}
-              onScanSystem={fetchSystemScan}
-              onPullSystemIpsw={handlePullSystemIpsw}
-              onAddCustomFolder={handleAddCustomFolder}
-              onAutoResolve={handleAutoResolveIpsw}
-              onUpdateAutoSetting={handleUpdateAutoSetting}
-              isCheckingUpdates={isCheckingUpdates}
-              isScanningSystem={isScanningSystem}
-              isPullingSystem={isPullingSystem}
-              isAutoResolving={isAutoResolving}
-              activeJob={activeJob}
-              onNavigate={setActivePage}
-            />
-          )}
+            {activePage === 'ipsw-manager' && (
+              <IpswManagerPage
+                activeDevice={activeDevice}
+                ipswStatus={ipswStatus}
+                firmwareAuto={effectiveFirmwareAuto}
+                systemScan={systemScan}
+                selectedIpsw={selectedIpsw}
+                onSelectIpsw={handleSelectIpsw}
+                onCheckUpdates={handleCheckUpdates}
+                onDownloadLatest={handleDownloadLatest}
+                onUploadIpsw={handleUploadIpsw}
+                onDeleteIpsw={handleDeleteIpsw}
+                onPinIpsw={handlePinIpsw}
+                onScanSystem={fetchSystemScan}
+                onPullSystemIpsw={handlePullSystemIpsw}
+                onAddCustomFolder={handleAddCustomFolder}
+                onRemoveCustomFolder={handleRemoveCustomFolder}
+                onAutoResolve={handleAutoResolveIpsw}
+                onUpdateAutoSetting={handleUpdateAutoSetting}
+                isCheckingUpdates={isCheckingUpdates}
+                isScanningSystem={isScanningSystem}
+                isPullingSystem={isPullingSystem}
+                isAutoResolving={isAutoResolving}
+                activeJob={activeJob}
+                apiBaseUrl={API_BASE}
+                authToken={authToken}
+                onNavigate={setActivePage}
+              />
+            )}
 
-          {activePage === 'serial-console' && (
-            <SerialConsolePanel
-              frames={serialFrames}
-              serialActive={serialActive}
-              serialPort={serialPort}
-              availablePorts={availablePorts}
-              activeLogFile={activeLogFile}
-              savedLogs={savedSerialLogs}
-              activeDevice={activeDevice}
-              useElevation={useElevation}
-              baudrate={serialBaudrate}
-              onChangeBaudrate={setSerialBaudrate}
-              onStartSerial={handleStartSerial}
-              onStopSerial={handleStopSerial}
-              onSendSerial={handleSendSerial}
-              onRefreshPorts={fetchSerialPortsAndLogs}
-              onClearConsole={() => setSerialFrames([])}
-              apiBaseUrl={API_BASE}
-              previewMode={previewMode}
-            />
-          )}
+            {activePage === 'serial-console' && (
+              <SerialConsolePanel
+                frames={serialFrames}
+                serialActive={serialActive}
+                serialPort={serialPort}
+                availablePorts={availablePorts}
+                portDetails={portDetails}
+                activeLogFile={activeLogFile}
+                savedLogs={savedSerialLogs}
+                activeDevice={activeDevice}
+                useElevation={useElevation}
+                baudrate={serialBaudrate}
+                onChangeBaudrate={setSerialBaudrate}
+                onStartSerial={handleStartSerial}
+                onStopSerial={handleStopSerial}
+                onSendSerial={handleSendSerial}
+                onRefreshPorts={fetchSerialPortsAndLogs}
+                onClearConsole={() => setSerialFrames([])}
+                apiBaseUrl={API_BASE}
+                authToken={authToken}
+                previewMode={previewMode}
+              />
+            )}
 
-          {activePage === 'ecid-sessions' && (
-            <RepairLogbookView
-              records={dbRecords}
-              activeEcid={activeDevice?.ecid ?? null}
-              onRefresh={fetchDbRecords}
-              ecidLogMode={ecidLogMode}
-              onChangeEcidLogMode={handleChangeEcidLogMode}
-              onCreateNewEcidLog={handleCreateNewEcidLog}
-              apiBaseUrl={API_BASE}
-              previewMode={previewMode}
-            />
-          )}
+            {activePage === 'ecid-sessions' && (
+              <RepairLogbookView
+                records={dbRecords}
+                activeEcid={activeDevice?.ecid ?? null}
+                onRefresh={fetchDbRecords}
+                onSaveNotes={handleSaveNotes}
+                ecidLogMode={ecidLogMode}
+                onChangeEcidLogMode={handleChangeEcidLogMode}
+                onCreateNewEcidLog={handleCreateNewEcidLog}
+                apiBaseUrl={API_BASE}
+                authToken={authToken}
+                previewMode={previewMode}
+              />
+            )}
 
-          {activePage === 'dfu-guide' && <DfuPortGuideView />}
+            {activePage === 'dfu-guide' && (
+              <DfuPortGuideView
+                activeDevice={activeDevice}
+                isDesktopApp={IS_DESKTOP_APP}
+              />
+            )}
           </div>
         </main>
       </div>
@@ -2698,6 +3444,7 @@ export function App() {
         open={updateModalOpen}
         onClose={() => setUpdateModalOpen(false)}
         apiBase={API_BASE}
+        authToken={authToken}
         bridgeOnline={bridgeOnline}
         isDesktopApp={IS_DESKTOP_APP}
         onToolsUpdated={() => {

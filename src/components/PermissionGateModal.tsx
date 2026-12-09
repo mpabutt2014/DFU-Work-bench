@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { PermissionCheckItem, PermissionDiagnosticReport } from '../types';
 import { GlassWorkbenchIcon } from './GlassIcons';
+import { ModalShell } from './ModalShell';
 
 interface PermissionGateModalProps {
   open: boolean;
@@ -73,15 +74,38 @@ export const PermissionGateModal: React.FC<PermissionGateModalProps> = ({
   onClose,
 }) => {
   const [openingPane, setOpeningPane] = useState<string | null>(null);
+  const paneTimerRef = useRef<number | null>(null);
+  const lastFocusRecheckRef = useRef<number>(0);
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open || blocking) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+    return () => {
+      if (paneTimerRef.current !== null) {
+        window.clearTimeout(paneTimerRef.current);
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, blocking, onClose]);
+  }, []);
+
+  // Auto-recheck permissions when returning from macOS System Settings
+  useEffect(() => {
+    if (!open) return;
+    const handleFocus = () => {
+      if (isChecking || isGranting) return;
+      const now = Date.now();
+      if (now - lastFocusRecheckRef.current < 1500) return;
+      lastFocusRecheckRef.current = now;
+      void onRecheck();
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [open, isChecking, isGranting, onRecheck]);
+
+  // Auto-scroll live grantLogs container
+  useEffect(() => {
+    const el = logBoxRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [grantLogs]);
 
   if (!open) return null;
 
@@ -95,22 +119,28 @@ export const PermissionGateModal: React.FC<PermissionGateModalProps> = ({
   const handleOpenPane = async (
     pane: 'full_disk_access' | 'usb_accessories' | 'privacy_root'
   ) => {
+    if (openingPane !== null) return;
     setOpeningPane(pane);
     try {
       await onOpenSettings(pane);
     } finally {
-      window.setTimeout(() => setOpeningPane(null), 900);
+      if (paneTimerRef.current !== null) window.clearTimeout(paneTimerRef.current);
+      paneTimerRef.current = window.setTimeout(() => {
+        setOpeningPane(null);
+        paneTimerRef.current = null;
+      }, 900);
     }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-[2px]"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="permission-gate-title"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      titleId="permission-gate-title"
+      blocking={blocking && !requiredReady}
+      maxWidthClass="max-w-2xl"
     >
-      <div className="animate-modal-enter w-full max-w-2xl max-h-[90vh] flex flex-col rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] shadow-2xl overflow-hidden">
+      <div className="max-h-[90vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-[var(--wb-border)] px-5 py-4 shrink-0">
           <div className="flex items-center gap-3">
@@ -147,7 +177,10 @@ export const PermissionGateModal: React.FC<PermissionGateModalProps> = ({
         {/* Body */}
         <div className="p-5 space-y-4 overflow-y-auto">
           {errorMessage && (
-            <div className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
+            >
               <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <span>{errorMessage}</span>
             </div>
@@ -156,10 +189,29 @@ export const PermissionGateModal: React.FC<PermissionGateModalProps> = ({
           {/* Diagnosed Permission Matrix */}
           <div className="divide-y divide-[var(--wb-border)] rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)]">
             {items.length === 0 ? (
-              <div className="flex items-center gap-2.5 px-4 py-5 text-xs text-[var(--wb-text-muted)]">
-                <RefreshCw className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
-                <span>Diagnosing macOS USB, DFU, Recovery, and Serial permissions...</span>
-              </div>
+              isChecking ? (
+                <div className="flex items-center gap-2.5 px-4 py-5 text-xs text-[var(--wb-text-muted)]">
+                  <RefreshCw className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
+                  <span>Diagnosing macOS USB, DFU, Recovery, and Serial permissions...</span>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-5 text-xs text-[var(--wb-text-secondary)]">
+                  <div className="flex items-center gap-2.5">
+                    <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span>
+                      Could not load permission diagnostics from the local bridge. Click Re-Check to retry.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void onRecheck()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2.5 py-1 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)]"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Retry Check</span>
+                  </button>
+                </div>
+              )
             ) : (
               items.map((item) => {
                 const meta = statusMeta(item);
@@ -200,8 +252,9 @@ export const PermissionGateModal: React.FC<PermissionGateModalProps> = ({
                       {item.settingsPane && !isOk && (
                         <button
                           type="button"
+                          disabled={openingPane !== null}
                           onClick={() => void handleOpenPane(item.settingsPane!)}
-                          className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap"
+                          className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap"
                         >
                           <Settings
                             className={`h-3 w-3 ${openingPane === item.settingsPane ? 'animate-spin' : ''}`}
@@ -218,7 +271,10 @@ export const PermissionGateModal: React.FC<PermissionGateModalProps> = ({
 
           {/* Live Authorization Log Output */}
           {grantLogs.length > 0 && (
-            <div className="max-h-32 overflow-y-auto rounded-md border border-[var(--wb-border)] bg-[var(--wb-terminal)] p-3 font-mono text-[11px] text-slate-200 space-y-1">
+            <div
+              ref={logBoxRef}
+              className="max-h-32 overflow-y-auto rounded-md border border-[var(--wb-border)] bg-[var(--wb-terminal)] p-3 font-mono text-[11px] text-slate-200 space-y-1"
+            >
               {grantLogs.map((line, i) => (
                 <div key={i} className="leading-relaxed">
                   {line}
@@ -286,6 +342,6 @@ export const PermissionGateModal: React.FC<PermissionGateModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };

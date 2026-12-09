@@ -1,14 +1,22 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   CloudDownload,
+  Copy,
   Cpu,
   FolderPlus,
   FolderSearch,
   HardDrive,
   Link2,
+  Loader2,
+  Pin,
+  PinOff,
   RefreshCw,
   Search,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldQuestion,
   Sparkles,
   Trash2,
   Upload,
@@ -19,14 +27,16 @@ import type {
   FirmwareAutoState,
   FirmwareKind,
   IpswCacheEntry,
+  IpswSigningStatus,
   IpswStatusResponse,
   RestoreJobState,
   SystemIpswScanResponse,
   WorkbenchPage,
   WorkbenchSettings,
 } from '../types';
-import { formatBytes, formatDateShort } from '../data/dfuPorts';
+import { formatBytes, formatDateShort, inferFirmwareKind } from '../data/dfuPorts';
 import { GlassWorkbenchIcon } from './GlassIcons';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface IpswManagerPageProps {
   activeDevice: ConnectedDevice | null;
@@ -39,9 +49,11 @@ interface IpswManagerPageProps {
   onDownloadLatest: () => Promise<void>;
   onUploadIpsw: (file: File) => Promise<void>;
   onDeleteIpsw: (filename: string) => Promise<void>;
+  onPinIpsw?: (filename: string, pinned: boolean) => Promise<void>;
   onScanSystem: () => Promise<void>;
   onPullSystemIpsw: (sourcePaths?: string[], mode?: 'link' | 'copy') => Promise<void>;
   onAddCustomFolder: (folderPath: string) => Promise<void>;
+  onRemoveCustomFolder?: (folderPath: string) => Promise<void>;
   onAutoResolve: () => Promise<void>;
   onUpdateAutoSetting?: (
     key: 'autoPullSystemIpsw' | 'autoDownloadMissingIpsw' | 'autoUpdateFirmware',
@@ -52,17 +64,39 @@ interface IpswManagerPageProps {
   isPullingSystem: boolean;
   isAutoResolving: boolean;
   activeJob: RestoreJobState | null;
+  apiBaseUrl?: string;
+  authToken?: string | null;
   onNavigate: (page: WorkbenchPage) => void;
 }
 
 type KindFilter = 'all' | 'ibridge' | 'universal_mac' | 'ios';
 
 function getKind(entry: IpswCacheEntry): FirmwareKind {
-  if (entry.firmwareKind) return entry.firmwareKind;
-  const low = entry.filename.toLowerCase();
-  if (low.includes('ibridge')) return 'ibridge';
-  if (low.includes('universalmac')) return 'universal_mac';
-  return 'other';
+  return entry.firmwareKind ?? inferFirmwareKind(entry.filename, entry.identifier);
+}
+
+function formatTargetFirmwareLabel(kind: FirmwareKind | undefined): string {
+  if (kind === 'ibridge') return 'iBridgeOS';
+  if (kind === 'ios') return 'iOS / iPadOS';
+  return 'UniversalMac';
+}
+
+function getSafeAppleSiliconApiId(activeDevice: ConnectedDevice | null): string {
+  if (activeDevice?.requiredFirmwareKind === 'universal_mac') {
+    const pt = (activeDevice.productType || '').trim();
+    if (
+      pt &&
+      pt.toLowerCase() !== 'unknown' &&
+      pt !== 'Apple Silicon / T2 Target' &&
+      !pt.includes(' ')
+    ) {
+      return pt;
+    }
+    if (activeDevice.fallbackApiIdentifier) {
+      return activeDevice.fallbackApiIdentifier;
+    }
+  }
+  return 'MacBookAir10,1';
 }
 
 export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
@@ -76,9 +110,11 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
   onDownloadLatest,
   onUploadIpsw,
   onDeleteIpsw,
+  onPinIpsw,
   onScanSystem,
   onPullSystemIpsw,
   onAddCustomFolder,
+  onRemoveCustomFolder,
   onAutoResolve,
   onUpdateAutoSetting,
   isCheckingUpdates,
@@ -86,18 +122,65 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
   isPullingSystem,
   isAutoResolving,
   activeJob,
+  apiBaseUrl,
+  authToken,
   onNavigate,
 }) => {
   const [kindFilter, setKindFilter] = useState<KindFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [customFolderDraft, setCustomFolderDraft] = useState('');
   const [addingFolder, setAddingFolder] = useState(false);
+  const [removingFolderPath, setRemovingFolderPath] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+
+  // Upload progress & validation state
   const [uploading, setUploading] = useState(false);
+  const [uploadFilename, setUploadFilename] = useState('');
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadSpeedMbps, setUploadSpeedMbps] = useState<number | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [recentlyUploaded, setRecentlyUploaded] = useState<IpswCacheEntry[]>([]);
+
+  // Delete confirmation dialog
+  const [pendingDeleteFile, setPendingDeleteFile] = useState<IpswCacheEntry | null>(null);
+
+  // Pinning & Apple Signing Status
+  const [pinningFile, setPinningFile] = useState<string | null>(null);
+  const [localPinOverrides, setLocalPinOverrides] = useState<Record<string, boolean>>({});
+  const [signingByFile, setSigningByFile] = useState<Record<string, IpswSigningStatus>>({});
+  const [checkingSignFile, setCheckingSignFile] = useState<string | null>(null);
+
   const [lookupIdentifier, setLookupIdentifier] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const xhrRef = useRef<XMLHttpRequest | null>(null);
+  const signAbortRef = useRef<AbortController | null>(null);
 
-  const cachedFiles = ipswStatus?.files ?? [];
+  useEffect(() => {
+    return () => {
+      xhrRef.current?.abort();
+      signAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Prune recentlyUploaded entries once parent ipswStatus reflects them
+  useEffect(() => {
+    const known = new Set((ipswStatus?.files ?? []).map((f) => f.filename));
+    if (known.size === 0) return;
+    setRecentlyUploaded((prev) => {
+      const next = prev.filter((item) => !known.has(item.filename));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [ipswStatus?.files]);
+
+  const cachedFiles = useMemo(() => {
+    const base = ipswStatus?.files ?? [];
+    if (recentlyUploaded.length === 0) return base;
+    const seen = new Set(base.map((f) => f.filename));
+    const extras = recentlyUploaded.filter((f) => !seen.has(f.filename));
+    return [...extras, ...base];
+  }, [ipswStatus?.files, recentlyUploaded]);
+
   const discoveredFiles = systemScan?.discovered ?? [];
   const autoState = firmwareAuto ?? ipswStatus?.firmwareAuto ?? null;
   const effectiveSettings: WorkbenchSettings = ipswStatus?.settings ?? systemScan?.settings ?? {
@@ -106,6 +189,16 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
     autoDownloadMissingIpsw: true,
     autoUpdateFirmware: true,
     ecidLogMode: 'append',
+    pinnedIpswFiles: [],
+  };
+
+  const isFilePinned = (file: IpswCacheEntry): boolean => {
+    if (file.filename in localPinOverrides) {
+      return localPinOverrides[file.filename];
+    }
+    return Boolean(
+      file.pinned || (effectiveSettings.pinnedIpswFiles ?? []).includes(file.filename)
+    );
   };
 
   const filteredCached = useMemo(() => {
@@ -138,16 +231,266 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
     cachedFiles.find((f) => getKind(f) === 'universal_mac') ??
     null;
 
+  const activeDownloadEntries = useMemo(() => {
+    const raw = ipswStatus?.activeDownloads ?? {};
+    return Object.entries(raw).map(([key, val]) => {
+      const rec = (val && typeof val === 'object' ? val : {}) as Record<string, unknown>;
+      const filename =
+        typeof rec.filename === 'string' && rec.filename
+          ? rec.filename
+          : typeof rec.target === 'string' && rec.target
+            ? rec.target
+            : key;
+      const pctRaw =
+        typeof rec.progressPercent === 'number'
+          ? rec.progressPercent
+          : typeof rec.percent === 'number'
+            ? rec.percent
+            : typeof rec.progress === 'number'
+              ? rec.progress
+              : 0;
+      const stage =
+        typeof rec.stage === 'string'
+          ? rec.stage
+          : typeof rec.status === 'string'
+            ? rec.status
+            : 'Downloading from Apple CDN';
+      const bytesDownloaded =
+        typeof rec.bytesDownloaded === 'number' ? rec.bytesDownloaded : null;
+      const totalBytes = typeof rec.totalBytes === 'number' ? rec.totalBytes : null;
+      return {
+        key,
+        filename,
+        percent: Number.isFinite(pctRaw) ? Math.min(100, Math.max(0, Math.round(pctRaw))) : 0,
+        stage,
+        bytesDownloaded,
+        totalBytes,
+      };
+    });
+  }, [ipswStatus?.activeDownloads]);
+
+  const isDownloadJobRunning =
+    activeJob?.mode === 'download' && activeJob.status === 'running';
+
   const isDownloading =
-    (activeJob?.mode === 'download' && activeJob.status === 'running') ||
-    autoState?.phase === 'downloading';
+    isDownloadJobRunning ||
+    autoState?.phase === 'downloading' ||
+    activeDownloadEntries.length > 0;
+
+  const downloadDisplayPercent = isDownloadJobRunning
+    ? activeJob.progressPercent
+    : autoState?.phase === 'downloading'
+      ? Math.round(autoState.downloadProgress ?? 0)
+      : activeDownloadEntries[0]?.percent ?? 0;
+
+  const buildAuthHeaders = (extra?: Record<string, string>): Record<string, string> => {
+    const headers: Record<string, string> = { ...(extra ?? {}) };
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
+    return headers;
+  };
+
+  const handleCancelUpload = () => {
+    xhrRef.current?.abort();
+  };
 
   const handleFileUpload = async (file: File) => {
+    if (uploading) return;
+    setUploadError(null);
+    setUploadNotice(null);
+
+    if (!file.name.toLowerCase().endsWith('.ipsw')) {
+      setUploadError(
+        `Rejected "${file.name}" — only Apple .ipsw firmware archives can be imported into ./ipsw_cache.`
+      );
+      return;
+    }
+
+    // Fallback to parent callback if no apiBaseUrl is provided
+    if (apiBaseUrl === undefined) {
+      setUploading(true);
+      setUploadFilename(file.name);
+      setUploadProgress(0);
+      setUploadSpeedMbps(null);
+      try {
+        await onUploadIpsw(file);
+        setUploadNotice(`Imported ${file.name} into ./ipsw_cache.`);
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : `Failed to import ${file.name}.`);
+      } finally {
+        setUploading(false);
+        setUploadProgress(0);
+        setUploadSpeedMbps(null);
+      }
+      return;
+    }
+
     setUploading(true);
+    setUploadFilename(file.name);
+    setUploadProgress(0);
+    setUploadSpeedMbps(null);
+
+    const startTime = performance.now();
+    let lastLoaded = 0;
+    let lastTime = startTime;
+
+    await new Promise<void>((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhrRef.current = xhr;
+
+      xhr.open('POST', `${apiBaseUrl}/api/ipsw/upload`, true);
+      if (authToken) {
+        xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
+      }
+
+      xhr.upload.onprogress = (ev) => {
+        const now = performance.now();
+        if (ev.lengthComputable && ev.total > 0) {
+          setUploadProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+        }
+        const dtSec = (now - lastTime) / 1000;
+        if (dtSec >= 0.25) {
+          const deltaBytes = ev.loaded - lastLoaded;
+          if (deltaBytes >= 0) {
+            setUploadSpeedMbps(deltaBytes / (1024 * 1024) / dtSec);
+          }
+          lastLoaded = ev.loaded;
+          lastTime = now;
+        }
+      };
+
+      xhr.onload = () => {
+        xhrRef.current = null;
+        if (xhr.status >= 200 && xhr.status < 300) {
+          setUploadProgress(100);
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}') as {
+              entry?: IpswCacheEntry;
+            };
+            if (parsed.entry && parsed.entry.filename) {
+              setRecentlyUploaded((prev) => [
+                parsed.entry!,
+                ...prev.filter((item) => item.filename !== parsed.entry!.filename),
+              ]);
+            }
+          } catch {
+            // ignore JSON parse issues
+          }
+          setUploadNotice(`Imported ${file.name} into ./ipsw_cache (SHA-1 & SHA-256 verified).`);
+          void onScanSystem();
+        } else {
+          let detail = `Upload failed (HTTP ${xhr.status}).`;
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}') as { detail?: string };
+            if (parsed.detail) detail = parsed.detail;
+          } catch {
+            // ignore
+          }
+          setUploadError(detail);
+        }
+        setUploading(false);
+        setUploadSpeedMbps(null);
+        resolve();
+      };
+
+      xhr.onerror = () => {
+        xhrRef.current = null;
+        setUploadError(
+          `Could not upload "${file.name}" — check that the local macOS bridge is online.`
+        );
+        setUploading(false);
+        setUploadSpeedMbps(null);
+        resolve();
+      };
+
+      xhr.onabort = () => {
+        xhrRef.current = null;
+        setUploadError(`Upload of "${file.name}" was canceled.`);
+        setUploading(false);
+        setUploadProgress(0);
+        setUploadSpeedMbps(null);
+        resolve();
+      };
+
+      const form = new FormData();
+      form.append('file', file);
+      xhr.send(form);
+    });
+  };
+
+  const handleTogglePin = async (file: IpswCacheEntry) => {
+    const nextPinned = !isFilePinned(file);
+    setPinningFile(file.filename);
     try {
-      await onUploadIpsw(file);
+      if (onPinIpsw) {
+        await onPinIpsw(file.filename, nextPinned);
+        setLocalPinOverrides((prev) => ({ ...prev, [file.filename]: nextPinned }));
+      } else if (apiBaseUrl !== undefined) {
+        const res = await fetch(`${apiBaseUrl}/api/ipsw/pin`, {
+          method: 'POST',
+          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ filename: file.filename, pinned: nextPinned }),
+        });
+        if (res.ok) {
+          setLocalPinOverrides((prev) => ({ ...prev, [file.filename]: nextPinned }));
+        }
+      }
     } finally {
-      setUploading(false);
+      setPinningFile(null);
+    }
+  };
+
+  const handleCheckSigning = async (file: IpswCacheEntry) => {
+    if (apiBaseUrl === undefined) return;
+    signAbortRef.current?.abort();
+    const controller = new AbortController();
+    signAbortRef.current = controller;
+    setCheckingSignFile(file.filename);
+    try {
+      const qs = new URLSearchParams({ filename: file.filename });
+      if (file.identifier && file.identifier !== 'Unknown') {
+        qs.set('identifier', file.identifier);
+      }
+      const res = await fetch(`${apiBaseUrl}/api/ipsw/signing-status?${qs.toString()}`, {
+        headers: buildAuthHeaders(),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        setSigningByFile((prev) => ({
+          ...prev,
+          [file.filename]: {
+            filename: file.filename,
+            identifier: file.identifier,
+            buildId: file.buildId,
+            signed: null,
+            status: 'unknown',
+            checkedAt: new Date().toISOString(),
+            detail: `Apple signing check failed (HTTP ${res.status}).`,
+          },
+        }));
+        return;
+      }
+      const data = (await res.json()) as IpswSigningStatus;
+      setSigningByFile((prev) => ({ ...prev, [file.filename]: data }));
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+      setSigningByFile((prev) => ({
+        ...prev,
+        [file.filename]: {
+          filename: file.filename,
+          identifier: file.identifier,
+          buildId: file.buildId,
+          signed: null,
+          status: 'unknown',
+          checkedAt: new Date().toISOString(),
+          detail: 'Unable to reach local bridge or Apple signing catalog.',
+        },
+      }));
+    } finally {
+      if (signAbortRef.current === controller) {
+        setCheckingSignFile(null);
+      }
     }
   };
 
@@ -162,6 +505,21 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
       setAddingFolder(false);
     }
   };
+
+  const handleRemoveFolder = async (folderPath: string) => {
+    if (!onRemoveCustomFolder) return;
+    setRemovingFolderPath(folderPath);
+    try {
+      await onRemoveCustomFolder(folderPath);
+    } finally {
+      setRemovingFolderPath(null);
+    }
+  };
+
+  const customFolderSet = useMemo(
+    () => new Set(effectiveSettings.customFolders ?? []),
+    [effectiveSettings.customFolders]
+  );
 
   return (
     <div className="space-y-6">
@@ -249,7 +607,8 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                 <>
                   <span className="text-[var(--wb-border-strong)]">·</span>
                   <span className="font-mono text-[11px] text-[var(--wb-text-secondary)]">
-                    Target: {activeDevice.chipFamily ?? activeDevice.productType} ({activeDevice.requiredFirmwareKind === 'ibridge' ? 'iBridgeOS' : 'UniversalMac'})
+                    Target: {activeDevice.chipFamily ?? activeDevice.productType} (
+                    {formatTargetFirmwareLabel(activeDevice.requiredFirmwareKind)})
                   </span>
                 </>
               )}
@@ -307,6 +666,31 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
         )}
       </section>
 
+      {/* Online Catalog Error Banner */}
+      {ipswStatus?.onlineError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/45 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <span className="font-semibold">Apple Signed Catalog Check Notice: </span>
+              <span className="font-mono text-[11px] break-words">{ipswStatus.onlineError}</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isCheckingUpdates}
+            onClick={() => void onCheckUpdates(getSafeAppleSiliconApiId(activeDevice))}
+            className="inline-flex items-center gap-1.5 rounded-md border border-amber-600/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-amber-500/25 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`h-3 w-3 ${isCheckingUpdates ? 'animate-spin' : ''}`} />
+            <span>Retry Catalog</span>
+          </button>
+        </div>
+      )}
+
       {/* Dual Architecture Readiness Strip: T2 iBridgeOS vs Apple Silicon UniversalMac */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 flex items-center justify-between gap-4">
@@ -354,7 +738,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
           <button
             type="button"
             disabled={isCheckingUpdates}
-            onClick={() => void onCheckUpdates(activeDevice?.requiredFirmwareKind === 'universal_mac' ? activeDevice.productType : 'MacBookAir10,1')}
+            onClick={() => void onCheckUpdates(getSafeAppleSiliconApiId(activeDevice))}
             className="rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
           >
             Check Apple API
@@ -398,15 +782,15 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             <CloudDownload className="h-4 w-4" />
             <span>
               {isDownloading
-                ? `Downloading (${activeJob?.progressPercent ?? 0}%)...`
+                ? `Downloading (${downloadDisplayPercent}%)...`
                 : 'Download & Cache Offline'}
             </span>
           </button>
         </section>
       )}
 
-      {/* Active Download Progress Bar */}
-      {isDownloading && activeJob && (
+      {/* Active Download Progress Bar (strictly for download jobs, never revive/restore) */}
+      {isDownloadJobRunning && activeJob && (
         <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-2">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-[var(--wb-text)]">{activeJob.stage}</span>
@@ -415,7 +799,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
           <div className="h-1.5 w-full rounded bg-[var(--wb-surface-alt)] overflow-hidden">
             <div
               className="h-full bg-blue-600 dark:bg-blue-500 animate-bar-sheen transition-all duration-300"
-              style={{ width: `${activeJob.progressPercent}%` }}
+              style={{ width: `${Math.max(2, activeJob.progressPercent)}%` }}
             />
           </div>
           {activeJob.logs.length > 0 && (
@@ -424,6 +808,40 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {/* Concurrent / Background Active Downloads reported by backend */}
+      {activeDownloadEntries.length > 0 && !isDownloadJobRunning && (
+        <section className="rounded-lg border border-blue-500/35 bg-[var(--wb-surface)] p-4 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
+            <CloudDownload className="h-4 w-4 text-blue-600 dark:text-blue-400 animate-pulse" />
+            <span>Active Apple CDN Downloads ({activeDownloadEntries.length})</span>
+          </div>
+          <div className="space-y-2.5">
+            {activeDownloadEntries.map((dl) => (
+              <div key={dl.key} className="space-y-1">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-mono text-[var(--wb-text)] truncate">{dl.filename}</span>
+                  <span className="font-mono text-[11px] text-blue-700 dark:text-blue-400 tabular-nums shrink-0">
+                    {dl.percent}%
+                    {dl.bytesDownloaded !== null && dl.totalBytes !== null
+                      ? ` · ${formatBytes(dl.bytesDownloaded)} / ${formatBytes(dl.totalBytes)}`
+                      : ''}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded bg-[var(--wb-surface-alt)] overflow-hidden">
+                  <div
+                    className="h-full bg-blue-600 dark:bg-blue-500 animate-bar-sheen transition-all duration-300"
+                    style={{ width: `${Math.max(4, dl.percent)}%` }}
+                  />
+                </div>
+                <div className="font-mono text-[10px] text-[var(--wb-text-muted)] truncate">
+                  {dl.stage}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* Cached IPSW Repository Table */}
@@ -466,6 +884,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
               <button
                 type="button"
                 onClick={() => setSearchQuery('')}
+                aria-label="Clear filter"
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
               >
                 <X className="h-3.5 w-3.5" />
@@ -492,6 +911,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                   <th className="px-5 py-2.5 font-medium">Firmware Archive</th>
                   <th className="px-4 py-2.5 font-medium">Class</th>
                   <th className="px-4 py-2.5 font-medium">Version / Build</th>
+                  <th className="px-4 py-2.5 font-medium">Signing</th>
                   <th className="px-4 py-2.5 font-medium">Size</th>
                   <th className="px-4 py-2.5 font-medium">Source</th>
                   <th className="px-5 py-2.5 text-right font-medium">Actions</th>
@@ -501,6 +921,11 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                 {filteredCached.map((file) => {
                   const kind = getKind(file);
                   const isSelected = selectedIpsw === file.filename;
+                  const pinned = isFilePinned(file);
+                  const signRecord = signingByFile[file.filename];
+                  const signState = signRecord?.status ?? file.signingStatus ?? null;
+                  const isCheckingSign = checkingSignFile === file.filename;
+
                   return (
                     <tr
                       key={file.filename}
@@ -511,11 +936,27 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                       }`}
                     >
                       <td className="px-5 py-3">
-                        <div className="font-mono text-xs font-medium text-[var(--wb-text)]">
-                          {file.filename}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono text-xs font-medium text-[var(--wb-text)] break-all">
+                            {file.filename}
+                          </span>
+                          {pinned && (
+                            <span
+                              title="Pinned — protected from automatic cache purge"
+                              className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+                            >
+                              <Pin className="h-2.5 w-2.5" />
+                              PINNED
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 font-mono text-[11px] text-[var(--wb-text-muted)]">
-                          {file.verified ? 'SHA-1 Verified' : 'Local Archive'} · {formatDateShort(file.downloadedAt)}
+                          {file.verified
+                            ? file.sha256
+                              ? 'SHA-256 Verified'
+                              : 'SHA-1 Verified'
+                            : 'Local Archive'}{' '}
+                          · {formatDateShort(file.downloadedAt)}
                         </div>
                       </td>
                       <td className="px-4 py-3 font-mono whitespace-nowrap">
@@ -525,7 +966,9 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                               ? 'text-amber-700 dark:text-amber-400 font-medium'
                               : kind === 'universal_mac'
                                 ? 'text-blue-700 dark:text-blue-400 font-medium'
-                                : 'text-[var(--wb-text-secondary)]'
+                                : kind === 'ios'
+                                  ? 'text-purple-700 dark:text-purple-400 font-medium'
+                                  : 'text-[var(--wb-text-secondary)]'
                           }
                         >
                           {kind === 'ibridge'
@@ -538,14 +981,59 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                       <td className="px-4 py-3 font-mono text-[var(--wb-text)] whitespace-nowrap tabular-nums">
                         v{file.version} <span className="text-[var(--wb-text-muted)]">({file.buildId})</span>
                       </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          {signState === 'signed' ? (
+                            <span
+                              title={signRecord?.detail ?? 'Currently signed by Apple TSS'}
+                              className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                            >
+                              <ShieldCheck className="h-3 w-3" />
+                              Signed
+                            </span>
+                          ) : signState === 'unsigned' ? (
+                            <span
+                              title={signRecord?.detail ?? 'No longer signed by Apple TSS (will fail with Error 3194)'}
+                              className="inline-flex items-center gap-1 rounded border border-red-500/40 bg-red-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-red-700 dark:text-red-300"
+                            >
+                              <ShieldAlert className="h-3 w-3" />
+                              Unsigned
+                            </span>
+                          ) : signState === 'unknown' ? (
+                            <span
+                              title={signRecord?.detail ?? 'Signing status could not be confirmed'}
+                              className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--wb-text-muted)]"
+                            >
+                              <ShieldQuestion className="h-3 w-3" />
+                              Unknown
+                            </span>
+                          ) : null}
+                          {apiBaseUrl !== undefined && (
+                            <button
+                              type="button"
+                              disabled={isCheckingSign}
+                              onClick={() => void handleCheckSigning(file)}
+                              title="Verify live Apple TSS signing window via api.ipsw.me"
+                              className="inline-flex items-center gap-1 rounded border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-2 py-0.5 text-[10px] font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] disabled:opacity-50"
+                            >
+                              {isCheckingSign ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="h-2.5 w-2.5" />
+                              )}
+                              <span>{signState ? 'Recheck' : 'Check Sign'}</span>
+                            </button>
+                          )}
+                        </div>
+                      </td>
                       <td className="px-4 py-3 font-mono text-[var(--wb-text-secondary)] whitespace-nowrap tabular-nums">
                         {formatBytes(file.sizeBytes)}
                       </td>
-                      <td className="px-4 py-3 text-[var(--wb-text-secondary)] max-w-[200px] truncate">
+                      <td className="px-4 py-3 text-[var(--wb-text-secondary)] max-w-[180px] truncate" title={file.source ?? 'Local Cache'}>
                         {file.source ?? 'Local Cache'}
                       </td>
                       <td className="px-5 py-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => {
@@ -560,11 +1048,32 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                           >
                             {isSelected ? 'Selected' : 'Use for DFU'}
                           </button>
+                          {(onPinIpsw || apiBaseUrl !== undefined) && (
+                            <button
+                              type="button"
+                              disabled={pinningFile === file.filename}
+                              onClick={() => void handleTogglePin(file)}
+                              className={`rounded border p-1.5 transition-colors disabled:opacity-50 ${
+                                pinned
+                                  ? 'border-amber-500/50 bg-amber-500/12 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                                  : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[var(--wb-text-muted)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]'
+                              }`}
+                              title={pinned ? 'Unpin IPSW (allow auto-purge)' : 'Pin IPSW (protect from auto-purge)'}
+                              aria-label={pinned ? `Unpin ${file.filename}` : `Pin ${file.filename}`}
+                            >
+                              {pinned ? (
+                                <PinOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Pin className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => void onDeleteIpsw(file.filename)}
+                            onClick={() => setPendingDeleteFile(file)}
                             className="rounded border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1.5 text-[var(--wb-text-muted)] hover:border-red-500/50 hover:text-red-600 dark:hover:text-red-400"
                             title="Remove from local cache"
+                            aria-label={`Delete ${file.filename}`}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -609,37 +1118,60 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
 
           {/* Monitored Folders */}
           <div className="space-y-1.5">
-            {(systemScan?.folders ?? []).map((folder) => (
-              <div
-                key={folder.id}
-                className="flex items-center justify-between gap-3 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-2 text-xs"
-              >
-                <div className="min-w-0">
-                  <div className="font-medium text-[var(--wb-text)]">{folder.label}</div>
-                  <div className="font-mono text-[11px] text-[var(--wb-text-muted)] truncate">{folder.path}</div>
+            {(systemScan?.folders ?? []).map((folder) => {
+              const isCustomFolder =
+                folder.id.startsWith('custom') || customFolderSet.has(folder.path);
+              return (
+                <div
+                  key={folder.id}
+                  className="flex items-center justify-between gap-3 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-[var(--wb-text)]">{folder.label}</span>
+                      {isCustomFolder && (
+                        <span className="rounded bg-blue-500/12 px-1.5 py-0.5 font-mono text-[10px] text-blue-700 dark:text-blue-300">
+                          Custom
+                        </span>
+                      )}
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--wb-text-muted)] truncate">{folder.path}</div>
+                  </div>
+                  <div className="flex items-center gap-2 font-mono text-xs whitespace-nowrap shrink-0 tabular-nums">
+                    {folder.error ? (
+                      <span
+                        title={folder.error}
+                        className={
+                          folder.error.startsWith('Skipped')
+                            ? 'text-[var(--wb-text-muted)]'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }
+                      >
+                        {folder.error.startsWith('Skipped') ? 'Optional (FDA)' : 'No Access'}
+                      </span>
+                    ) : !folder.exists ? (
+                      <span className="text-[var(--wb-text-muted)]">Not Present</span>
+                    ) : (
+                      <span className={folder.foundCount > 0 ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-[var(--wb-text-muted)]'}>
+                        {folder.foundCount} IPSW
+                      </span>
+                    )}
+                    {isCustomFolder && onRemoveCustomFolder && (
+                      <button
+                        type="button"
+                        disabled={removingFolderPath === folder.path}
+                        onClick={() => void handleRemoveFolder(folder.path)}
+                        title={`Remove custom folder ${folder.path}`}
+                        aria-label={`Remove custom folder ${folder.path}`}
+                        className="rounded border border-[var(--wb-border)] bg-[var(--wb-surface)] p-1 text-[var(--wb-text-muted)] hover:border-red-500/50 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="font-mono text-xs whitespace-nowrap shrink-0 tabular-nums">
-                  {folder.error ? (
-                    <span
-                      title={folder.error}
-                      className={
-                        folder.error.startsWith('Skipped')
-                          ? 'text-[var(--wb-text-muted)]'
-                          : 'text-amber-700 dark:text-amber-400'
-                      }
-                    >
-                      {folder.error.startsWith('Skipped') ? 'Optional (FDA)' : 'No Access'}
-                    </span>
-                  ) : !folder.exists ? (
-                    <span className="text-[var(--wb-text-muted)]">Not Present</span>
-                  ) : (
-                    <span className={folder.foundCount > 0 ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-[var(--wb-text-muted)]'}>
-                      {folder.foundCount} IPSW
-                    </span>
-                  )}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Discovered Files List */}
@@ -648,7 +1180,7 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
               <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--wb-text-muted)]">
                 Discovered on Disk ({discoveredFiles.length})
               </div>
-              <div className="max-h-44 overflow-auto divide-y divide-[var(--wb-border)] rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)]">
+              <div className="max-h-48 overflow-auto divide-y divide-[var(--wb-border)] rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)]">
                 {discoveredFiles.map((item) => (
                   <div key={item.sourcePath} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
                     <div className="min-w-0">
@@ -663,14 +1195,28 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                         <span>Cached</span>
                       </span>
                     ) : (
-                      <button
-                        type="button"
-                        disabled={isPullingSystem}
-                        onClick={() => void onPullSystemIpsw([item.sourcePath], 'link')}
-                        className="rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0"
-                      >
-                        Pull to Cache
-                      </button>
+                      <div className="inline-flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isPullingSystem}
+                          onClick={() => void onPullSystemIpsw([item.sourcePath], 'link')}
+                          title="Create instant zero-disk-space symlink in ./ipsw_cache"
+                          className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Link2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                          <span>Symlink</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isPullingSystem}
+                          onClick={() => void onPullSystemIpsw([item.sourcePath], 'copy')}
+                          title="Copy full archive into ./ipsw_cache (stays intact if external drive is ejected)"
+                          className="inline-flex items-center gap-1 rounded border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2 py-1 text-[11px] font-medium text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)] disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Copy className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                          <span>Copy</span>
+                        </button>
+                      </div>
                     )}
                   </div>
                 ))}
@@ -720,7 +1266,13 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
                 type="text"
                 value={lookupIdentifier}
                 onChange={(e) => setLookupIdentifier(e.target.value)}
-                placeholder={activeDevice?.productType ?? 'MacBookAir10,1 or iBridge2,14'}
+                placeholder={
+                  activeDevice?.productType &&
+                  activeDevice.productType !== 'Unknown' &&
+                  activeDevice.productType !== 'Apple Silicon / T2 Target'
+                    ? activeDevice.productType
+                    : 'MacBookAir10,1 or iBridge2,14'
+                }
                 className="flex-1 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-3 py-2 font-mono text-xs text-[var(--wb-text)] placeholder:text-[var(--wb-text-muted)] focus:border-blue-500 focus:outline-none"
               />
               <button
@@ -734,18 +1286,19 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             </form>
           </div>
 
-          {/* Drag-and-Drop IPSW Importer */}
+          {/* Drag-and-Drop IPSW Importer with XHR Progress & Cancel */}
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              setIsDragging(true);
+              if (!uploading) setIsDragging(true);
             }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={(e) => {
               e.preventDefault();
               setIsDragging(false);
+              if (uploading) return;
               const f = e.dataTransfer.files?.[0];
-              if (f && f.name.toLowerCase().endsWith('.ipsw')) {
+              if (f) {
                 void handleFileUpload(f);
               }
             }}
@@ -768,22 +1321,101 @@ export const IpswManagerPage: React.FC<IpswManagerPageProps> = ({
             />
             <Upload className="mx-auto h-6 w-6 text-[var(--wb-text-muted)]" />
             <div className="mt-2 text-xs font-semibold text-[var(--wb-text)]">
-              {uploading ? 'Importing IPSW into ./ipsw_cache...' : 'Drop Offline .ipsw Archive Here'}
+              {uploading
+                ? `Importing ${uploadFilename || 'IPSW'}...`
+                : 'Drop Offline .ipsw Archive Here'}
             </div>
             <p className="mt-1 text-[11px] text-[var(--wb-text-secondary)]">
-              Computes SHA-1 hash and reads BuildManifest.plist automatically.
+              Computes SHA-1 &amp; SHA-256 hashes and parses BuildManifest.plist automatically.
             </p>
-            <button
-              type="button"
-              disabled={uploading}
-              onClick={() => fileInputRef.current?.click()}
-              className="mt-3 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3.5 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 transition-colors"
-            >
-              Browse Local .ipsw File
-            </button>
+
+            {uploading ? (
+              <div className="mt-4 space-y-2 text-left">
+                <div className="flex items-center justify-between font-mono text-[11px] text-[var(--wb-text-secondary)] tabular-nums">
+                  <span>{uploadProgress}%</span>
+                  <span>
+                    {uploadSpeedMbps !== null ? `${uploadSpeedMbps.toFixed(1)} MB/s` : 'Streaming...'}
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded bg-[var(--wb-surface-alt)] overflow-hidden">
+                  <div
+                    className="h-full bg-blue-600 dark:bg-blue-500 transition-all duration-200"
+                    style={{ width: `${Math.max(2, uploadProgress)}%` }}
+                  />
+                </div>
+                {apiBaseUrl !== undefined && (
+                  <div className="flex justify-center pt-1">
+                    <button
+                      type="button"
+                      onClick={handleCancelUpload}
+                      className="inline-flex items-center gap-1 rounded-md border border-red-500/45 bg-red-500/10 px-3 py-1 text-[11px] font-medium text-red-700 hover:bg-red-500/20 dark:text-red-300"
+                    >
+                      <X className="h-3 w-3" />
+                      <span>Cancel Upload</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+                className="mt-3 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3.5 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 transition-colors"
+              >
+                Browse Local .ipsw File
+              </button>
+            )}
+
+            {uploadError && (
+              <div
+                role="alert"
+                className="mt-3 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-left text-[11px] text-red-700 dark:text-red-300"
+              >
+                {uploadError}
+              </div>
+            )}
+            {uploadNotice && !uploadError && (
+              <div
+                role="status"
+                className="mt-3 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-left text-[11px] text-emerald-700 dark:text-emerald-300"
+              >
+                {uploadNotice}
+              </div>
+            )}
           </div>
         </section>
       </div>
+
+      {/* Delete IPSW Confirmation Dialog */}
+      <ConfirmDialog
+        open={pendingDeleteFile !== null}
+        title="Delete Cached IPSW Archive?"
+        description={
+          pendingDeleteFile
+            ? `Remove "${pendingDeleteFile.filename}" (${formatBytes(pendingDeleteFile.sizeBytes)}) from ./ipsw_cache?${
+                isFilePinned(pendingDeleteFile)
+                  ? ' This archive is currently PINNED.'
+                  : ''
+              }${
+                selectedIpsw === pendingDeleteFile.filename
+                  ? ' It is also currently selected for DFU Restore.'
+                  : ''
+              } Symlinked files only remove the local link; copied/downloaded archives are permanently deleted.`
+            : ''
+        }
+        confirmLabel="Delete Archive"
+        cancelLabel="Keep Archive"
+        tone="danger"
+        onCancel={() => setPendingDeleteFile(null)}
+        onConfirm={async () => {
+          if (!pendingDeleteFile) return;
+          const targetName = pendingDeleteFile.filename;
+          await onDeleteIpsw(targetName);
+          setRecentlyUploaded((prev) => prev.filter((item) => item.filename !== targetName));
+          setPendingDeleteFile(null);
+        }}
+      />
     </div>
   );
 };

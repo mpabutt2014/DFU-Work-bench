@@ -1,15 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Archive,
   ArrowRight,
   Check,
   CheckCircle2,
   Clipboard,
+  Copy,
   Cpu,
   Download,
   FilePlus2,
   FileText,
   HardDrive,
   Laptop,
+  Loader2,
   RefreshCw,
   Save,
   ShieldAlert,
@@ -46,9 +49,61 @@ interface ActiveUsbTargetPageProps {
   onRefreshDevices: () => Promise<void>;
   activeJob: RestoreJobState | null;
   apiBaseUrl: string;
+  serialActive?: boolean;
+  serialPort?: string | null;
+  authToken?: string | null;
 }
 
 type BusNodeId = 'host' | 'bus' | 'dfu' | 'target';
+
+function formatHostEndpoint(apiBaseUrl: string): string {
+  try {
+    const u = new URL(apiBaseUrl);
+    return u.host || apiBaseUrl;
+  } catch {
+    return apiBaseUrl || '127.0.0.1:8765';
+  }
+}
+
+function getArchLabels(dev: ConnectedDevice): {
+  shortBadge: string;
+  fullLabel: string;
+  ipswMatchedLabel: string;
+  ipswRequiredLabel: string;
+  isT2: boolean;
+  isIos: boolean;
+} {
+  const isT2 = dev.requiredFirmwareKind === 'ibridge' || dev.architecture === 'ibridge_t2';
+  const isIos = dev.requiredFirmwareKind === 'ios' || dev.architecture === 'ios';
+  if (isT2) {
+    return {
+      shortBadge: 'T2',
+      fullLabel: 'Apple T2 / iBridgeOS',
+      ipswMatchedLabel: 'iBridge MATCHED',
+      ipswRequiredLabel: 'iBridgeOS IPSW',
+      isT2: true,
+      isIos: false,
+    };
+  }
+  if (isIos) {
+    return {
+      shortBadge: 'iOS',
+      fullLabel: 'Apple iOS / iPadOS',
+      ipswMatchedLabel: 'iOS IPSW MATCHED',
+      ipswRequiredLabel: 'iOS / iPadOS IPSW',
+      isT2: false,
+      isIos: true,
+    };
+  }
+  return {
+    shortBadge: 'M-Series',
+    fullLabel: 'Apple Silicon / UniversalMac',
+    ipswMatchedLabel: 'UniversalMac MATCHED',
+    ipswRequiredLabel: 'UniversalMac IPSW',
+    isT2: false,
+    isIos: false,
+  };
+}
 
 export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
   health,
@@ -66,6 +121,9 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
   onRefreshDevices,
   activeJob,
   apiBaseUrl,
+  serialActive,
+  serialPort,
+  authToken = null,
 }) => {
   const [selectedNode, setSelectedNode] = useState<BusNodeId>('target');
   const [activeSubTab, setActiveSubTab] = useState<'history' | 'notes'>('history');
@@ -78,32 +136,60 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
   const [savingNotes, setSavingNotes] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [exportingBundle, setExportingBundle] = useState(false);
 
   const [viewingLogFile, setViewingLogFile] = useState<string | null>(null);
   const [viewingLogContent, setViewingLogContent] = useState('');
   const [loadingLogContent, setLoadingLogContent] = useState(false);
 
+  const logAbortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
-    setSerialDraft(activeDevice?.serialNumber ?? '');
-    setNotesDraft(activeDevice?.repairNotes ?? '');
+    return () => {
+      logAbortRef.current?.abort();
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  // Reset open attempt log & edit state ONLY when switching target ECID (not on serial/notes saves)
+  useEffect(() => {
+    logAbortRef.current?.abort();
     setEditingSerial(false);
     setViewingLogFile(null);
     setViewingLogContent('');
-  }, [activeDevice?.ecid, activeDevice?.serialNumber, activeDevice?.repairNotes]);
+    setLoadingLogContent(false);
+  }, [activeDevice?.ecid]);
+
+  // Sync serial draft when ECID or stored serial updates (unless actively editing)
+  useEffect(() => {
+    if (!editingSerial) {
+      setSerialDraft(activeDevice?.serialNumber ?? '');
+    }
+  }, [activeDevice?.ecid, activeDevice?.serialNumber, editingSerial]);
+
+  // Sync notes draft when ECID or saved notes update
+  useEffect(() => {
+    setNotesDraft(activeDevice?.repairNotes ?? '');
+  }, [activeDevice?.ecid, activeDevice?.repairNotes]);
 
   const copyValue = async (key: string, val: string) => {
     if (!val) return;
     try {
       await navigator.clipboard.writeText(val);
       setCopiedKey(key);
-      setTimeout(() => setCopiedKey(null), 1400);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey(null);
+        copyTimerRef.current = null;
+      }, 1500);
     } catch {
       // Clipboard blocked in sandboxed context
     }
   };
 
   const handleSaveSerial = async () => {
-    if (!activeDevice || !serialDraft.trim()) return;
+    if (!activeDevice || !serialDraft.trim() || savingSerial) return;
     setSavingSerial(true);
     try {
       await onSaveSerial(activeDevice.ecid, serialDraft.trim().toUpperCase());
@@ -114,7 +200,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
   };
 
   const handleSaveNotes = async () => {
-    if (!activeDevice) return;
+    if (!activeDevice || savingNotes) return;
     setSavingNotes(true);
     try {
       await onSaveNotes(activeDevice.ecid, notesDraft);
@@ -134,6 +220,10 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
 
   const handleViewAttemptLog = async (filename: string) => {
     if (!activeDevice) return;
+    logAbortRef.current?.abort();
+    const controller = new AbortController();
+    logAbortRef.current = controller;
+
     if (previewMode) {
       setViewingLogFile(filename);
       setViewingLogContent(
@@ -153,24 +243,84 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
     setViewingLogFile(filename);
     setLoadingLogContent(true);
     try {
+      const headers: Record<string, string> = {};
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
       const res = await fetch(
-        `${apiBaseUrl}/api/devices/${encodeURIComponent(activeDevice.ecid)}/logs/${encodeURIComponent(filename)}`
+        `${apiBaseUrl}/api/devices/${encodeURIComponent(activeDevice.ecid)}/logs/${encodeURIComponent(filename)}`,
+        { headers, signal: controller.signal }
       );
       if (res.ok) {
         setViewingLogContent(await res.text());
       } else {
         setViewingLogContent(`Failed to load log file ${filename} (HTTP ${res.status}).`);
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setViewingLogContent(`Bridge unreachable while loading ${filename}.`);
     } finally {
-      setLoadingLogContent(false);
+      if (logAbortRef.current === controller) {
+        setLoadingLogContent(false);
+      }
     }
+  };
+
+  const handleExportBundle = async () => {
+    if (!activeDevice || previewMode || exportingBundle) return;
+    setExportingBundle(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const res = await fetch(
+        `${apiBaseUrl}/api/devices/${encodeURIComponent(activeDevice.ecid)}/bundle`,
+        { headers }
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `AppleDFU_Diagnostics_${activeDevice.ecid.replace(/^0x/i, '')}.zip`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch {
+      // Failed to download bundle
+    } finally {
+      setExportingBundle(false);
+    }
+  };
+
+  const handleCopyIntakeCard = async () => {
+    if (!activeDevice) return;
+    const arch = getArchLabels(activeDevice);
+    const card = [
+      '=== BENCH INTAKE CARD (AppleDFU Workbench) ===',
+      `Model        : ${activeDevice.modelName} (${activeDevice.productType})`,
+      `Architecture : ${arch.fullLabel}`,
+      `Chip / Board : ${activeDevice.chipFamily ?? activeDevice.chipId} (CPID ${activeDevice.chipId} · BDID ${activeDevice.boardId})`,
+      `ECID         : ${activeDevice.ecid} (Dec: ${activeDevice.ecidDecimal})`,
+      `Serial       : ${activeDevice.serialNumber || 'Uncached'} [${activeDevice.serialSource}]`,
+      `UDID         : ${activeDevice.udid || '—'}`,
+      `Boot Mode    : ${activeDevice.mode}`,
+      `USB Path     : ${activeDevice.usbLocation || '—'}`,
+      `Sessions     : ${activeDevice.sessionCount} total (${activeDevice.passedCount} passed / ${activeDevice.failedCount} failed)`,
+      `Auto IPSW    : ${activeDevice.recommendedIpsw ?? 'Not cached'}`,
+      activeDevice.repairNotes ? `Repair Notes : ${activeDevice.repairNotes}` : '',
+      `Timestamp    : ${new Date().toISOString()}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    await copyValue('intake-card', card);
   };
 
   const isDfu = activeDevice?.mode === 'DFU';
   const isRecovery = activeDevice?.mode === 'Recovery' || activeDevice?.mode === 'RestoreOS';
-  const isT2 = activeDevice?.requiredFirmwareKind === 'ibridge' || activeDevice?.architecture === 'ibridge_t2';
+  const archInfo = activeDevice ? getArchLabels(activeDevice) : null;
+  const isT2 = archInfo?.isT2 ?? false;
+  const isIos = archInfo?.isIos ?? false;
+
+  const liveSerialActive = serialActive ?? Boolean(health?.serialActive);
+  const liveSerialPort = serialPort ?? health?.serialPort ?? null;
+  const notesDirty = activeDevice !== null && notesDraft !== (activeDevice.repairNotes ?? '');
 
   const modeColor = isDfu
     ? 'text-amber-700 dark:text-amber-400'
@@ -215,7 +365,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             <div className="flex items-center gap-1 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1">
               {devices.map((dev) => {
                 const selected = dev.ecid === activeDevice?.ecid;
-                const devIsT2 = dev.requiredFirmwareKind === 'ibridge';
+                const devArch = getArchLabels(dev);
                 return (
                   <button
                     key={dev.ecid}
@@ -227,13 +377,51 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                         : 'text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface)] hover:text-[var(--wb-text)]'
                     }`}
                   >
-                    <span className="font-mono">{devIsT2 ? 'T2' : 'M-Series'}</span>
+                    <span className="font-mono">{devArch.shortBadge}</span>
                     <span className="mx-1.5 opacity-50">·</span>
                     <span>{dev.productType}</span>
                   </button>
                 );
               })}
             </div>
+          )}
+
+          {activeDevice && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleCopyIntakeCard()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-3 py-2 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
+              >
+                {copiedKey === 'intake-card' ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span className="text-emerald-700 dark:text-emerald-300">Intake Card Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>Copy Bench Intake Card</span>
+                  </>
+                )}
+              </button>
+
+              {!previewMode && (
+                <button
+                  type="button"
+                  disabled={exportingBundle}
+                  onClick={() => void handleExportBundle()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs font-medium text-blue-700 hover:bg-blue-500/20 dark:text-blue-300 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                >
+                  {exportingBundle ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Archive className="h-3.5 w-3.5" />
+                  )}
+                  <span>{exportingBundle ? 'Bundling...' : 'Export Diagnostics ZIP'}</span>
+                </button>
+              )}
+            </>
           )}
 
           <button
@@ -260,15 +448,23 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
               <span className="font-mono text-[var(--wb-text)]">
                 {activeDevice ? activeDevice.ecid : 'No Target Connected'}
               </span>
-              {activeDevice && (
+              {activeDevice && archInfo && (
                 <>
                   <span className="text-[var(--wb-border-strong)]">·</span>
                   <span className={`font-semibold uppercase ${modeColor}`}>
                     {activeDevice.mode} Mode
                   </span>
                   <span className="text-[var(--wb-border-strong)]">·</span>
-                  <span className={isT2 ? 'text-amber-700 dark:text-amber-300 font-medium' : 'text-blue-700 dark:text-blue-300 font-medium'}>
-                    {isT2 ? 'Apple T2 / iBridgeOS' : 'Apple Silicon / UniversalMac'}
+                  <span
+                    className={
+                      isT2
+                        ? 'text-amber-700 dark:text-amber-300 font-medium'
+                        : isIos
+                          ? 'text-violet-700 dark:text-violet-300 font-medium'
+                          : 'text-blue-700 dark:text-blue-300 font-medium'
+                    }
+                  >
+                    {archInfo.fullLabel}
                   </span>
                 </>
               )}
@@ -291,7 +487,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
               </div>
             ) : (
               <p className="text-xs text-[var(--wb-text-muted)]">
-                Connect a target MacBook or Mac desktop to the designated DFU USB-C port to begin automatic ECID session logging.
+                Connect a target MacBook, Mac desktop, or iOS device to the designated DFU USB-C port to begin automatic ECID session logging.
               </p>
             )}
           </div>
@@ -336,7 +532,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
         </div>
       </section>
 
-      {/* Interactive SVG 4-Stage USB-C Hardware Topology: Host Mac -> Central Bus -> DFU Mode -> Target Mac */}
+      {/* Interactive SVG 4-Stage USB-C Hardware Topology */}
       <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--wb-border)] px-5 py-3">
           <div className="flex items-center gap-2">
@@ -404,18 +600,20 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                   02 · Central Bus
                 </span>
-                <Zap className={`h-4 w-4 ${activeDevice ? 'text-blue-600 dark:text-blue-400' : 'text-[var(--wb-text-muted)]'}`} />
+                <Zap className={`h-4 w-4 ${activeDevice || liveSerialActive ? 'text-blue-600 dark:text-blue-400' : 'text-[var(--wb-text-muted)]'}`} />
               </div>
               <div className="mt-2 text-sm font-semibold text-[var(--wb-text)]">
                 USB-C SuperSpeed &amp; SBU
               </div>
               <div className="mt-1 font-mono text-xs text-[var(--wb-text-secondary)] truncate">
-                {activeDevice?.usbLocation ?? 'Awaiting USB-C data link'}
+                {liveSerialActive && liveSerialPort
+                  ? liveSerialPort
+                  : activeDevice?.usbLocation ?? 'Awaiting USB-C data link'}
               </div>
               <div className="mt-3 pt-2.5 border-t border-[var(--wb-border)] flex items-center justify-between font-mono text-[11px]">
                 <span className="text-[var(--wb-text-muted)]">CC VDM · 1.2V UART</span>
-                <span className={activeDevice ? 'text-blue-700 dark:text-blue-400 font-semibold' : 'text-[var(--wb-text-muted)]'}>
-                  {activeDevice ? 'LINKED' : 'IDLE'}
+                <span className={liveSerialActive ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : activeDevice ? 'text-blue-700 dark:text-blue-400 font-semibold' : 'text-[var(--wb-text-muted)]'}>
+                  {liveSerialActive ? 'UART LIVE' : activeDevice ? 'LINKED' : 'IDLE'}
                 </span>
               </div>
             </button>
@@ -452,7 +650,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
               </div>
             </button>
 
-            {/* Node 4: Target Mac SoC */}
+            {/* Node 4: Target SoC */}
             <button
               type="button"
               onClick={() => setSelectedNode('target')}
@@ -464,9 +662,19 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             >
               <div className="flex items-center justify-between">
                 <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
-                  04 · Target Mac
+                  04 · Target Hardware
                 </span>
-                <Cpu className={`h-4 w-4 ${activeDevice ? (isT2 ? 'text-amber-600 dark:text-amber-400' : 'text-blue-600 dark:text-blue-400') : 'text-[var(--wb-text-muted)]'}`} />
+                <Cpu
+                  className={`h-4 w-4 ${
+                    activeDevice
+                      ? isT2
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : isIos
+                          ? 'text-violet-600 dark:text-violet-400'
+                          : 'text-blue-600 dark:text-blue-400'
+                      : 'text-[var(--wb-text-muted)]'
+                  }`}
+                />
               </div>
               <div className="mt-2 text-sm font-semibold text-[var(--wb-text)] truncate">
                 {activeDevice ? activeDevice.modelName : 'No Target Detected'}
@@ -479,11 +687,9 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
               <div className="mt-3 pt-2.5 border-t border-[var(--wb-border)] flex items-center justify-between font-mono text-[11px]">
                 <span className="text-[var(--wb-text-muted)]">Auto IPSW Route</span>
                 <span className={activeDevice?.recommendedIpsw ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-amber-700 dark:text-amber-400 font-semibold'}>
-                  {activeDevice
+                  {activeDevice && archInfo
                     ? activeDevice.recommendedIpsw
-                      ? isT2
-                        ? 'iBridge MATCHED'
-                        : 'UniversalMac MATCHED'
+                      ? archInfo.ipswMatchedLabel
                       : 'NEEDS CACHE'
                     : 'WAITING'}
                 </span>
@@ -539,7 +745,8 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                   {health ? `${health.hostName ?? 'macOS Host'} (${health.arch})` : 'Local Host (Preview Mode)'}
                 </div>
                 <div className="mt-1 text-xs text-[var(--wb-text-secondary)]">
-                  Local FastAPI hardware daemon on <span className="font-mono text-[var(--wb-text)]">127.0.0.1:8765</span>.
+                  Local FastAPI hardware daemon on{' '}
+                  <span className="font-mono text-[var(--wb-text)]">{formatHostEndpoint(apiBaseUrl)}</span>.
                 </div>
               </div>
               <div>
@@ -588,10 +795,12 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                   Serial Debug Channel
                 </div>
                 <div className="mt-1 font-mono text-sm text-[var(--wb-text)]">
-                  {health?.serialPort ?? '/dev/cu.debug-console (115200 8N1)'}
+                  {liveSerialPort ?? '/dev/cu.debug-console (115200 8N1)'}
                 </div>
                 <p className="mt-1 text-xs text-[var(--wb-text-secondary)]">
-                  {health?.serialActive ? 'Active UART stream capturing live boot logs.' : 'Idle — attach from USB-C Serial Console.'}
+                  {liveSerialActive
+                    ? 'Active UART stream capturing live boot logs.'
+                    : 'Idle — attach from USB-C Serial Console.'}
                 </p>
               </div>
               <div className="flex items-center gap-2 md:justify-end">
@@ -666,10 +875,10 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-4 py-2">
                   <div>
                     <div className="text-sm font-medium text-[var(--wb-text)]">
-                      Awaiting Apple Silicon or Intel T2 target on USB-C DFU port
+                      Awaiting Apple Silicon, Intel T2, or iOS target on USB-C DFU port
                     </div>
                     <p className="mt-1 text-xs text-[var(--wb-text-secondary)]">
-                      Plug a SuperSpeed USB-C cable into the target Mac’s DFU port. The workbench automatically distinguishes T2 (0x8012) from M1–M4 and selects the matching IPSW.
+                      Plug a USB-C data cable into the target Mac’s DFU port. The workbench automatically distinguishes T2 (0x8012), M1–M4, and iOS devices and selects the matching IPSW.
                     </p>
                   </div>
                   <button
@@ -694,7 +903,11 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                           className="text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
                           title="Copy ECID"
                         >
-                          {copiedKey === 'ecid' ? <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> : <Clipboard className="h-3.5 w-3.5" />}
+                          {copiedKey === 'ecid' ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <Clipboard className="h-3.5 w-3.5" />
+                          )}
                         </button>
                       </div>
                       <div className="mt-1 font-mono text-xs font-semibold text-[var(--wb-text)] break-all tabular-nums">
@@ -705,18 +918,34 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                       </div>
                     </div>
 
-                    {/* Hardware Serial Number with inline edit */}
+                    {/* Hardware Serial Number with Copy + inline edit (Enter/Escape) */}
                     <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3">
                       <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                         <span>Hardware Serial ({activeDevice.serialSource})</span>
                         {!editingSerial && (
-                          <button
-                            type="button"
-                            onClick={() => setEditingSerial(true)}
-                            className="text-blue-600 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300 font-sans normal-case text-[11px]"
-                          >
-                            Edit
-                          </button>
+                          <div className="flex items-center gap-2">
+                            {activeDevice.serialNumber && (
+                              <button
+                                type="button"
+                                onClick={() => void copyValue('serial', activeDevice.serialNumber)}
+                                className="text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
+                                title="Copy Serial Number"
+                              >
+                                {copiedKey === 'serial' ? (
+                                  <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                                ) : (
+                                  <Clipboard className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setEditingSerial(true)}
+                              className="text-blue-600 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300 font-sans normal-case text-[11px]"
+                            >
+                              Edit
+                            </button>
+                          </div>
                         )}
                       </div>
                       {editingSerial ? (
@@ -725,14 +954,25 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                             type="text"
                             value={serialDraft}
                             onChange={(e) => setSerialDraft(e.target.value)}
-                            className="w-full rounded border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2 py-1 font-mono text-xs text-[var(--wb-text)] uppercase"
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleSaveSerial();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setEditingSerial(false);
+                                setSerialDraft(activeDevice.serialNumber);
+                              }
+                            }}
+                            autoFocus
+                            className="w-full rounded border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2 py-1 font-mono text-xs text-[var(--wb-text)] uppercase focus:border-blue-500 focus:outline-none"
                             placeholder="C02..."
                           />
                           <button
                             type="button"
                             disabled={savingSerial}
                             onClick={() => void handleSaveSerial()}
-                            className="rounded bg-blue-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-blue-500"
+                            className="rounded bg-blue-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-blue-500 disabled:opacity-50"
                           >
                             Save
                           </button>
@@ -742,6 +982,7 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                               setEditingSerial(false);
                               setSerialDraft(activeDevice.serialNumber);
                             }}
+                            aria-label="Cancel serial edit"
                             className="text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
                           >
                             <X className="h-3.5 w-3.5" />
@@ -775,13 +1016,16 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                       <div className="text-[11px] uppercase tracking-wider text-[var(--wb-text-muted)]">
                         Auto-Selected IPSW
                       </div>
-                      <div className="mt-1 font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400 truncate" title={activeDevice.recommendedIpsw ?? ''}>
+                      <div
+                        className="mt-1 font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400 truncate"
+                        title={activeDevice.recommendedIpsw ?? ''}
+                      >
                         {activeDevice.recommendedIpsw ?? 'Not cached locally'}
                       </div>
                       <div className="mt-0.5 font-mono text-[11px] text-[var(--wb-text-secondary)]">
                         {activeDevice.recommendedIpsw
                           ? `v${activeDevice.recommendedIpswVersion ?? '?'} (${activeDevice.recommendedIpswBuild ?? '?'})`
-                          : `Requires ${isT2 ? 'iBridgeOS' : 'UniversalMac'} IPSW`}
+                          : `Requires ${archInfo?.ipswRequiredLabel ?? 'matching IPSW'}`}
                       </div>
                     </div>
                   </div>
@@ -844,13 +1088,16 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
               <button
                 type="button"
                 onClick={() => setActiveSubTab('notes')}
-                className={`border-b-2 px-3 pb-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 border-b-2 px-3 pb-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   activeSubTab === 'notes'
                     ? 'border-blue-600 dark:border-blue-500 text-[var(--wb-text)]'
                     : 'border-transparent text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]'
                 }`}
               >
-                Technician Notes &amp; ECID Log Files ({activeDevice.sessionLogFiles.length})
+                <span>Technician Notes &amp; ECID Log Files ({activeDevice.sessionLogFiles.length})</span>
+                {notesDirty && (
+                  <span className="h-2 w-2 rounded-full bg-amber-500" title="Unsaved notes" />
+                )}
               </button>
             </div>
             <button
@@ -963,7 +1210,11 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
                       <span className="font-mono text-xs text-slate-100">{viewingLogFile}</span>
                       <button
                         type="button"
-                        onClick={() => setViewingLogFile(null)}
+                        onClick={() => {
+                          logAbortRef.current?.abort();
+                          setViewingLogFile(null);
+                        }}
+                        aria-label="Close attempt log"
                         className="text-slate-400 hover:text-slate-200"
                       >
                         <X className="h-4 w-4" />
@@ -978,19 +1229,32 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
             ) : (
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
                 <div className="space-y-2.5">
-                  <label className="block text-xs font-medium text-[var(--wb-text-secondary)]">
-                    Persistent Bench Repair Notes (cached by ECID {activeDevice.ecid})
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-[var(--wb-text-secondary)]">
+                      Persistent Bench Repair Notes (cached by ECID {activeDevice.ecid})
+                    </label>
+                    {notesDirty && (
+                      <span className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                        Unsaved changes
+                      </span>
+                    )}
+                  </div>
                   <textarea
                     rows={5}
                     value={notesDraft}
                     onChange={(e) => setNotesDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && notesDirty) {
+                        e.preventDefault();
+                        void handleSaveNotes();
+                      }
+                    }}
                     placeholder="Record USB-C ammeter readings (e.g. 20V 0.08A), board rail checks, liquid damage notes, or Revive results..."
                     className="w-full rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] p-3 text-xs leading-relaxed text-[var(--wb-text)] placeholder:text-[var(--wb-text-muted)] focus:border-blue-500 focus:outline-none"
                   />
                   <button
                     type="button"
-                    disabled={savingNotes}
+                    disabled={savingNotes || !notesDirty}
                     onClick={() => void handleSaveNotes()}
                     className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
                   >

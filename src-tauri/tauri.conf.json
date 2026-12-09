@@ -19,7 +19,8 @@
         "minWidth": 1024,
         "minHeight": 680,
         "resizable": true,
-        "fullscreen": false
+        "fullscreen": false,
+        "create": false
       }
     ],
     "security": {
@@ -46,6 +47,7 @@
       "../version.json"
     ],
     "macOS": {
+      "bundleVersion": "280",
       "minimumSystemVersion": "12.0",
       "entitlements": "Entitlements.plist"
     }

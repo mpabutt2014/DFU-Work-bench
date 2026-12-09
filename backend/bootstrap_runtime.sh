@@ -33,11 +33,12 @@ mkdir -p \
   "${TOOLS_DIR}" \
   "${DATA_DIR}/ipsw_cache" \
   "${DATA_DIR}/device_db/sessions" \
-  "${DATA_DIR}/serial_logs"
+  "${DATA_DIR}/serial_logs" \
+  "${DATA_DIR}/logs"
 
 # Copy any pre-built tools bundled inside the .app Resources if present
 if [[ -d "${SCRIPT_DIR}/../tools" ]]; then
-  for bin in macvdmtool cfgutil irecovery ideviceinfo idevicesyslog; do
+  for bin in macvdmtool cfgutil irecovery ideviceinfo idevicesyslog idevicerestore; do
     if [[ -x "${SCRIPT_DIR}/../tools/${bin}" && ! -e "${TOOLS_DIR}/${bin}" ]]; then
       cp -f "${SCRIPT_DIR}/../tools/${bin}" "${TOOLS_DIR}/${bin}" 2>/dev/null || true
       chmod +x "${TOOLS_DIR}/${bin}" 2>/dev/null || true
@@ -100,14 +101,24 @@ prepare_python_runtime() {
     "${PYTHON_BIN}" -m venv "${VENV_DIR}"
   fi
 
-  # Verify core modules before hitting network so subsequent launches are instant
-  if "${VENV_DIR}/bin/python" -c "import fastapi, uvicorn, aiohttp, serial" >/dev/null 2>&1; then
+  # Verify ALL required modules before skipping pip install so subsequent launches are instant
+  if "${VENV_DIR}/bin/python" -c "import fastapi, uvicorn, aiohttp, serial, pydantic, multipart, websockets" >/dev/null 2>&1; then
     log "Embedded Python engine dependencies verified."
   elif [[ -f "${REQ_FILE}" ]]; then
     log "Installing embedded Python engine dependencies..."
-    "${VENV_DIR}/bin/pip" install --upgrade pip --quiet || true
-    "${VENV_DIR}/bin/pip" install -r "${REQ_FILE}" --quiet
+    "${VENV_DIR}/bin/pip" install --upgrade pip || log "Warning: pip self-upgrade failed; continuing with existing pip."
+    if ! "${VENV_DIR}/bin/pip" install -r "${REQ_FILE}"; then
+      log "ERROR: Failed to install required Python dependencies from ${REQ_FILE}."
+      exit 1
+    fi
+    if ! "${VENV_DIR}/bin/python" -c "import fastapi, uvicorn, aiohttp, serial, pydantic, multipart, websockets"; then
+      log "ERROR: Python dependency verification failed after pip install."
+      exit 1
+    fi
     log "Embedded Python engine ready."
+  else
+    log "ERROR: requirements.txt not found at ${REQ_FILE}."
+    exit 1
   fi
 }
 
@@ -125,6 +136,7 @@ install_native_tools() {
       "libusbmuxd"
       "libimobiledevice"
       "libirecovery"
+      "idevicerestore"
       "picocom"
     )
     for formula in "${FORMULAS[@]}"; do

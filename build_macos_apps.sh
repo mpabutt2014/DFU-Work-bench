@@ -17,7 +17,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="${ROOT_DIR}/dist-macos"
 TMP_BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appledfu-build.XXXXXX")"
-APP_VERSION="2.0.0"
+APP_VERSION="0.0.0"
 if [[ -f "${ROOT_DIR}/version.json" ]]; then
   PARSED_VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${ROOT_DIR}/version.json" | head -n 1 || true)"
   if [[ -n "${PARSED_VER}" ]]; then
@@ -54,18 +54,18 @@ for arg in "$@"; do
   esac
 done
 
-BOLD="\033[1m"
-CYAN="\033[0;36m"
-GREEN="\033[0;32m"
-YELLOW="\033[0;33m"
-RED="\033[0;31m"
-RESET="\033[0m"
+BOLD=$'\033[1m'
+CYAN=$'\033[0;36m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[0;33m'
+RED=$'\033[0;31m'
+RESET=$'\033[0m'
 
-log_step() { printf "\n${BOLD}${CYAN}==> %s${RESET}\n" "$1"; }
-log_info() { printf "${CYAN}[INFO]${RESET}  %s\n" "$1"; }
-log_ok()   { printf "${GREEN}[OK]${RESET}    %s\n" "$1"; }
-log_warn() { printf "${YELLOW}[WARN]${RESET}  %s\n" "$1"; }
-log_err()  { printf "${RED}[ERR]${RESET}   %s\n" "$1" >&2; }
+log_step() { printf '\n%s%s==> %s%s\n' "${BOLD}" "${CYAN}" "$1" "${RESET}"; }
+log_info() { printf '%s[INFO]%s  %s\n' "${CYAN}" "${RESET}" "$1"; }
+log_ok()   { printf '%s[OK]%s    %s\n' "${GREEN}" "${RESET}" "$1"; }
+log_warn() { printf '%s[WARN]%s  %s\n' "${YELLOW}" "${RESET}" "$1"; }
+log_err()  { printf '%s[ERR]%s   %s\n' "${RED}" "${RESET}" "$1" >&2; }
 
 cleanup() {
   rm -rf "${TMP_BUILD_DIR}" 2>/dev/null || true
@@ -80,10 +80,10 @@ fi
 ARCH_NAME="$(uname -m)"
 MACOS_VER="$(sw_vers -productVersion 2>/dev/null || echo 'macOS')"
 
-printf "\n${BOLD}====================================================================${RESET}\n"
-printf "${BOLD}  AppleDFU & Serial Workbench — Automated macOS .app & .dmg Builder${RESET}\n"
-printf "${BOLD}  Host: macOS %s (%s)  |  Version: v%s${RESET}\n" "${MACOS_VER}" "${ARCH_NAME}" "${APP_VERSION}"
-printf "${BOLD}====================================================================${RESET}\n"
+printf '\n%s====================================================================%s\n' "${BOLD}" "${RESET}"
+printf '%s  AppleDFU & Serial Workbench — Automated macOS .app & .dmg Builder%s\n' "${BOLD}" "${RESET}"
+printf '%s  Host: macOS %s (%s)  |  Version: v%s%s\n' "${BOLD}" "${MACOS_VER}" "${ARCH_NAME}" "${APP_VERSION}" "${RESET}"
+printf '%s====================================================================%s\n' "${BOLD}" "${RESET}"
 
 # ------------------------------------------------------------------------------
 # 1. Gather Tools & Detect Installed Xcode + Visual Studio Code
@@ -169,7 +169,7 @@ if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
 fi
 log_ok "Node.js $(node -v) / npm $(npm -v) ready"
 
-# Ensure Python 3 + backend virtual environment so the built .app launches its bridge cleanly
+# Ensure Python 3 is available on the host (apps bootstrap their own runtime venv on first launch)
 PYTHON_BIN=""
 for py_cand in python3.12 /opt/homebrew/opt/python@3.12/bin/python3.12 /usr/local/opt/python@3.12/bin/python3.12 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do
   if command -v "${py_cand}" >/dev/null 2>&1; then
@@ -188,17 +188,6 @@ if [[ -z "${PYTHON_BIN}" ]]; then
   PYTHON_BIN="$(command -v python3.12 || command -v python3)"
 fi
 log_ok "Python ready: ${PYTHON_BIN}"
-
-VENV_DIR="${ROOT_DIR}/venv"
-if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
-  log_info "Setting up local Python virtual environment at ${VENV_DIR}..."
-  "${PYTHON_BIN}" -m venv "${VENV_DIR}"
-fi
-if [[ -f "${ROOT_DIR}/backend/requirements.txt" ]]; then
-  log_info "Verifying Python hardware bridge dependencies..."
-  "${VENV_DIR}/bin/pip" install --quiet -r "${ROOT_DIR}/backend/requirements.txt"
-  log_ok "Local FastAPI hardware bridge environment ready."
-fi
 
 # ------------------------------------------------------------------------------
 # 2. Build Production Frontend Bundle (dist/)
@@ -220,13 +209,38 @@ log_ok "Frontend production bundle built at ${ROOT_DIR}/dist"
 
 mkdir -p "${OUT_DIR}"
 
+# Helper to sign a .app bundle cleanly inside-out (without deprecated --deep)
+sign_app_bundle() {
+  local app_path="$1"
+  local bundle_id="$2"
+  local entitlements_path="$3"
+  local sign_id="${APPLEDFU_CODESIGN_IDENTITY:--}"
+
+  if [[ -d "${app_path}/Contents/Resources/tools" ]]; then
+    local tool_bin
+    for tool_bin in "${app_path}/Contents/Resources/tools/"*; do
+      if [[ -f "${tool_bin}" && -x "${tool_bin}" ]]; then
+        codesign --force --sign "${sign_id}" "${tool_bin}"
+      fi
+    done
+  fi
+
+  if [[ -n "${entitlements_path}" && -f "${entitlements_path}" ]]; then
+    codesign --force --identifier "${bundle_id}" --entitlements "${entitlements_path}" --sign "${sign_id}" "${app_path}"
+  else
+    codesign --force --identifier "${bundle_id}" --sign "${sign_id}" "${app_path}"
+  fi
+}
+
 # Helper to create a drag-to-Applications DMG from any .app bundle
 create_dmg_from_app() {
   local app_path="$1"
   local dmg_path="$2"
   local volume_name="$3"
 
-  local dmg_stage="${TMP_BUILD_DIR}/dmg_$(basename "${dmg_path}" .dmg)"
+  local dmg_base
+  dmg_base="$(basename "${dmg_path}" .dmg)"
+  local dmg_stage="${TMP_BUILD_DIR}/dmg_${dmg_base}"
   rm -rf "${dmg_stage}"
   mkdir -p "${dmg_stage}"
   cp -R "${app_path}" "${dmg_stage}/"
@@ -283,6 +297,7 @@ if [[ "${BUILD_XCODE}" -eq 1 ]]; then
     cp "${ROOT_DIR}/xcode-macos/Info.plist" "${FALLBACK_APP}/Contents/Info.plist"
     xcrun swiftc \
       -O \
+      -target "$(uname -m)-apple-macos12.0" \
       -framework Cocoa \
       -framework WebKit \
       "${ROOT_DIR}/xcode-macos/Sources/main.swift" \
@@ -291,7 +306,7 @@ if [[ "${BUILD_XCODE}" -eq 1 ]]; then
     log_ok "Native Swift binary compiled via Xcode toolchain."
   fi
 
-  # Embed dist/, backend/ (including self-contained bootstrap_runtime.sh), version.json, and any local tools inside the .app bundle
+  # Embed dist/, backend/ (including self-contained bootstrap_runtime.sh), icon, version.json, and any local tools inside the .app bundle
   XCODE_APP_FINAL="${OUT_DIR}/AppleDFU Workbench (Xcode).app"
   rm -rf "${XCODE_APP_FINAL}"
   cp -R "${BUILT_XCODE_APP}" "${XCODE_APP_FINAL}"
@@ -308,6 +323,9 @@ if [[ "${BUILD_XCODE}" -eq 1 ]]; then
     cp "${ROOT_DIR}/backend/bootstrap_runtime.sh" "${RES_DIR}/backend/bootstrap_runtime.sh"
     chmod +x "${RES_DIR}/backend/bootstrap_runtime.sh"
   fi
+  if [[ -f "${ROOT_DIR}/src-tauri/icons/icon.icns" ]]; then
+    cp "${ROOT_DIR}/src-tauri/icons/icon.icns" "${RES_DIR}/AppIcon.icns"
+  fi
   if [[ -f "${ROOT_DIR}/version.json" ]]; then
     cp "${ROOT_DIR}/version.json" "${RES_DIR}/version.json"
   fi
@@ -320,13 +338,11 @@ if [[ "${BUILD_XCODE}" -eq 1 ]]; then
     done
   fi
 
-  # Sign with explicit bundle identifier and macOS USB, Serial UART, and AppleEvents entitlements
-  SIGN_ID="${APPLEDFU_CODESIGN_IDENTITY:--}"
-  if [[ -f "${ROOT_DIR}/xcode-macos/AppleDFUWorkbench.entitlements" ]]; then
-    codesign --force --deep --identifier "com.appledfu.workbench.xcode" --entitlements "${ROOT_DIR}/xcode-macos/AppleDFUWorkbench.entitlements" --sign "${SIGN_ID}" "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true
-  else
-    codesign --force --deep --identifier "com.appledfu.workbench.xcode" --sign "${SIGN_ID}" "${XCODE_APP_FINAL}" >/dev/null 2>&1 || true
-  fi
+  # Sign with explicit bundle identifier and macOS entitlements before packaging DMG
+  sign_app_bundle \
+    "${XCODE_APP_FINAL}" \
+    "com.appledfu.workbench.xcode" \
+    "${ROOT_DIR}/xcode-macos/AppleDFUWorkbench.entitlements"
 
   XCODE_DMG_FINAL="${OUT_DIR}/AppleDFU-Workbench-Xcode-v${APP_VERSION}.dmg"
   log_info "Packaging Xcode installer DMG..."
@@ -359,48 +375,37 @@ if [[ "${BUILD_VSCODE}" -eq 1 ]]; then
   fi
   log_ok "Rust ready: $(rustc --version)"
 
-  # Generate macOS .icns icon set from src-tauri/icons/icon.png if needed
+  # Generate macOS .icns icon set from src-tauri/icons/icon.png if missing
   if [[ -f "${ROOT_DIR}/src-tauri/icons/icon.png" && ! -f "${ROOT_DIR}/src-tauri/icons/icon.icns" ]]; then
     log_info "Generating macOS app icon set (.icns)..."
     (cd "${ROOT_DIR}" && npx --yes @tauri-apps/cli@^2 icon src-tauri/icons/icon.png) >/dev/null 2>&1 || true
   fi
 
-  log_info "Running Tauri v2 production bundle build (first compile takes ~1-2 min)..."
+  log_info "Running Tauri v2 production .app bundle build (first compile takes ~1-2 min)..."
   TAURI_OK=0
-  if (cd "${ROOT_DIR}" && npx --yes @tauri-apps/cli@^2 build --bundles app,dmg); then
+  if (cd "${ROOT_DIR}" && npx --yes @tauri-apps/cli@^2 build --bundles app); then
     TAURI_OK=1
-  else
-    log_warn "Tauri DMG bundler hit a macOS Finder prompt; retrying .app bundle only and packaging DMG via hdiutil..."
-    if (cd "${ROOT_DIR}" && npx --yes @tauri-apps/cli@^2 build --bundles app); then
-      TAURI_OK=1
-    fi
   fi
 
   if [[ "${TAURI_OK}" -eq 1 ]]; then
     TAURI_APP_SRC="$(find "${ROOT_DIR}/src-tauri/target/release/bundle/macos" -maxdepth 1 -name "*.app" -print -quit 2>/dev/null || true)"
-    TAURI_DMG_SRC="$(find "${ROOT_DIR}/src-tauri/target/release/bundle/dmg" -maxdepth 1 -name "*.dmg" -print -quit 2>/dev/null || true)"
 
     if [[ -n "${TAURI_APP_SRC}" && -d "${TAURI_APP_SRC}" ]]; then
       VSCODE_APP_FINAL="${OUT_DIR}/AppleDFU Workbench (VSCode-Tauri).app"
       rm -rf "${VSCODE_APP_FINAL}"
       cp -R "${TAURI_APP_SRC}" "${VSCODE_APP_FINAL}"
-      SIGN_ID="${APPLEDFU_CODESIGN_IDENTITY:--}"
-      if [[ -f "${ROOT_DIR}/src-tauri/Entitlements.plist" ]]; then
-        codesign --force --deep --identifier "com.appledfu.workbench" --entitlements "${ROOT_DIR}/src-tauri/Entitlements.plist" --sign "${SIGN_ID}" "${VSCODE_APP_FINAL}" >/dev/null 2>&1 || true
-      else
-        codesign --force --deep --identifier "com.appledfu.workbench" --sign "${SIGN_ID}" "${VSCODE_APP_FINAL}" >/dev/null 2>&1 || true
-      fi
+
+      sign_app_bundle \
+        "${VSCODE_APP_FINAL}" \
+        "com.appledfu.workbench" \
+        "${ROOT_DIR}/src-tauri/Entitlements.plist"
+
       VSCODE_APP_OUT="${VSCODE_APP_FINAL}"
       log_ok "VS Code / Tauri .app ready: ${VSCODE_APP_OUT}"
-    fi
 
-    VSCODE_DMG_FINAL="${OUT_DIR}/AppleDFU-Workbench-VSCode-Tauri-v${APP_VERSION}.dmg"
-    if [[ -n "${TAURI_DMG_SRC}" && -f "${TAURI_DMG_SRC}" ]]; then
-      cp -f "${TAURI_DMG_SRC}" "${VSCODE_DMG_FINAL}"
-      VSCODE_DMG_OUT="${VSCODE_DMG_FINAL}"
-      log_ok "VS Code / Tauri .dmg ready: ${VSCODE_DMG_OUT}"
-    elif [[ -n "${VSCODE_APP_OUT}" && -d "${VSCODE_APP_OUT}" ]]; then
-      log_info "Packaging VS Code / Tauri installer DMG via hdiutil..."
+      # Always package DMG directly from the signed VSCODE_APP_FINAL bundle
+      VSCODE_DMG_FINAL="${OUT_DIR}/AppleDFU-Workbench-VSCode-Tauri-v${APP_VERSION}.dmg"
+      log_info "Packaging VS Code / Tauri installer DMG from signed .app bundle..."
       create_dmg_from_app "${VSCODE_APP_OUT}" "${VSCODE_DMG_FINAL}" "AppleDFU Workbench (VSCode)"
       VSCODE_DMG_OUT="${VSCODE_DMG_FINAL}"
       log_ok "VS Code / Tauri .dmg ready: ${VSCODE_DMG_OUT}"
@@ -418,24 +423,24 @@ fi
 log_step "5/5 Build Summary"
 
 BUILT_COUNT=0
-printf "\n${BOLD}Generated macOS Applications & Disk Images in: %s${RESET}\n\n" "${OUT_DIR}"
+printf '\n%sGenerated macOS Applications & Disk Images in: %s%s\n\n' "${BOLD}" "${OUT_DIR}" "${RESET}"
 
 if [[ -n "${XCODE_APP_OUT}" ]]; then
-  printf "  ${GREEN}✓${RESET} Xcode .app        : %s\n" "${XCODE_APP_OUT}"
+  printf '  %s✓%s Xcode .app        : %s\n' "${GREEN}" "${RESET}" "${XCODE_APP_OUT}"
   BUILT_COUNT=$((BUILT_COUNT + 1))
 fi
 if [[ -n "${XCODE_DMG_OUT}" ]]; then
   DMG_SIZE="$(du -sh "${XCODE_DMG_OUT}" | awk '{print $1}')"
-  printf "  ${GREEN}✓${RESET} Xcode .dmg        : %s (%s)\n" "${XCODE_DMG_OUT}" "${DMG_SIZE}"
+  printf '  %s✓%s Xcode .dmg        : %s (%s)\n' "${GREEN}" "${RESET}" "${XCODE_DMG_OUT}" "${DMG_SIZE}"
   BUILT_COUNT=$((BUILT_COUNT + 1))
 fi
 if [[ -n "${VSCODE_APP_OUT}" ]]; then
-  printf "  ${GREEN}✓${RESET} VS Code/Tauri .app: %s\n" "${VSCODE_APP_OUT}"
+  printf '  %s✓%s VS Code/Tauri .app: %s\n' "${GREEN}" "${RESET}" "${VSCODE_APP_OUT}"
   BUILT_COUNT=$((BUILT_COUNT + 1))
 fi
 if [[ -n "${VSCODE_DMG_OUT}" ]]; then
   DMG_SIZE="$(du -sh "${VSCODE_DMG_OUT}" | awk '{print $1}')"
-  printf "  ${GREEN}✓${RESET} VS Code/Tauri .dmg: %s (%s)\n" "${VSCODE_DMG_OUT}" "${DMG_SIZE}"
+  printf '  %s✓%s VS Code/Tauri .dmg: %s (%s)\n' "${GREEN}" "${RESET}" "${VSCODE_DMG_OUT}" "${DMG_SIZE}"
   BUILT_COUNT=$((BUILT_COUNT + 1))
 fi
 

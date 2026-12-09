@@ -126,7 +126,10 @@ export interface IpswCacheEntry {
   buildId: string;
   sizeBytes: number;
   sha1: string;
+  sha256?: string;
   verified: boolean;
+  pinned?: boolean;
+  signingStatus?: 'signed' | 'unsigned' | 'unknown';
   downloadedAt: string;
   localPath: string;
   source?: string;
@@ -155,6 +158,7 @@ export interface WorkbenchSettings {
   autoDownloadMissingIpsw: boolean;
   autoUpdateFirmware?: boolean;
   ecidLogMode: EcidLogMode;
+  pinnedIpswFiles?: string[];
 }
 
 export interface SystemIpswScanResponse {
@@ -176,6 +180,7 @@ export interface RemoteIpswUpdate {
   buildId: string;
   url: string;
   sha1: string;
+  sha256?: string;
   sizeBytes: number;
   releaseDate: string;
   signed: boolean;
@@ -237,6 +242,7 @@ export interface RestoreJobState {
   ecid: string;
   mode: 'dfu' | 'revive' | 'restore' | 'download';
   stage: string;
+  stageKey?: 'ibss' | 'ibec' | 'sep' | 'filesystem' | 'seal' | null;
   progressPercent: number;
   toolUsed: string;
   status: JobStatus;
@@ -245,6 +251,7 @@ export interface RestoreJobState {
   failureReason?: string | null;
   diagnosis?: DfuErrorDiagnosis | null;
   logs: string[];
+  startedAt?: string | null;
   updatedAt: string;
 }
 
@@ -260,6 +267,15 @@ export interface SerialLogFrame {
   severity: SerialSeverity;
   matchedTags: string[];
   activeLogFile?: string | null;
+}
+
+export interface SerialPortMeta {
+  path: string;
+  description: string;
+  manufacturer: string;
+  vid: string | null;
+  pid: string | null;
+  isAppleDebug: boolean;
 }
 
 export interface BridgeToolsStatus {
@@ -308,6 +324,7 @@ export type InfoPullSerialSource =
   | 'live_recovery'
   | 'live_serial'
   | 'cached'
+  | 'manual'
   | 'unavailable';
 
 export interface InfoPullStageResult {
@@ -365,6 +382,53 @@ export interface InfoPullLiveState {
   error: string | null;
 }
 
+export interface PreflightCheckItem {
+  id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+}
+
+export interface PreflightReport {
+  ready: boolean;
+  ecid: string | null;
+  usbSpeed: string | null;
+  hubDetected: boolean;
+  usbPdInfo: string | null;
+  freeDiskBytes: number;
+  freeDiskGb: number;
+  checks: PreflightCheckItem[];
+  timestamp: string;
+}
+
+export interface PanicFinding {
+  id: string;
+  subsystem: string;
+  severity: 'critical' | 'high' | 'medium' | 'info';
+  title: string;
+  likelyCause: string;
+  actions: string[];
+  matchedLines: string[];
+}
+
+export interface PanicAnalysisReport {
+  matched: boolean;
+  panicType: string | null;
+  soc: string | null;
+  findings: PanicFinding[];
+  summary: string;
+}
+
+export interface IpswSigningStatus {
+  filename: string;
+  identifier: string;
+  buildId: string;
+  signed: boolean | null;
+  status: 'signed' | 'unsigned' | 'unknown';
+  checkedAt: string;
+  detail: string;
+}
+
 export type WorkbenchTheme = 'glass-light' | 'glass-dark' | 'light' | 'dark';
 
 export interface AppUpdateStatus {
@@ -418,4 +482,3 @@ export type WorkbenchPage =
   | 'serial-console'
   | 'ecid-sessions'
   | 'dfu-guide';
-

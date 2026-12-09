@@ -7,10 +7,10 @@
  * every previous release and never collides with an existing version number.
  *
  * Usage:
- *   node scripts/bump-version.mjs               # Auto-bump minor (2.0.0 -> 2.1.0 -> 2.2.0)
- *   node scripts/bump-version.mjs patch         # Bump patch (2.0.0 -> 2.0.1)
- *   node scripts/bump-version.mjs major         # Bump major (2.0.0 -> 3.0.0)
- *   node scripts/bump-version.mjs 2.5.0         # Assign explicit version (must be unused)
+ *   node scripts/bump-version.mjs               # Auto-bump minor (2.8.0 -> 2.9.0 -> 2.10.0)
+ *   node scripts/bump-version.mjs patch         # Bump patch (2.8.0 -> 2.8.1)
+ *   node scripts/bump-version.mjs major         # Bump major (2.8.0 -> 3.0.0)
+ *   node scripts/bump-version.mjs 2.9.0         # Assign explicit version (must be unused)
  *   node scripts/bump-version.mjs --sync-only   # Sync version.json to all app files without bumping
  *   node scripts/bump-version.mjs --dry-run     # Print next version without writing files
  */
@@ -50,7 +50,7 @@ function compareSemver(a, b) {
 }
 
 function computeBuildNumber([major, minor, patch], previousBuild = 0) {
-  const calculated = major * 100 + minor * 10 + patch;
+  const calculated = major * 10000 + minor * 100 + patch;
   return Math.max(calculated, previousBuild + 1);
 }
 
@@ -76,18 +76,26 @@ function bumpTuple(base, mode) {
   const [major, minor, patch] = base;
   if (mode === 'major') return [major + 1, 0, 0];
   if (mode === 'patch') return [major, minor, patch + 1];
-  return [major, minor + 1, 0]; // default: minor (2.0.0 -> 2.1.0 -> 2.2.0)
+  return [major, minor + 1, 0]; // default: minor
 }
 
 function readVersionJson() {
   const filePath = path.join(ROOT_DIR, 'version.json');
   if (!fs.existsSync(filePath)) {
-    return { version: '2.0.0', build: 200 };
+    throw new Error(`Missing required version manifest: ${filePath}`);
   }
   const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  const parsed = parseSemver(data.version);
+  if (!parsed) {
+    throw new Error(`Invalid semver "${data.version}" in ${filePath}`);
+  }
+  const build =
+    typeof data.build === 'number' && Number.isFinite(data.build)
+      ? data.build
+      : computeBuildNumber(parsed, 0);
   return {
-    version: typeof data.version === 'string' ? data.version : '2.0.0',
-    build: typeof data.build === 'number' ? data.build : 200,
+    version: formatSemver(parsed),
+    build,
   };
 }
 
@@ -107,8 +115,16 @@ function syncAllFiles(nextVersion, nextBuild) {
   // 2. package.json
   writeJsonVersion('package.json', nextVersion);
 
-  // 3. src-tauri/tauri.conf.json
-  writeJsonVersion('src-tauri/tauri.conf.json', nextVersion);
+  // 3. src-tauri/tauri.conf.json (version + bundle.macOS.bundleVersion)
+  const tauriConfPath = path.join(ROOT_DIR, 'src-tauri/tauri.conf.json');
+  if (fs.existsSync(tauriConfPath)) {
+    const tauriConf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8'));
+    tauriConf.version = nextVersion;
+    tauriConf.bundle = tauriConf.bundle || {};
+    tauriConf.bundle.macOS = tauriConf.bundle.macOS || {};
+    tauriConf.bundle.macOS.bundleVersion = String(nextBuild);
+    fs.writeFileSync(tauriConfPath, `${JSON.stringify(tauriConf, null, 2)}\n`, 'utf8');
+  }
 
   // 4. src/version.ts
   const tsPath = path.join(ROOT_DIR, 'src/version.ts');
@@ -156,7 +172,11 @@ function main() {
   const requested = positional[0] || 'minor';
 
   const currentMeta = readVersionJson();
-  const currentTuple = parseSemver(currentMeta.version) || [2, 0, 0];
+  const currentTuple = parseSemver(currentMeta.version);
+  if (!currentTuple) {
+    console.error(`Invalid current version "${currentMeta.version}" in version.json.`);
+    process.exit(1);
+  }
 
   if (syncOnly) {
     const versionStr = formatSemver(currentTuple);
@@ -186,7 +206,7 @@ function main() {
     const parsedExplicit = parseSemver(requested);
     if (!parsedExplicit) {
       console.error(
-        `Invalid version or bump mode "${requested}". Use major, minor, patch, or X.Y.Z (e.g. 2.1.0).`
+        `Invalid version or bump mode "${requested}". Use major, minor, patch, or X.Y.Z (e.g. 2.9.0).`
       );
       process.exit(1);
     }

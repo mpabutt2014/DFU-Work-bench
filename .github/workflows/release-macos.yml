@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       bump_mode:
-        description: "Version increment type (minor: 2.0.0 -> 2.1.0, patch: 2.0.0 -> 2.0.1, major: 2.0.0 -> 3.0.0)"
+        description: "Version increment type (minor: 2.8.0 -> 2.9.0, patch: 2.8.0 -> 2.8.1, major: 2.8.0 -> 3.0.0)"
         required: false
         default: "minor"
         type: choice
@@ -49,6 +49,21 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 22
+
+      - name: Verify frontend & backend tests before tagging release
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm run lint
+          npm test
+          python3 -m py_compile backend/server.py
+          python3 -m venv /tmp/release-venv
+          /tmp/release-venv/bin/pip install --quiet -r backend/requirements.txt pytest httpx
+          /tmp/release-venv/bin/pytest backend/tests
 
       - name: Assign next unique version number & sync all app manifests
         id: bump
@@ -90,10 +105,11 @@ jobs:
         (needs.auto-version.result == 'success' && needs.auto-version.outputs.should_release == 'true')
       )
     steps:
-      - name: Checkout tagged release commit
+      - name: Checkout tagged release commit with full history
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.auto-version.outputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -120,8 +136,80 @@ jobs:
           fi
           npm install --no-save @tauri-apps/cli@^2
 
-      - name: Generate macOS app icon set (.icns)
-        run: npx tauri icon src-tauri/icons/icon.png
+      - name: Verify frontend lint, unit tests, and Python backend tests
+        run: |
+          set -euo pipefail
+          npm run lint
+          npm test
+          python3 -m py_compile backend/server.py
+          python3 -m venv /tmp/release-macos-venv
+          /tmp/release-macos-venv/bin/pip install --quiet -r backend/requirements.txt pytest httpx
+          /tmp/release-macos-venv/bin/pytest backend/tests
+          rm -rf /tmp/release-macos-venv
+
+      - name: Ensure macOS app icon set (.icns) exists
+        run: |
+          set -euo pipefail
+          if [ ! -f src-tauri/icons/icon.icns ]; then
+            npx tauri icon src-tauri/icons/icon.png
+          fi
+
+      - name: Generate changelog release notes
+        id: changelog
+        run: |
+          set -euo pipefail
+          CURRENT_TAG="$(git describe --tags --exact-match 2>/dev/null || echo "${GITHUB_REF_NAME}")"
+          PREV_TAG="$(git describe --tags --abbrev=0 "${CURRENT_TAG}^" 2>/dev/null || true)"
+          if [[ -n "${PREV_TAG}" ]]; then
+            COMMITS="$(git log "${PREV_TAG}..${CURRENT_TAG}" --no-merges --grep='^chore(release):' --invert-grep --pretty=format:'- %s (%h)' || true)"
+          else
+            COMMITS="$(git log -n 20 --no-merges --grep='^chore(release):' --invert-grep --pretty=format:'- %s (%h)' || true)"
+          fi
+          if [[ -z "${COMMITS}" ]]; then
+            COMMITS="- Automated macOS Universal (.dmg & .app) release build."
+          fi
+          {
+            echo "body<<EOF_CHANGELOG"
+            echo "## AppleDFU & Serial Workbench ${CURRENT_TAG}"
+            echo ""
+            echo "Automated macOS Universal (\`.dmg\` & \`.app\`) release. Open **Helper Tools & Updates** inside AppleDFU Workbench to download and install automatically."
+            echo ""
+            echo "### What's Changed"
+            if [[ -n "${PREV_TAG}" ]]; then
+              echo "_Changes since \`${PREV_TAG}\`:_"
+              echo ""
+            fi
+            echo "${COMMITS}"
+            echo "EOF_CHANGELOG"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Configure optional Apple Developer signing & notarization
+        env:
+          RAW_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RAW_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          RAW_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
+          RAW_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${RAW_APPLE_SIGNING_IDENTITY}" ]]; then
+            echo "APPLE_SIGNING_IDENTITY=${RAW_APPLE_SIGNING_IDENTITY}" >> "${GITHUB_ENV}"
+            if [[ -n "${RAW_APPLE_CERTIFICATE}" ]]; then
+              echo "APPLE_CERTIFICATE=${RAW_APPLE_CERTIFICATE}" >> "${GITHUB_ENV}"
+            fi
+            if [[ -n "${RAW_APPLE_CERTIFICATE_PASSWORD}" ]]; then
+              echo "APPLE_CERTIFICATE_PASSWORD=${RAW_APPLE_CERTIFICATE_PASSWORD}" >> "${GITHUB_ENV}"
+            fi
+            if [[ -n "${RAW_APPLE_ID}" && -n "${RAW_APPLE_PASSWORD}" && -n "${RAW_APPLE_TEAM_ID}" ]]; then
+              echo "APPLE_ID=${RAW_APPLE_ID}" >> "${GITHUB_ENV}"
+              echo "APPLE_PASSWORD=${RAW_APPLE_PASSWORD}" >> "${GITHUB_ENV}"
+              echo "APPLE_TEAM_ID=${RAW_APPLE_TEAM_ID}" >> "${GITHUB_ENV}"
+            fi
+            echo "Apple Developer signing enabled via repository secrets."
+          else
+            echo "No APPLE_SIGNING_IDENTITY secret set — building unsigned/ad-hoc Universal macOS release."
+          fi
 
       - name: Build universal macOS .app, .dmg & publish GitHub Release
         uses: tauri-apps/tauri-action@v0
@@ -130,7 +218,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "AppleDFU Workbench v__VERSION__"
-          releaseBody: "Automated macOS Universal (.dmg & .app) release for v__VERSION__. Open **Helper Tools & Updates** inside AppleDFU Workbench to download and install automatically."
+          releaseBody: ${{ steps.changelog.outputs.body }}
           releaseDraft: false
           prerelease: false
           args: --target universal-apple-darwin

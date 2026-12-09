@@ -24,5 +24,10 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist"]
+  "exclude": [
+    "dist",
+    "dist-macos",
+    "src-tauri",
+    "venv"
+  ]
 }

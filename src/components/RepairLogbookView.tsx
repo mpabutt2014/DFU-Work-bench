@@ -1,11 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   FilePlus2,
   FileText,
+  Loader2,
   RefreshCw,
+  Save,
   Search,
+  WrapText,
   X,
   XCircle,
 } from 'lucide-react';
@@ -22,6 +28,8 @@ interface RepairLogbookViewProps {
   onCreateNewEcidLog: (ecid: string) => Promise<void>;
   apiBaseUrl: string;
   previewMode?: boolean;
+  onSaveNotes?: (ecid: string, notes: string) => Promise<void>;
+  authToken?: string | null;
 }
 
 export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
@@ -33,15 +41,39 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
   onCreateNewEcidLog,
   apiBaseUrl,
   previewMode = false,
+  onSaveNotes,
+  authToken = null,
 }) => {
   const [search, setSearch] = useState('');
   const [selectedEcid, setSelectedEcid] = useState<string | null>(
     activeEcid ?? records[0]?.ecid ?? null
   );
   const [refreshing, setRefreshing] = useState(false);
+  const [changingMode, setChangingMode] = useState(false);
+  const [creatingLog, setCreatingLog] = useState(false);
   const [viewingFile, setViewingFile] = useState<string | null>(null);
   const [viewingContent, setViewingContent] = useState('');
   const [loadingFile, setLoadingFile] = useState(false);
+  const [wrapLogLines, setWrapLogLines] = useState(true);
+  const [copiedLog, setCopiedLog] = useState(false);
+  const [exportingBundle, setExportingBundle] = useState(false);
+
+  // Inline editable repair notes state
+  const [notesDraft, setNotesDraft] = useState('');
+  const [savingNotes, setSavingNotes] = useState(false);
+  const [notesFeedback, setNotesFeedback] = useState<string | null>(null);
+
+  const logAbortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      logAbortRef.current?.abort();
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedEcid && records.length > 0) {
@@ -54,21 +86,31 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
     if (!q) return records;
     return records.filter(
       (r) =>
-        r.ecid.toLowerCase().includes(q) ||
-        r.serialNumber.toLowerCase().includes(q) ||
-        r.modelName.toLowerCase().includes(q) ||
-        r.productType.toLowerCase().includes(q)
+        (r.ecid ?? '').toLowerCase().includes(q) ||
+        (r.serialNumber ?? '').toLowerCase().includes(q) ||
+        (r.modelName ?? '').toLowerCase().includes(q) ||
+        (r.productType ?? '').toLowerCase().includes(q) ||
+        (r.repairNotes ?? '').toLowerCase().includes(q)
     );
   }, [records, search]);
 
+  // Keep right detail pane strictly synced with filtered search results
   const selectedRecord = useMemo(
     () =>
       filteredRecords.find((r) => r.ecid === selectedEcid) ??
-      records.find((r) => r.ecid === selectedEcid) ??
       filteredRecords[0] ??
       null,
-    [filteredRecords, records, selectedEcid]
+    [filteredRecords, selectedEcid]
   );
+
+  // Sync notesDraft whenever the selected ECID or its stored notes change
+  useEffect(() => {
+    setNotesDraft(selectedRecord?.repairNotes ?? '');
+    setNotesFeedback(null);
+  }, [selectedRecord?.ecid, selectedRecord?.repairNotes]);
+
+  const notesDirty =
+    selectedRecord !== null && notesDraft !== (selectedRecord.repairNotes ?? '');
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -79,7 +121,31 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
     }
   };
 
+  const handleChangeLogMode = async (mode: EcidLogMode) => {
+    if (changingMode || mode === ecidLogMode) return;
+    setChangingMode(true);
+    try {
+      await onChangeEcidLogMode(mode);
+    } finally {
+      setChangingMode(false);
+    }
+  };
+
+  const handleCreateNewLog = async (ecid: string) => {
+    if (creatingLog) return;
+    setCreatingLog(true);
+    try {
+      await onCreateNewEcidLog(ecid);
+    } finally {
+      setCreatingLog(false);
+    }
+  };
+
   const handleOpenLog = async (ecid: string, filename: string) => {
+    logAbortRef.current?.abort();
+    const controller = new AbortController();
+    logAbortRef.current = controller;
+
     setViewingFile(filename);
     if (previewMode) {
       setViewingContent(
@@ -93,16 +159,106 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
       );
       return;
     }
+
     setLoadingFile(true);
     try {
+      const headers: Record<string, string> = {};
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
       const res = await fetch(
-        `${apiBaseUrl}/api/devices/${encodeURIComponent(ecid)}/logs/${encodeURIComponent(filename)}`
+        `${apiBaseUrl}/api/devices/${encodeURIComponent(ecid)}/logs/${encodeURIComponent(filename)}`,
+        { headers, signal: controller.signal }
       );
       setViewingContent(res.ok ? await res.text() : `HTTP ${res.status} loading ${filename}`);
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setViewingContent('Unable to read log file from local bridge.');
     } finally {
-      setLoadingFile(false);
+      if (logAbortRef.current === controller) {
+        setLoadingFile(false);
+      }
+    }
+  };
+
+  const handleCopyLog = async () => {
+    if (!viewingContent) return;
+    try {
+      await navigator.clipboard.writeText(viewingContent);
+      setCopiedLog(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedLog(false);
+        copyTimerRef.current = null;
+      }, 1600);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const handleDownloadViewingLog = () => {
+    if (!viewingFile) return;
+    const blob = new Blob([viewingContent], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = viewingFile;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const handleSaveNotes = async () => {
+    if (!selectedRecord || savingNotes || !notesDirty) return;
+    setSavingNotes(true);
+    setNotesFeedback(null);
+    try {
+      if (onSaveNotes) {
+        await onSaveNotes(selectedRecord.ecid, notesDraft);
+      } else if (!previewMode) {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        const res = await fetch(
+          `${apiBaseUrl}/api/devices/${encodeURIComponent(selectedRecord.ecid)}/notes`,
+          {
+            method: 'PUT',
+            headers,
+            body: JSON.stringify({ repairNotes: notesDraft }),
+          }
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await onRefresh();
+      }
+      setNotesFeedback('Saved');
+      if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = window.setTimeout(() => {
+        setNotesFeedback(null);
+        feedbackTimerRef.current = null;
+      }, 1800);
+    } catch {
+      setNotesFeedback('Failed to save');
+    } finally {
+      setSavingNotes(false);
+    }
+  };
+
+  const handleExportBundle = async (ecid: string) => {
+    if (previewMode || exportingBundle) return;
+    setExportingBundle(true);
+    try {
+      const url = `${apiBaseUrl}/api/devices/${encodeURIComponent(ecid)}/bundle`;
+      const headers: Record<string, string> = {};
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const res = await fetch(url, { headers });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const dlUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = `AppleDFU_Diagnostics_${ecid.replace(/^0x/i, '')}.zip`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(dlUrl), 1500);
+    } catch {
+      // Fallback: open direct link if fetch failed
+    } finally {
+      setExportingBundle(false);
     }
   };
 
@@ -117,7 +273,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
               ECID Sessions &amp; Repair Log Archive
             </h1>
             <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-              Persistent ECID-to-Serial database with individual timestamped attempt logs, pass/fail verdicts, and decoded DFU faults.
+              Persistent ECID-to-Serial database with individual timestamped attempt logs, editable technician notes, and ZIP diagnostic bundles.
             </p>
           </div>
         </div>
@@ -126,8 +282,9 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
           <div className="flex items-center rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-0.5 text-xs">
             <button
               type="button"
-              onClick={() => void onChangeEcidLogMode('new_file')}
-              className={`rounded px-2.5 py-1 whitespace-nowrap shrink-0 transition-colors ${
+              disabled={changingMode}
+              onClick={() => void handleChangeLogMode('new_file')}
+              className={`rounded px-2.5 py-1 whitespace-nowrap shrink-0 transition-colors disabled:opacity-50 ${
                 ecidLogMode === 'new_file'
                   ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] font-medium shadow-xs'
                   : 'text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
@@ -137,8 +294,9 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => void onChangeEcidLogMode('append')}
-              className={`rounded px-2.5 py-1 whitespace-nowrap shrink-0 transition-colors ${
+              disabled={changingMode}
+              onClick={() => void handleChangeLogMode('append')}
+              className={`rounded px-2.5 py-1 whitespace-nowrap shrink-0 transition-colors disabled:opacity-50 ${
                 ecidLogMode === 'append'
                   ? 'bg-[var(--wb-surface)] text-[var(--wb-text)] font-medium shadow-xs'
                   : 'text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]'
@@ -171,13 +329,14 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search ECID, Serial, Model..."
+                placeholder="Search ECID, Serial, Model, Notes..."
                 className="w-full rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] py-1.5 pl-8 pr-7 font-mono text-xs text-[var(--wb-text)] placeholder:text-[var(--wb-text-muted)] focus:border-blue-500 focus:outline-none"
               />
               {search && (
                 <button
                   type="button"
                   onClick={() => setSearch('')}
+                  aria-label="Clear search"
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--wb-text-muted)] hover:text-[var(--wb-text)]"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -188,8 +347,21 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
 
           <div className="divide-y divide-[var(--wb-border)] max-h-[600px] overflow-auto">
             {filteredRecords.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[var(--wb-text-muted)]">
-                No ECID records cached yet.
+              <div className="p-6 text-center text-xs text-[var(--wb-text-muted)] space-y-2">
+                {search.trim() ? (
+                  <>
+                    <div>No ECID records match &quot;{search.trim()}&quot;.</div>
+                    <button
+                      type="button"
+                      onClick={() => setSearch('')}
+                      className="text-blue-600 dark:text-blue-400 underline underline-offset-2"
+                    >
+                      Clear search
+                    </button>
+                  </>
+                ) : (
+                  <div>No ECID records cached yet.</div>
+                )}
               </div>
             ) : (
               filteredRecords.map((rec) => {
@@ -210,7 +382,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-[var(--wb-text)] truncate">
-                        {rec.modelName}
+                        {rec.modelName || 'Unknown Apple Hardware'}
                       </span>
                       <span className="font-mono text-[11px] tabular-nums shrink-0">
                         <span className="text-emerald-700 dark:text-emerald-400">{rec.passedCount}P</span>
@@ -223,7 +395,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                     </div>
                     <div className="mt-0.5 flex items-center justify-between font-mono text-[11px] text-[var(--wb-text-muted)]">
                       <span>S/N: {rec.serialNumber || 'Uncached'}</span>
-                      <span>{rec.productType}</span>
+                      <span>{rec.productType || '—'}</span>
                     </div>
                   </button>
                 );
@@ -236,7 +408,9 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
         <section className="lg:col-span-8 space-y-4">
           {!selectedRecord ? (
             <div className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-10 text-center text-xs text-[var(--wb-text-muted)]">
-              Select an ECID record to inspect its session history and saved .log files.
+              {search.trim()
+                ? `No matching ECID records for "${search.trim()}". Clear the search filter to inspect saved targets.`
+                : 'Select an ECID record to inspect its session history and saved .log files.'}
             </div>
           ) : (
             <>
@@ -244,7 +418,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                 <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--wb-border)] pb-4">
                   <div>
                     <h2 className="text-base font-semibold text-[var(--wb-text)]">
-                      {selectedRecord.modelName}
+                      {selectedRecord.modelName || 'Unknown Apple Hardware'}
                     </h2>
                     <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--wb-text-secondary)]">
                       <span>ECID {selectedRecord.ecid}</span>
@@ -257,24 +431,83 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => void onCreateNewEcidLog(selectedRecord.ecid)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap shrink-0 transition-colors"
-                  >
-                    <FilePlus2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                    <span>New Log File</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!previewMode && (
+                      <button
+                        type="button"
+                        disabled={exportingBundle}
+                        onClick={() => void handleExportBundle(selectedRecord.ecid)}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-500/20 dark:text-blue-300 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                      >
+                        {exportingBundle ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Archive className="h-3.5 w-3.5" />
+                        )}
+                        <span>{exportingBundle ? 'Bundling...' : 'Export Diagnostics ZIP'}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={creatingLog}
+                      onClick={() => void handleCreateNewLog(selectedRecord.ecid)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <FilePlus2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>{creatingLog ? 'Creating...' : 'New Log File'}</span>
+                    </button>
+                  </div>
                 </div>
 
-                {selectedRecord.repairNotes && (
-                  <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3.5 py-2.5 text-xs text-[var(--wb-text-secondary)]">
-                    <span className="font-semibold text-[var(--wb-text-muted)] uppercase text-[10px] tracking-wider block mb-1">
-                      Technician Notes
-                    </span>
-                    {selectedRecord.repairNotes}
+                {/* Inline Editable Repair Notes */}
+                <div className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-[var(--wb-text-muted)] uppercase text-[10px] tracking-wider">
+                        Technician Repair Notes
+                      </span>
+                      {notesDirty && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300">
+                          Unsaved
+                        </span>
+                      )}
+                      {notesFeedback && (
+                        <span
+                          className={`font-mono text-[10px] ${
+                            notesFeedback === 'Saved'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-red-700 dark:text-red-400'
+                          }`}
+                        >
+                          {notesFeedback}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!notesDirty || savingNotes}
+                      onClick={() => void handleSaveNotes()}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <Save className="h-3 w-3" />
+                      <span>{savingNotes ? 'Saving...' : 'Save Notes'}</span>
+                    </button>
                   </div>
-                )}
+                  <textarea
+                    rows={2}
+                    value={notesDraft}
+                    onChange={(e) => setNotesDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && notesDirty) {
+                        e.preventDefault();
+                        void handleSaveNotes();
+                      }
+                    }}
+                    placeholder="Record board measurements, liquid damage notes, replaced ICs, or ticket ID... (Cmd/Ctrl+Enter to save)"
+                    className="w-full rounded border border-[var(--wb-border)] bg-[var(--wb-canvas)] px-2.5 py-1.5 text-xs text-[var(--wb-text)] placeholder:text-[var(--wb-text-muted)] focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
 
                 {/* Attempt History */}
                 <div className="space-y-2">
@@ -327,15 +560,17 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                                 <div className="flex items-center gap-1.5">
                                   <button
                                     type="button"
+                                    disabled={loadingFile && viewingFile === logFile}
                                     onClick={() => void handleOpenLog(selectedRecord.ecid, logFile)}
-                                    className="rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] whitespace-nowrap"
+                                    className="rounded border border-[var(--wb-border-strong)] bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] text-[var(--wb-text)] hover:bg-[var(--wb-elevated)] disabled:opacity-50 whitespace-nowrap"
                                   >
-                                    Read Log
+                                    {loadingFile && viewingFile === logFile ? 'Loading...' : 'Read Log'}
                                   </button>
                                   {!previewMode && (
                                     <a
                                       href={`${apiBaseUrl}/api/devices/${encodeURIComponent(selectedRecord.ecid)}/logs/${encodeURIComponent(logFile)}`}
                                       download={logFile}
+                                      aria-label={`Download ${logFile}`}
                                       className="inline-flex items-center gap-1 rounded border border-[var(--wb-border)] bg-[var(--wb-surface)] px-2 py-1 text-[11px] text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)]"
                                     >
                                       <Download className="h-3 w-3" />
@@ -375,8 +610,9 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                         <button
                           key={lf.filename}
                           type="button"
+                          disabled={loadingFile && viewingFile === lf.filename}
                           onClick={() => void handleOpenLog(selectedRecord.ecid, lf.filename)}
-                          className={`rounded-md border px-2.5 py-1.5 font-mono text-[11px] transition-colors ${
+                          className={`rounded-md border px-2.5 py-1.5 font-mono text-[11px] transition-colors disabled:opacity-50 ${
                             viewingFile === lf.filename
                               ? 'border-blue-600 bg-blue-600/10 text-blue-800 dark:border-blue-500 dark:bg-blue-500/15 dark:text-blue-200 font-medium'
                               : 'border-[var(--wb-border)] bg-[var(--wb-surface-alt)] text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]'
@@ -390,20 +626,70 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                 )}
               </div>
 
-              {/* Raw Log Viewer (intentionally dark terminal well) */}
+              {/* Raw Log Viewer */}
               {viewingFile && (
                 <div className="rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-terminal)] overflow-hidden animate-modal-enter">
-                  <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/95 px-4 py-2.5">
-                    <span className="font-mono text-xs text-slate-100">{viewingFile}</span>
-                    <button
-                      type="button"
-                      onClick={() => setViewingFile(null)}
-                      className="text-slate-400 hover:text-slate-200"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/95 px-4 py-2.5">
+                    <span className="font-mono text-xs text-slate-100 truncate">{viewingFile}</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setWrapLogLines((w) => !w)}
+                        className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] ${
+                          wrapLogLines
+                            ? 'border-blue-500/50 bg-blue-500/15 text-blue-300'
+                            : 'border-slate-700 bg-slate-800 text-slate-300 hover:text-white'
+                        }`}
+                        title="Toggle line wrapping"
+                      >
+                        <WrapText className="h-3 w-3" />
+                        <span>Wrap</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingFile || !viewingContent}
+                        onClick={() => void handleCopyLog()}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:border-slate-500 disabled:opacity-40"
+                      >
+                        {copiedLog ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-400" />
+                            <span className="text-emerald-400">Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingFile || !viewingContent}
+                        onClick={handleDownloadViewingLog}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:border-slate-500 disabled:opacity-40"
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>Download</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          logAbortRef.current?.abort();
+                          setViewingFile(null);
+                        }}
+                        aria-label="Close raw log viewer"
+                        className="ml-1 text-slate-400 hover:text-slate-200"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
-                  <pre className="max-h-72 overflow-auto p-4 font-mono text-[11px] leading-relaxed text-slate-200">
+                  <pre
+                    className={`max-h-72 overflow-auto p-4 font-mono text-[11px] leading-relaxed text-slate-200 ${
+                      wrapLogLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                    }`}
+                  >
                     {loadingFile ? 'Loading log file...' : viewingContent}
                   </pre>
                 </div>
