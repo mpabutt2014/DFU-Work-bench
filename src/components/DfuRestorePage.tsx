@@ -507,40 +507,50 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
 
   const isJobRunningRef = useRef(isJobRunning);
   isJobRunningRef.current = isJobRunning;
+  const displayDeviceRef = useRef(displayDevice);
+  displayDeviceRef.current = displayDevice;
 
-  const fetchPreflight = useCallback(async () => {
-    // FIX FLAW #2: Never issue preflight / USB polling requests while a restore/revive job is active
+  // Stable primitive identity keys so 1.5s WebSocket telemetry snapshots never re-trigger preflight probes
+  const deviceEcidKey = displayDevice?.ecid ?? '';
+  const deviceModeKey = displayDevice?.mode ?? '';
+  const deviceChipIdKey = displayDevice?.chipId ?? '';
+  const deviceBoardIdKey = displayDevice?.boardId ?? '';
+  const deviceBoardConfigKey = displayDevice?.boardConfig ?? '';
+
+  const fetchPreflight = useCallback(async (forceRefresh = false) => {
+    // Never issue preflight / USB polling requests while a restore/revive job is active
     if (isJobRunningRef.current) return;
+    const dev = displayDeviceRef.current;
     preflightAbortRef.current?.abort();
     const requiredGb = workflow.requiredHostDiskGb ?? (isT2Profile ? 4 : 35);
     if (previewMode) {
       setPreflightError(null);
       setPreflightReport({
-        ready: Boolean(displayDevice),
-        ecid: displayDevice?.ecid ?? null,
-        usbSpeed: displayDevice ? 'USB 2.0 High-Speed (480 Mbps DFU)' : null,
+        ready: Boolean(dev),
+        ecid: dev?.ecid ?? null,
+        usbSpeed: dev ? 'USB 2.0 High-Speed (480 Mbps DFU)' : null,
         hubDetected: false,
         usbPdInfo: 'Direct Root USB-C Port · 20.0V / 0.15A (3.0W DFU)',
         usbPdVoltage: 20.0,
         usbPdCurrent: 0.15,
         usbPdWatts: 3.0,
-        usbLocationId: displayDevice?.usbLocation ?? '0x02100000',
+        usbLocationId: dev?.usbLocation ?? '0x02100000',
         freeDiskBytes: 84 * 1024 * 1024 * 1024,
         freeDiskGb: 84.0,
         requiredDiskGb: requiredGb,
         sleepAssertionAvailable: true,
-        manifestVerification: displayDevice
+        manifestVerification: dev
           ? {
               matched: compatibleFiles.length > 0,
               chipIdMatched: true,
               boardIdMatched: true,
               variantMatched: true,
               matchedVariant: isT2Profile ? 'macOS iBridgeOS Erase/Revive' : 'macOS UniversalMac Restore',
-              boardConfig: displayDevice.boardConfig ?? (isT2Profile ? 'j140aap' : 'j616cap'),
+              boardConfig: dev.boardConfig ?? (isT2Profile ? 'j140aap' : 'j616cap'),
               recoveryOsPresent: !isT2Profile,
               detail: isT2Profile
-                ? `BuildManifest.plist verified CPID ${displayDevice.chipId} & BDID ${displayDevice.boardId} (${displayDevice.boardConfig ?? 'j140aap'})`
-                : `BuildManifest.plist verified CPID ${displayDevice.chipId}, BDID ${displayDevice.boardId} (${displayDevice.boardConfig ?? 'j616cap'}) + Paired RecoveryOS`,
+                ? `BuildManifest.plist verified CPID ${dev.chipId} & BDID ${dev.boardId} (${dev.boardConfig ?? 'j140aap'})`
+                : `BuildManifest.plist verified CPID ${dev.chipId}, BDID ${dev.boardId} (${dev.boardConfig ?? 'j616cap'}) + Paired RecoveryOS`,
             }
           : null,
         timestamp: new Date().toISOString(),
@@ -548,9 +558,9 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
           {
             id: 'usb',
             label: 'USB Direct Topology',
-            status: displayDevice ? 'pass' : 'warn',
-            detail: displayDevice
-              ? `Direct root port (${displayDevice.mode} Mode · 0 hub hops)`
+            status: dev ? 'pass' : 'warn',
+            detail: dev
+              ? `Direct root port (${dev.mode} Mode · 0 hub hops)`
               : 'Connect target Mac to verified DFU USB-C port',
           },
           {
@@ -592,8 +602,9 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
     setPreflightError(null);
     try {
       const qs = new URLSearchParams();
-      if (displayDevice?.ecid) qs.set('ecid', displayDevice.ecid);
+      if (deviceEcidKey) qs.set('ecid', deviceEcidKey);
       if (safeSelectorValue) qs.set('ipsw', safeSelectorValue);
+      if (forceRefresh) qs.set('force', '1');
       const headers: Record<string, string> = {};
       if (authToken) {
         headers.Authorization = `Bearer ${authToken}`;
@@ -618,7 +629,11 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
       }
     }
   }, [
-    displayDevice,
+    deviceEcidKey,
+    deviceModeKey,
+    deviceChipIdKey,
+    deviceBoardIdKey,
+    deviceBoardConfigKey,
     apiBaseUrl,
     authToken,
     previewMode,
@@ -637,7 +652,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
       setPreflightLoading(false);
       return;
     }
-    void fetchPreflight();
+    void fetchPreflight(preflightNonce > 0);
   }, [fetchPreflight, isJobRunning, preflightNonce]);
 
   // Auto-scroll live restore console (container-local)
@@ -1295,6 +1310,57 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             </div>
           </div>
 
+          {/* Intel T2 Recovery Mode (0x1281) Reassurance & Anti-Error-4010 Bench Checklist */}
+          {isT2Profile && displayDevice?.mode === 'Recovery' && !isJobRunning && (
+            <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="h-4 w-4 text-amber-300 shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-amber-100">
+                        Target Intel T2 Mac in Recovery Mode (0x1281) — NOT Bricked
+                      </span>
+                      <span className="rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                        BootROM &amp; iBoot Intact
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-amber-100/85 leading-relaxed">
+                      Retrying directly from a post-failure Recovery Mode (0x1281) often triggers{' '}
+                      <span className="font-mono font-semibold text-amber-200">Error 4010</span> during
+                      Stockholm SE / MacEFI SPI commit. Follow this Apple bench checklist before retrying:
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMetronomeOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300/45 bg-amber-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30 whitespace-nowrap shrink-0"
+                >
+                  <Timer className="h-3.5 w-3.5" />
+                  <span>Re-Enter DFU (3s Guide)</span>
+                </button>
+              </div>
+              <ol className="grid grid-cols-1 gap-1.5 sm:grid-cols-3 text-[11px] text-amber-100/90">
+                <li className="rounded-lg border border-amber-400/20 bg-black/25 px-2.5 py-2">
+                  <span className="font-mono font-bold text-amber-300">1. Power Rail Lock:</span> Plug a{' '}
+                  <strong className="text-white">30W–67W Apple USB-C charger</strong> into the target&apos;s{' '}
+                  <strong className="text-white">second USB-C port</strong> to stop PPBUS_G3H brownout during SPI/NAND spikes.
+                </li>
+                <li className="rounded-lg border border-amber-400/20 bg-black/25 px-2.5 py-2">
+                  <span className="font-mono font-bold text-amber-300">2. Clean BootROM DFU:</span> Hold{' '}
+                  <strong className="text-white">Power + Right Shift + Left Option + Left Control</strong> for 3s,
+                  release the 3 keys, hold Power 8–10s until mode switches to <span className="font-mono text-emerald-300">DFU (0x1227)</span>.
+                </li>
+                <li className="rounded-lg border border-amber-400/20 bg-black/25 px-2.5 py-2">
+                  <span className="font-mono font-bold text-amber-300">3. If 4010 Repeats:</span> Disconnect
+                  Trackpad/IPD flex (<span className="font-mono text-amber-200">J6700</span>) to eliminate AHT/IPD
+                  checkpoint <span className="font-mono text-amber-200">0x130C</span> rail pull-down, then flash again.
+                </li>
+              </ol>
+            </div>
+          )}
+
           {/* Side-by-Side Architecture-Tailored Action Cards: Revive vs Erase & Restore + DFU Port Hint */}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             <div
@@ -1506,7 +1572,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             <button
               type="button"
               disabled={preflightLoading || isJobRunning}
-              onClick={() => void fetchPreflight()}
+              onClick={() => void fetchPreflight(true)}
               className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text-secondary)] hover:bg-white/8 hover:text-slate-100 disabled:opacity-45"
             >
               <RefreshCw className={`h-3 w-3 ${preflightLoading ? 'animate-spin' : ''}`} />

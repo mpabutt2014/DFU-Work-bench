@@ -674,6 +674,21 @@ DFU_ERROR_KB: dict[str, dict[str, Any]] = {
             "Power-cycle target, re-enter DFU Mode, and retry with a short certified USB-C 3.2 cable.",
         ],
     },
+    "4010_RESTOREOS_DROP": {
+        "code": "4010",
+        "domain": "AMRestoreErrorDomain",
+        "title": "RestoreOS Reset Mid-Flash — Target Rebooted to Recovery (Error 4010)",
+        "stage": "RestoreOS Flash (SE / MacEFI SPI / NAND Commit)",
+        "severity": "critical",
+        "likelyCause": "Target Mac accepted the bridgeOS/macOS ASR image transfer and SE signing, then abruptly reset out of RestoreOS (0x1881) back into Recovery Mode (0x1281) before firmware commit completed. BootROM and iBoot are intact (device is NOT bricked). On Intel T2 Macs (e.g. A1932 / 820-01521), this is typically caused by: (1) PPBUS_G3H / battery power droop during high-current SPI/NAND/SEP write spikes, (2) starting from crashed Recovery Mode (0x1281) instead of clean BootROM DFU Mode (0x1227), (3) host USB polling contention, or (4) a faulty/corroded Trackpad/IPD flex cable (J6700 / checkpoint 0x130C).",
+        "steps": [
+            "REASSURANCE: Your Mac is NOT bricked — it is alive in Recovery Mode (PID 0x1281) with intact BootROM and iBoot.",
+            "Plug a 30W–67W Apple USB-C power adapter into the target Mac's SECOND USB-C port to prevent rail brownout during SPI/NAND write spikes.",
+            "Re-enter clean BootROM DFU Mode (0x1227) before retrying (Intel T2: hold Power + Right Shift + Left Option + Left Control for 3s, release the 3 keys, keep holding Power for 8–10s).",
+            "Close Finder, Apple Configurator GUI, and other USB utilities; use a direct short USB-C cable with no hubs or docks, then retry Revive/Restore.",
+            "Board-level check if Error 4010 repeats on Intel T2: disconnect the Trackpad/IPD flex cable (J6700 — eliminates AHT/IPD checkpoint 0x130C / 0xE00002C0 bus pull-down) and retry with charger attached.",
+        ],
+    },
     "4045": {
         "code": "4045",
         "domain": "AMRestoreErrorDomain",
@@ -949,6 +964,22 @@ def diagnose_dfu_failure(
         for ln in log_text.splitlines()
         if ln.strip() and not is_amp_benign_line(ln)
     ]
+
+    # Pass 0: High-specificity RestoreOS disconnect / Recovery reboot signatures
+    # Must run before generic numeric 4010 so mid-RestoreOS drops get board-level T2/AS guidance
+    # instead of being misclassified as "Sending iBEC / Personalization".
+    for line in lines:
+        low = line.lower()
+        if (
+            "restoreos device removed before restored completed" in low
+            or "restoreos device removed before restore completed" in low
+            or ("restoreos device removed" in low and "4010" in low)
+            or "failed to get board config from recovery mode device" in low
+        ):
+            return _attach_checkpoint_context(
+                _format_diagnosis(DFU_ERROR_KB["4010_RESTOREOS_DROP"], line),
+                last_checkpoint,
+            )
 
     # Pass 1: Explicit domain / error-code patterns per line
     for line in lines:
@@ -7624,7 +7655,7 @@ async def _tap_amp_agent_logs(
             "--style",
             "compact",
             "--predicate",
-            'process == "AMPDevicesAgent" OR process == "DeviceService" OR process == "Apple Configurator"',
+            'process == "AMPDevicesAgent" OR process == "com.apple.configurator.xpc.DeviceService" OR process == "DeviceService" OR process == "Apple Configurator"',
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -7744,26 +7775,28 @@ def _compute_ncm_restore_progress(
     """
     mb = max(0.0, delta_bytes / (1024.0 * 1024.0))
     if profile_id == "intel_t2":
-        # Intel T2 bridgeOS ASR payload is ~179 MB; after ASR completes, Stockholm SE + MacEFI SPI flash runs.
+        # Real measured Intel T2 bridgeOS ASR USB-NCM payload is ~240 MB over anri*,
+        # followed by ~60–190s of internal Stockholm SE + MacEFI SPI + AHT/IPD + SEP flashing.
         if delta_bytes <= 0:
             return 48, "NAND, SEP & MacEFI Init", "sep", "RestoreOS (0x1881) · Initializing NAND/SEP/MacEFI"
-        if mb >= 182.0 or (mb >= 40.0 and stalled_secs >= 6.0):
-            # Post-ASR firmware flashing (Stockholm SE 0x132F + MacEFI SPI 0x667)
-            spi_bonus = min(10, int(max(0.0, stalled_secs - 5.0) * 0.45))
-            pct = min(94, 84 + spi_bonus)
+        if mb >= 238.0 or (mb >= 60.0 and stalled_secs >= 6.0):
+            # Post-ASR firmware flashing (Stockholm SE 0x132F + MacEFI SPI 0x667 + SEP commit)
+            # Ramp gently from 83% -> 94% over ~185 seconds instead of rushing to 90% in 16s.
+            spi_bonus = min(11, int(max(0.0, stalled_secs - 5.0) * 0.06))
+            pct = min(94, 83 + spi_bonus)
             return (
                 pct,
-                "Flashing Stockholm SE & MacEFI SPI",
+                "Flashing Stockholm SE, MacEFI SPI & SEP",
                 "sep",
-                f"RestoreOS (0x1881) · ASR Sent ({mb:.0f} MB) → Flashing SE & MacEFI SPI",
+                f"RestoreOS (0x1881) · ASR Sent ({mb:.0f} MB) → Flashing SE, MacEFI SPI & SEP (do not unplug)",
             )
-        ratio = min(1.0, mb / 180.0)
+        ratio = min(1.0, mb / 240.0)
         pct = min(82, max(57, 57 + int(ratio * 25)))
         return (
             pct,
             "Streaming bridgeOS ASR Image",
             "filesystem",
-            f"RestoreOS USB-NCM · Streaming bridgeOS ASR ({mb:.1f} / ~180 MB)",
+            f"RestoreOS USB-NCM · Streaming bridgeOS ASR ({mb:.1f} / ~240 MB)",
         )
 
     # Apple Silicon UniversalMac (~11.3 GB ASR + ~2.5 GB Cryptex1 + Paired RecoveryOS)
@@ -8079,9 +8112,14 @@ def build_restore_command(
     """
     Build the exact CLI argument array for cfgutil (preferred) or idevicerestore (fallback).
     IMPORTANT:
-    - `cfgutil restore` accepts `-I <ipsw>` and `--ignore-boot-transition-timeout` (prevents 3-4 min post-erase boot-wait hang on T2 Macs with wiped SSD keys).
-    - `cfgutil revive` does NOT accept `-I` (`cfgutil: error: Unknown option 'I'`); it revives non-destructively using Apple Configurator's managed firmware service.
-    - `idevicerestore` uses `-i <decimal_ecid>` for ECID targeting (NEVER `-e`, which means --erase!). `--erase` is appended ONLY when mode == 'restore'.
+    - `cfgutil restore` uses Apple's clean standard flags: `-v -e <ECID> restore -I <ipsw>`.
+      We intentionally omit `--progress` (which dumps raw multi-line Objective-C NSDictionary
+      structs into stdout) and `--ignore-boot-transition-timeout` (an iOS passcode-locked flag;
+      T2 and Apple Silicon RestoreOS transitions are tracked cleanly via passive ioreg/netstat/XPC).
+    - `cfgutil revive` does NOT accept `-I` (`cfgutil: error: Unknown option 'I'`); it revives
+      non-destructively using Apple Configurator's managed firmware service.
+    - `idevicerestore` uses `-i <decimal_ecid>` for ECID targeting (NEVER `-e`, which means
+      --erase!). `--erase` is appended ONLY when mode == 'restore'.
     """
     if cfgutil_bin:
         if mode == "restore":
@@ -8089,19 +8127,17 @@ def build_restore_command(
                 [
                     cfgutil_bin,
                     "-v",
-                    "--progress",
                     "-e",
                     canonical_ecid,
                     "restore",
                     "-I",
                     str(ipsw_path),
-                    "--ignore-boot-transition-timeout",
                 ],
                 "cfgutil",
                 None,
             )
         return (
-            [cfgutil_bin, "-v", "--progress", "-e", canonical_ecid, "revive"],
+            [cfgutil_bin, "-v", "-e", canonical_ecid, "revive"],
             "cfgutil",
             "Using Apple Configurator native 'cfgutil revive' (preserves macOS & user data; cfgutil manages IPSW matching automatically without -I).",
         )
@@ -9546,19 +9582,98 @@ async def _probe_apple_hpm_usb_pd() -> Optional[str]:
     return formatted
 
 
+_PREFLIGHT_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_PREFLIGHT_CACHE_TTL_SECONDS = 8.0
+
+
+def _clear_preflight_cache() -> None:
+    _PREFLIGHT_CACHE.clear()
+
+
 @app.get("/api/device/preflight")
 async def device_preflight(
     ecid: Optional[str] = Query(default=None),
     ipsw: Optional[str] = Query(default=None),
+    force: bool = Query(default=False),
 ) -> dict[str, Any]:
     canonical_ecid = normalize_ecid(ecid) if ecid else None
-    devices = await get_current_devices()
+    active_job = state.get("active_job")
+    job_running = bool(
+        active_job
+        and active_job.get("status") == "running"
+        and active_job.get("mode") in ("revive", "restore", "dfu")
+    )
+
+    # HARD FREEZE DURING ACTIVE FIRMWARE JOBS:
+    # Never spawn cfgutil, irecovery, system_profiler, ioreg, or zipfile reads while a restore/revive
+    # is executing — keeps host CPU idle and the USB-C / USB-NCM bus 100% dedicated to Apple RestoreOS.
+    if job_running:
+        cached_devices = list(state.get("devices") or [])
+        target_device = next(
+            (d for d in cached_devices if canonical_ecid and d.get("ecid") == canonical_ecid),
+            cached_devices[0] if cached_devices else None,
+        )
+        if target_device and not canonical_ecid:
+            canonical_ecid = target_device.get("ecid")
+        workflow_profile = build_device_workflow_profile(target_device)
+        usage = shutil.disk_usage(DATA_DIR)
+        free_bytes = int(usage.free)
+        free_gb = round(free_bytes / (1024**3), 2)
+        req_disk_gb = float(workflow_profile.get("requiredHostDiskGb") or 35)
+        return {
+            "ready": True,
+            "frozenDuringRestore": True,
+            "ecid": canonical_ecid,
+            "usbSpeed": "locked_for_restore",
+            "hubDetected": False,
+            "usbPdInfo": None,
+            "usbPdVoltage": None,
+            "usbPdCurrent": None,
+            "usbPdWatts": None,
+            "usbLocationId": str((target_device or {}).get("usbLocation") or "") or None,
+            "freeDiskBytes": free_bytes,
+            "freeDiskGb": free_gb,
+            "requiredHostDiskGb": req_disk_gb,
+            "manifestVerification": None,
+            "checks": [
+                {
+                    "id": "restore_bus_lock",
+                    "label": "Dedicated USB-C Flash Bus Lock",
+                    "status": "pass",
+                    "detail": (
+                        f"Pre-flight probes paused while {active_job.get('mode', 'firmware')} job is active "
+                        "so USB-C & CPU remain 100% dedicated to Apple RestoreOS."
+                    ),
+                }
+            ],
+            "workflowProfile": workflow_profile,
+            "timestamp": utc_now_iso(),
+        }
+
+    # Read from background watcher cache first to avoid duplicate cfgutil/irecovery/system_profiler bursts.
+    devices = list(state.get("devices") or [])
+    if not devices:
+        devices = await get_current_devices()
     target_device = next(
         (d for d in devices if canonical_ecid and d.get("ecid") == canonical_ecid),
         devices[0] if devices else None,
     )
     if target_device and not canonical_ecid:
         canonical_ecid = target_device.get("ecid")
+
+    cache_key = (
+        canonical_ecid,
+        (ipsw or "").strip() or None,
+        (target_device or {}).get("mode"),
+        (target_device or {}).get("chipId"),
+        (target_device or {}).get("boardId"),
+        bool(state.get("demo_mode")),
+    )
+    now_mono = time.monotonic()
+    if not force:
+        cached_hit = _PREFLIGHT_CACHE.get(cache_key)
+        if cached_hit and (now_mono - cached_hit[0]) < _PREFLIGHT_CACHE_TTL_SECONDS:
+            return dict(cached_hit[1])
 
     workflow_profile = build_device_workflow_profile(target_device)
     checks: list[dict[str, str]] = []
@@ -9573,13 +9688,34 @@ async def device_preflight(
                 "detail": "No Apple DFU/Recovery target detected on USB.",
             }
         )
-    elif target_device.get("mode") in ("DFU", "Recovery"):
+    elif target_device.get("mode") == "DFU":
         checks.append(
             {
                 "id": "target_mode",
                 "label": "Target Device in DFU / Recovery",
                 "status": "pass",
-                "detail": f"Target {target_device.get('modelName', 'Apple Device')} ({canonical_ecid}) detected in {target_device.get('mode')} mode.",
+                "detail": f"Target {target_device.get('modelName', 'Apple Device')} ({canonical_ecid}) detected in clean BootROM DFU Mode (0x1227).",
+            }
+        )
+    elif target_device.get("mode") == "Recovery" and workflow_profile.get("profileId") == "intel_t2":
+        checks.append(
+            {
+                "id": "target_mode",
+                "label": "Target Device in DFU / Recovery",
+                "status": "warn",
+                "detail": (
+                    f"Target {target_device.get('modelName', 'Intel T2 Mac')} ({canonical_ecid}) is in Recovery Mode (0x1281 — NOT bricked). "
+                    "For highest T2 reliability and to avoid Error 4010, plug a 30W–67W USB-C charger into the target's second USB-C port and re-enter clean DFU Mode (0x1227) before retrying."
+                ),
+            }
+        )
+    elif target_device.get("mode") == "Recovery":
+        checks.append(
+            {
+                "id": "target_mode",
+                "label": "Target Device in DFU / Recovery",
+                "status": "pass",
+                "detail": f"Target {target_device.get('modelName', 'Apple Device')} ({canonical_ecid}) detected in Recovery mode.",
             }
         )
     else:
@@ -9829,8 +9965,9 @@ async def device_preflight(
         )
 
     ready = all(c["status"] != "fail" for c in checks)
-    return {
+    payload = {
         "ready": ready,
+        "frozenDuringRestore": False,
         "ecid": canonical_ecid,
         "usbSpeed": usb_speed,
         "hubDetected": hub_detected,
@@ -9847,6 +9984,11 @@ async def device_preflight(
         "workflowProfile": workflow_profile,
         "timestamp": utc_now_iso(),
     }
+    _PREFLIGHT_CACHE[cache_key] = (time.monotonic(), payload)
+    if len(_PREFLIGHT_CACHE) > 24:
+        oldest_key = min(_PREFLIGHT_CACHE, key=lambda k: _PREFLIGHT_CACHE[k][0])
+        _PREFLIGHT_CACHE.pop(oldest_key, None)
+    return dict(payload)
 
 
 @app.post("/api/diagnostics/panic-analyze")

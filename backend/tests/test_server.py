@@ -232,9 +232,10 @@ def test_build_restore_command_cfgutil(server_mod):
     assert tool_rev == "cfgutil"
     assert warn_rev is not None and "cfgutil revive" in warn_rev
     assert "-I" not in cmd_rev
-    assert cmd_rev == ["/Applications/Apple Configurator.app/Contents/MacOS/cfgutil", "-v", "--progress", "-e", ecid, "revive"]
+    assert "--progress" not in cmd_rev
+    assert cmd_rev == ["/Applications/Apple Configurator.app/Contents/MacOS/cfgutil", "-v", "-e", ecid, "revive"]
 
-    # Restore: passes -I <ipsw> and --ignore-boot-transition-timeout to prevent T2 post-erase boot-wait hangs
+    # Restore: clean Apple-standard flags (-v -e <ECID> restore -I <ipsw>) without --progress flood or iOS passcode flag
     cmd_res, tool_res, warn_res = server_mod.build_restore_command(
         mode="restore",
         canonical_ecid=ecid,
@@ -244,16 +245,16 @@ def test_build_restore_command_cfgutil(server_mod):
     )
     assert tool_res == "cfgutil"
     assert warn_res is None
+    assert "--progress" not in cmd_res
+    assert "--ignore-boot-transition-timeout" not in cmd_res
     assert cmd_res == [
         "/Applications/Apple Configurator.app/Contents/MacOS/cfgutil",
         "-v",
-        "--progress",
         "-e",
         ecid,
         "restore",
         "-I",
         "/tmp/test.ipsw",
-        "--ignore-boot-transition-timeout",
     ]
 
 
@@ -1508,13 +1509,15 @@ en9        1500  <Link#15>   02:00:00:00:00:02      500     0      80000    1200
     assert parsed["en9"] == 20971520
     assert "en4" not in parsed
 
-    # Intel T2 progression: 0 MB -> 90 MB (ASR) -> 185 MB (Stockholm SE & MacEFI SPI)
+    # Intel T2 progression: 0 MB -> 120 MB (ASR / ~240 MB) -> 240 MB (Stockholm SE, MacEFI SPI & SEP gentle ramp)
     p0, _, k0, _ = server_mod._compute_ncm_restore_progress(0, "intel_t2", stalled_secs=0.0)
-    p50, _, k50, _ = server_mod._compute_ncm_restore_progress(90 * 1024 * 1024, "intel_t2", stalled_secs=0.0)
-    p_spi, _, k_spi, _ = server_mod._compute_ncm_restore_progress(185 * 1024 * 1024, "intel_t2", stalled_secs=10.0)
+    p50, _, k50, _ = server_mod._compute_ncm_restore_progress(120 * 1024 * 1024, "intel_t2", stalled_secs=0.0)
+    p_spi_early, _, k_spi, _ = server_mod._compute_ncm_restore_progress(240 * 1024 * 1024, "intel_t2", stalled_secs=10.0)
+    p_spi_late, _, _, _ = server_mod._compute_ncm_restore_progress(240 * 1024 * 1024, "intel_t2", stalled_secs=180.0)
     assert k0 == "sep" and 45 <= p0 <= 52
     assert k50 == "filesystem" and 65 <= p50 <= 75
-    assert k_spi == "sep" and 84 <= p_spi <= 94
+    assert k_spi == "sep" and 83 <= p_spi_early <= 85
+    assert 92 <= p_spi_late <= 94
 
     # Apple Silicon progression: 5.4 GB (ASR) -> 12.1 GB (Cryptex1) -> 14 GB (RecoveryOS)
     m_asr, _, mk_asr, _ = server_mod._compute_ncm_restore_progress(int(5.4 * 1024**3), "apple_silicon", stalled_secs=0.0)
@@ -1533,3 +1536,139 @@ def test_diagnose_dfu_failure_130c_ipd_flex_error(server_mod):
     assert diag["code"] == "130C"
     assert "Trackpad" in diag["title"] or "IPD" in diag["title"]
 
+
+
+def test_diagnose_dfu_failure_4010_restoreos_drop(server_mod):
+    """Mid-RestoreOS Error 4010 disconnect must map to board-level 4010_RESTOREOS_DROP, not iBEC personalization."""
+    log_text = (
+        "cfgutil: error: AMRestorePerformRestoreModeRestoreWithError failed with error: 4010 "
+        "[AMRestoreErrorDomain – 0xFAA (4010) [RestoreOS device removed before restored completed]]"
+    )
+    diag = server_mod.diagnose_dfu_failure(log_text)
+    assert diag is not None
+    assert diag["code"] == "4010"
+    assert "RestoreOS" in diag["stage"]
+    assert "NOT bricked" in diag["likelyCause"]
+    assert any("SECOND USB-C" in step or "second USB-C" in step.lower() for step in diag["steps"])
+    assert any("J6700" in step for step in diag["steps"])
+
+    diag2 = server_mod.diagnose_dfu_failure("failed to get board config from recovery mode device")
+    assert diag2 is not None
+    assert diag2["code"] == "4010"
+    assert "Recovery" in diag2["title"]
+
+
+def test_preflight_hard_freezes_during_active_restore_zero_subprocesses(server_mod, client, monkeypatch):
+    """While a restore/revive job is active, /api/device/preflight must freeze with 0 subprocess calls."""
+    calls: list[Any] = []
+
+    async def _forbidden_run_cmd(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("run_cmd must NOT be called during active restore preflight freeze!")
+
+    monkeypatch.setattr(server_mod, "run_cmd", _forbidden_run_cmd)
+    server_mod.state["demo_mode"] = False
+    server_mod.state["devices"] = [
+        {
+            "ecid": "0x001E008C26D30026",
+            "mode": "RestoreOS",
+            "chipId": "0x8012",
+            "boardId": "0x37",
+            "modelName": "MacBook Air (Retina, 13-inch, 2019)",
+            "productType": "iBridge2,12",
+        }
+    ]
+    server_mod.state["active_job"] = {
+        "jobId": "job-freeze-test",
+        "mode": "restore",
+        "status": "running",
+        "ecid": "0x001E008C26D30026",
+    }
+
+    res = client.get("/api/device/preflight?ecid=0x001E008C26D30026")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["frozenDuringRestore"] is True
+    assert body["usbSpeed"] == "locked_for_restore"
+    assert calls == []
+
+
+def test_preflight_intel_t2_recovery_mode_0x1281_warns_not_bricked(server_mod, client, monkeypatch):
+    """Intel T2 detected in Recovery Mode (0x1281) must warn technician to plug charger + re-enter DFU (0x1227)."""
+    server_mod.state["demo_mode"] = False
+    server_mod.state["active_job"] = None
+    server_mod.state["devices"] = [
+        {
+            "ecid": "0x001E008C26D30026",
+            "mode": "Recovery",
+            "chipId": "0x8012",
+            "boardId": "0x37",
+            "boardConfig": "j140aap",
+            "modelName": "MacBook Air (Retina, 13-inch, 2019)",
+            "productType": "iBridge2,12",
+        }
+    ]
+
+    async def _fake_run_cmd(*args, **kwargs):
+        return (0, "", "")
+
+    monkeypatch.setattr(server_mod, "run_cmd", _fake_run_cmd)
+    server_mod._clear_preflight_cache()
+
+    res = client.get("/api/device/preflight?ecid=0x001E008C26D30026&force=1")
+    assert res.status_code == 200
+    body = res.json()
+    mode_check = next(c for c in body["checks"] if c["id"] == "target_mode")
+    assert mode_check["status"] == "warn"
+    assert "NOT bricked" in mode_check["detail"]
+    assert "0x1227" in mode_check["detail"]
+
+
+def test_manifest_verifier_caches_parsed_plist_by_mtime_and_size(tmp_path):
+    """inspect_ipsw_build_manifest must cache parsed BuildManifest.plist so large IPSWs are not re-unzipped."""
+    from backend.core import manifest_verifier
+
+    manifest_verifier._MANIFEST_PLIST_CACHE.clear()
+    ipsw_path = _make_valid_ipsw(tmp_path / "iBridge2,12_test.ipsw", product_type="iBridge2,12", version="9.4", build_id="22P4248")
+
+    first = manifest_verifier.inspect_ipsw_build_manifest(ipsw_path)
+    assert first["buildId"] == "22P4248"
+    assert len(manifest_verifier._MANIFEST_PLIST_CACHE) == 1
+
+    # Second call with identical file mtime & size hits the in-memory cache without re-opening ZipFile
+    orig_zip = manifest_verifier.zipfile.ZipFile
+    try:
+        def _boom(*args, **kwargs):
+            raise AssertionError("ZipFile should not be reopened on cache hit!")
+        manifest_verifier.zipfile.ZipFile = _boom  # type: ignore[assignment]
+        second = manifest_verifier.inspect_ipsw_build_manifest(ipsw_path)
+        assert second["buildId"] == "22P4248"
+        assert second["productVersion"] == "9.4"
+    finally:
+        manifest_verifier.zipfile.ZipFile = orig_zip  # type: ignore[assignment]
+
+
+def test_parse_amp_log_line_deviceservice_se_ticket_and_bootedos():
+    """Verify real com.apple.configurator.xpc.DeviceService MobileDevice events update progress cleanly."""
+    from backend.core.amp_log_parser import parse_amp_log_line
+
+    se_evt = parse_amp_log_line(
+        "com.apple.configurator.xpc.DeviceService: personalize_firmware: requesting SE/SE,Ticket from TSS",
+        profile_id="intel_t2",
+    )
+    assert se_evt["stageKey"] == "sep"
+    assert se_evt["progress"] == 84
+
+    tss_evt = parse_amp_log_line(
+        "com.apple.configurator.xpc.DeviceService: received tss response for SE ticket",
+        profile_id="intel_t2",
+    )
+    assert tss_evt["stageKey"] == "sep"
+    assert tss_evt["progress"] == 86
+
+    boot_evt = parse_amp_log_line(
+        "com.apple.configurator.xpc.DeviceService: BootedOS mode device connected (ECID 0x001E008C26D30026)",
+        profile_id="intel_t2",
+    )
+    assert boot_evt["stageKey"] == "seal"
+    assert boot_evt["progress"] == 98

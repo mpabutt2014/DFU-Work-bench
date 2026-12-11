@@ -50,20 +50,17 @@ def _identity_matches_mode(behavior: str, variant: str, mode: str) -> bool:
     return True
 
 
-def inspect_ipsw_build_manifest(
-    ipsw_path: Path,
-    chip_id: Any = None,
-    board_id: Any = None,
-    mode: Optional[str] = None,
-    required_firmware_kind: Optional[str] = None,
-) -> dict[str, Any]:
-    """
-    Inspect an Apple IPSW archive's BuildManifest.plist (or Restore.plist) directly via ZIP
-    central directory without extracting the archive.
-    """
-    ipsw_path = Path(ipsw_path)
-    if not ipsw_path.exists():
-        raise FileNotFoundError(f"IPSW file not found: {ipsw_path}")
+_MANIFEST_PLIST_CACHE: dict[tuple[str, int, int], tuple[str, dict[str, Any]]] = {}
+_MANIFEST_PLIST_CACHE_MAX = 64
+
+
+def _load_manifest_plist_cached(ipsw_path: Path) -> tuple[str, dict[str, Any]]:
+    st = ipsw_path.stat()
+    cache_key = (str(ipsw_path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    cached = _MANIFEST_PLIST_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     if not zipfile.is_zipfile(ipsw_path):
         raise ValueError(f"IPSW archive {ipsw_path.name} is not a valid ZIP archive.")
 
@@ -80,6 +77,31 @@ def inspect_ipsw_build_manifest(
             raise ValueError(f"IPSW archive {ipsw_path.name} is missing BuildManifest.plist / Restore.plist.")
         with zf.open(manifest_name) as mf:
             plist_data = plistlib.load(mf)
+
+    if not isinstance(plist_data, dict):
+        raise ValueError(f"IPSW manifest {manifest_name} in {ipsw_path.name} is not a plist dictionary.")
+
+    if len(_MANIFEST_PLIST_CACHE) >= _MANIFEST_PLIST_CACHE_MAX:
+        _MANIFEST_PLIST_CACHE.clear()
+    _MANIFEST_PLIST_CACHE[cache_key] = (manifest_name, plist_data)
+    return manifest_name, plist_data
+
+
+def inspect_ipsw_build_manifest(
+    ipsw_path: Path,
+    chip_id: Any = None,
+    board_id: Any = None,
+    mode: Optional[str] = None,
+    required_firmware_kind: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Inspect an Apple IPSW archive's BuildManifest.plist (or Restore.plist) directly via ZIP
+    central directory without extracting the archive (cached by file path/mtime/size).
+    """
+    ipsw_path = Path(ipsw_path)
+    if not ipsw_path.exists():
+        raise FileNotFoundError(f"IPSW file not found: {ipsw_path}")
+    manifest_name, plist_data = _load_manifest_plist_cached(ipsw_path)
 
     if not isinstance(plist_data, dict):
         raise ValueError(f"IPSW manifest {manifest_name} in {ipsw_path.name} is not a plist dictionary.")

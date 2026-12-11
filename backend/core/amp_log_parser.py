@@ -369,6 +369,24 @@ def parse_amp_log_line(line: str, profile_id: str = "apple_silicon") -> dict[str
         result["stageKey"] = result["stageKey"] or "sep"
         if result["progress"] is None:
             result["progress"] = 36
+    elif "se/se,ticket" in low or "amauthinstallupdatercopyresponse" in low:
+        result["transitionState"] = "RestoreOS · Stockholm SE TSS Personalization"
+        result["stage"] = result["stage"] or "Flashing Stockholm SE & MacEFI SPI"
+        result["stageKey"] = result["stageKey"] or "sep"
+        if result["progress"] is None:
+            result["progress"] = 84
+    elif "received tss response" in low and profile_id == "intel_t2":
+        result["transitionState"] = "RestoreOS · SE Ticket Signed → Flashing MacEFI SPI & SEP"
+        result["stage"] = result["stage"] or "Flashing Stockholm SE & MacEFI SPI"
+        result["stageKey"] = result["stageKey"] or "sep"
+        if result["progress"] is None:
+            result["progress"] = 86
+    elif "bootedos mode device connected" in low:
+        result["transitionState"] = "BootedOS Connected · Verifying bridgeOS"
+        result["stage"] = result["stage"] or "Commit & T2 Ready"
+        result["stageKey"] = result["stageKey"] or "seal"
+        if result["progress"] is None:
+            result["progress"] = 98
 
     # 5. Cryptographic Attestation
     m_att = _ATTESTED_RE.search(text)
