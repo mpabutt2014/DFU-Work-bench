@@ -129,6 +129,13 @@ AMP_CHECKPOINT_MAP: dict[str, dict[str, Any]] = {
         "hardware": "FUD Coprocessor Firmware",
         "progress": 51,
     },
+    "0x130C": {
+        "name": "update_aht",
+        "stage": "Updating Trackpad / IPD Controller (AHT)",
+        "stageKey": "sep",
+        "hardware": "IPD Flex Cable / Trackpad & Keyboard AHT Controller",
+        "progress": 53,
+    },
     "0x1332": {
         "name": "await_update_appletcon",
         "stage": "Updating AppleTCON Display",
@@ -234,7 +241,7 @@ AMP_CHECKPOINT_BY_NAME: dict[str, tuple[str, dict[str, Any]]] = {
 }
 
 _CHECKPOINT_RE = re.compile(
-    r"(?:Started|Completed)\s+checkpoint\s+id:\s*(0x[0-9A-Fa-f]+)(?:\s*\(([^)]+)\))?",
+    r"(?:(?:Started|Completed)\s+checkpoint\s+id:\s*(0x[0-9A-Fa-f]+)(?:\s*\(([^)]+)\))?|Restore\s+Checkpoint\s+Fingerprint:\s*([0-9A-Fa-f]{3,4})(?:\.[0-9A-Fa-f]+)?)",
     re.IGNORECASE,
 )
 _OPERATION_PROGRESS_RE = re.compile(
@@ -289,7 +296,8 @@ def parse_amp_log_line(line: str, profile_id: str = "apple_silicon") -> dict[str
     # 2. Checkpoint ID & Name
     m_cp = _CHECKPOINT_RE.search(text)
     if m_cp:
-        norm_hex = _normalize_checkpoint_hex(m_cp.group(1))
+        raw_hex_val = m_cp.group(1) or (f"0x{m_cp.group(3)}" if m_cp.group(3) else "")
+        norm_hex = _normalize_checkpoint_hex(raw_hex_val)
         raw_name = (m_cp.group(2) or "").strip()
         meta = AMP_CHECKPOINT_MAP.get(norm_hex)
         if meta is None and raw_name:
@@ -338,13 +346,13 @@ def parse_amp_log_line(line: str, profile_id: str = "apple_silicon") -> dict[str
     # 4. USB / Boot Phase Transitions
     low = text.lower()
     if "finished dfu restore phase: successful" in low or "dfu mode device disconnected" in low:
-        result["transitionState"] = "Transitioning: DFU → Recovery"
-        result["stage"] = result["stage"] or "Transitioning: DFU → Recovery"
+        result["transitionState"] = "DFU → Recovery"
+        result["stage"] = result["stage"] or "DFU → Recovery Handoff"
         result["stageKey"] = result["stageKey"] or "ibec"
         if result["progress"] is None:
             result["progress"] = 22
     elif "bootstrapping restore with ibec" in low:
-        result["transitionState"] = "Transitioning: Recovery #1 → Recovery #2 (iBEC)"
+        result["transitionState"] = "Recovery #1 → Recovery #2 (iBEC)"
         result["stage"] = result["stage"] or "Bootstrapping iBEC"
         result["stageKey"] = result["stageKey"] or "ibec"
         if result["progress"] is None:

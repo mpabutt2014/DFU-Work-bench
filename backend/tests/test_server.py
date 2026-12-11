@@ -221,16 +221,40 @@ def test_every_dfu_kb_entry_has_both_likely_and_root_cause(server_mod):
 # ------------------------------------------------------------------------------
 def test_build_restore_command_cfgutil(server_mod):
     ecid = "0x000F9210A47B1104"
-    cmd, tool, warn = server_mod.build_restore_command(
+    # Revive: cfgutil 2.21 does NOT accept -I on `revive` ("Unknown option 'I'")
+    cmd_rev, tool_rev, warn_rev = server_mod.build_restore_command(
         mode="revive",
         canonical_ecid=ecid,
         ipsw_path=Path("/tmp/test.ipsw"),
         cfgutil_bin="/Applications/Apple Configurator.app/Contents/MacOS/cfgutil",
         idevicerestore_bin="/opt/homebrew/bin/idevicerestore",
     )
-    assert tool == "cfgutil"
-    assert warn is None
-    assert cmd == ["/Applications/Apple Configurator.app/Contents/MacOS/cfgutil", "-v", "-e", ecid, "revive", "-I", "/tmp/test.ipsw"]
+    assert tool_rev == "cfgutil"
+    assert warn_rev is not None and "cfgutil revive" in warn_rev
+    assert "-I" not in cmd_rev
+    assert cmd_rev == ["/Applications/Apple Configurator.app/Contents/MacOS/cfgutil", "-v", "--progress", "-e", ecid, "revive"]
+
+    # Restore: passes -I <ipsw> and --ignore-boot-transition-timeout to prevent T2 post-erase boot-wait hangs
+    cmd_res, tool_res, warn_res = server_mod.build_restore_command(
+        mode="restore",
+        canonical_ecid=ecid,
+        ipsw_path=Path("/tmp/test.ipsw"),
+        cfgutil_bin="/Applications/Apple Configurator.app/Contents/MacOS/cfgutil",
+        idevicerestore_bin="/opt/homebrew/bin/idevicerestore",
+    )
+    assert tool_res == "cfgutil"
+    assert warn_res is None
+    assert cmd_res == [
+        "/Applications/Apple Configurator.app/Contents/MacOS/cfgutil",
+        "-v",
+        "--progress",
+        "-e",
+        ecid,
+        "restore",
+        "-I",
+        "/tmp/test.ipsw",
+        "--ignore-boot-transition-timeout",
+    ]
 
 
 def test_build_restore_command_idevicerestore_revive_never_uses_e_or_erase(server_mod):
@@ -1239,10 +1263,17 @@ def test_parse_amp_log_line_t2_and_apple_silicon_checkpoints_and_transitions(ser
     assert p_att_ok["stageKey"] == "seal"
 
     p_tr1 = server_mod.parse_amp_log_line("Finished DFU Restore Phase: Successful")
-    assert p_tr1["transitionState"] == "Transitioning: DFU → Recovery"
+    assert p_tr1["transitionState"] == "DFU → Recovery"
+    assert not p_tr1["transitionState"].startswith("Transitioning:")
 
     p_tr2 = server_mod.parse_amp_log_line("bootstrapping restore with iBEC")
-    assert p_tr2["transitionState"] == "Transitioning: Recovery #1 → Recovery #2 (iBEC)"
+    assert p_tr2["transitionState"] == "Recovery #1 → Recovery #2 (iBEC)"
+    assert not p_tr2["transitionState"].startswith("Transitioning:")
+
+    p_ipd = server_mod.parse_amp_log_line("Restore Checkpoint Fingerprint: 130C.FFFF", profile_id="intel_t2")
+    assert p_ipd["checkpointId"] == "0x130C"
+    assert p_ipd["checkpointName"] == "update_aht"
+    assert "IPD" in p_ipd["checkpointHardware"]
 
     p_tr3 = server_mod.parse_amp_log_line("Creating timer to wait for USB debounce")
     assert p_tr3["transitionState"] == "RestoreOS (2s USB Debounce)"
@@ -1391,3 +1422,114 @@ def test_sleep_assertion_and_active_restore_usb_poll_freeze(server_mod, client):
     assert polled[0]["ecid"] == "0x000F9210A47B1104"
     assert polled[0]["transitioning"] is True
     assert polled[0]["transitionState"] == "RestoreOS (2s USB Debounce)"
+
+# ------------------------------------------------------------------------------
+# 10. v2.13.0 Live Hardware Telemetry, Crash-Prevention & T2 Restore Regression Tests
+# ------------------------------------------------------------------------------
+def test_preflight_zero_connected_devices_returns_200_not_500(server_mod, client, monkeypatch):
+    """Regression: /api/device/preflight must never HTTP 500 when 0 devices are connected."""
+    server_mod.state["demo_mode"] = False
+    server_mod.state["devices"] = []
+    monkeypatch.setattr(server_mod, "IS_MACOS", False)
+    monkeypatch.setattr(server_mod, "resolve_tool_binary", lambda _name: None)
+
+    resp = client.get("/api/device/preflight")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ready"] is False
+    assert body["usbLocationId"] is None
+    assert any(c["id"] == "target_mode" and c["status"] == "fail" for c in body["checks"])
+
+
+def test_broken_idevice_id_circuit_breaker_stops_crash_storm(server_mod, monkeypatch):
+    """Regression: SIGABRT/missing-dylib idevice_id must be disabled after first crash, never spawned every 2s."""
+    server_mod.state["demo_mode"] = False
+    server_mod._broken_tool_binaries.clear()
+    calls: list[list[str]] = []
+
+    async def fake_run_cmd(args, timeout=10.0):
+        calls.append(list(args))
+        if "idevice_id" in args[0]:
+            return (
+                -6,
+                "",
+                "dyld[1234]: Library not loaded: /opt/homebrew/opt/libplist/lib/libplist-2.0.4.dylib",
+            )
+        return 127, "", ""
+
+    monkeypatch.setattr(server_mod, "IS_MACOS", False)
+    monkeypatch.setattr(server_mod, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(
+        server_mod,
+        "resolve_tool_binary",
+        lambda name: f"/opt/homebrew/bin/{name}" if name in ("idevice_id", "ideviceinfo") else None,
+    )
+
+    asyncio.run(server_mod.poll_native_devices(server_mod.device_db))
+    first_idevice_calls = sum(1 for c in calls if "idevice_id" in c[0])
+    assert first_idevice_calls == 1
+    assert "/opt/homebrew/bin/idevice_id" in server_mod._broken_tool_binaries
+
+    # Subsequent polls must NOT invoke broken idevice_id again
+    asyncio.run(server_mod.poll_native_devices(server_mod.device_db))
+    asyncio.run(server_mod.poll_native_devices(server_mod.device_db))
+    total_idevice_calls = sum(1 for c in calls if "idevice_id" in c[0])
+    assert total_idevice_calls == 1
+
+
+def test_ioreg_and_netstat_ncm_live_progress_tracker(server_mod):
+    """Verify read-only IORegistry USB-PID + netstat USB-NCM byte counters drive smooth T2 & M-Series stages."""
+    ioreg_dfu = """
+    +-o Apple Mobile Device (DFU Mode)@01100000 <class IOUSBHostDevice>
+      {
+        "idVendor" = 1452
+        "idProduct" = 4647
+      }
+    """
+    assert server_mod._parse_ioreg_apple_usb_modes(ioreg_dfu)["primaryMode"] == "DFU"
+
+    ioreg_restoreos = """
+    +-o Apple Mobile Device (Restore Mode)@01100000 <class IOUSBHostDevice>
+      {
+        "idVendor" = 1452
+        "idProduct" = 6273
+      }
+    """
+    assert server_mod._parse_ioreg_apple_usb_modes(ioreg_restoreos)["primaryMode"] == "RestoreOS"
+
+    netstat_sample = """Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
+lo0        16384 <Link#1>                       4102666     0 5059139702  4102666     0 5059139702     0
+en4        1500  <Link#7>    02:00:00:00:00:00       42     0       7992       75     0      35184     0
+anri0      1500  <Link#14>   02:00:00:00:00:01     1200     0     140000    65000     0   94371840     0
+en9        1500  <Link#15>   02:00:00:00:00:02      500     0      80000    12000     0   20971520     0
+"""
+    parsed = server_mod._parse_netstat_anri_obytes(netstat_sample, baseline_ifaces={"lo0", "en4"})
+    assert parsed["anri0"] == 94371840
+    assert parsed["en9"] == 20971520
+    assert "en4" not in parsed
+
+    # Intel T2 progression: 0 MB -> 90 MB (ASR) -> 185 MB (Stockholm SE & MacEFI SPI)
+    p0, _, k0, _ = server_mod._compute_ncm_restore_progress(0, "intel_t2", stalled_secs=0.0)
+    p50, _, k50, _ = server_mod._compute_ncm_restore_progress(90 * 1024 * 1024, "intel_t2", stalled_secs=0.0)
+    p_spi, _, k_spi, _ = server_mod._compute_ncm_restore_progress(185 * 1024 * 1024, "intel_t2", stalled_secs=10.0)
+    assert k0 == "sep" and 45 <= p0 <= 52
+    assert k50 == "filesystem" and 65 <= p50 <= 75
+    assert k_spi == "sep" and 84 <= p_spi <= 94
+
+    # Apple Silicon progression: 5.4 GB (ASR) -> 12.1 GB (Cryptex1) -> 14 GB (RecoveryOS)
+    m_asr, _, mk_asr, _ = server_mod._compute_ncm_restore_progress(int(5.4 * 1024**3), "apple_silicon", stalled_secs=0.0)
+    m_cry, _, mk_cry, _ = server_mod._compute_ncm_restore_progress(int(12.1 * 1024**3), "apple_silicon", stalled_secs=0.0)
+    m_rec, _, mk_rec, _ = server_mod._compute_ncm_restore_progress(int(14.0 * 1024**3), "apple_silicon", stalled_secs=8.0)
+    assert mk_asr == "filesystem" and 60 <= m_asr <= 72
+    assert mk_cry == "cryptex" and 78 <= m_cry <= 86
+    assert mk_rec == "recoveryos" and 88 <= m_rec <= 95
+
+
+def test_diagnose_dfu_failure_130c_ipd_flex_error(server_mod):
+    diag = server_mod.diagnose_dfu_failure(
+        "update_aht_block_invoke: ipd update failed with code 0xE00002C0\nRestore Checkpoint Fingerprint: 130C.FFFF"
+    )
+    assert diag is not None
+    assert diag["code"] == "130C"
+    assert "Trackpad" in diag["title"] or "IPD" in diag["title"]
+

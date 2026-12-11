@@ -843,6 +843,19 @@ DFU_ERROR_KB: dict[str, dict[str, Any]] = {
             "Re-trigger 'Enter DFU Mode' via USB-C VDM or physical keyboard sequence and retry.",
         ],
     },
+    "130C": {
+        "code": "130C",
+        "domain": "iBridgeUpdater / AMRestore (0x130C · update_aht)",
+        "title": "Trackpad / IPD Flex Firmware Update Failed (0x130C / 0xE00002C0)",
+        "stage": "Updating Trackpad / IPD Controller (AHT)",
+        "severity": "critical",
+        "likelyCause": "T2 bridgeOS restore failed at checkpoint 0x130C (update_aht / ipd update failed 0xE00002C0) due to a liquid-damaged, disconnected, or faulty Trackpad / IPD flex cable or SPI bus.",
+        "steps": [
+            "Inspect the IPD / trackpad flex cable connector on the logic board and trackpad for corrosion, bent pins, or loose seating.",
+            "Test with a known-good IPD flex cable / trackpad assembly (some T2 MacBooks can complete bridgeOS restore with a clean known-good trackpad connected).",
+            "Check SPI_IPD lines and PP3V3_S4_TPAD / PP5V_S4_TPAD rails with a multimeter before retrying Revive.",
+        ],
+    },
 }
 
 # Guarantee every DFU_ERROR_KB entry always exposes BOTH 'likelyCause' and 'rootCause'
@@ -1016,10 +1029,40 @@ def diagnose_dfu_failure(
                 ),
                 last_checkpoint,
             )
+        if (
+            "130c" in low
+            or "ipd update failed" in low
+            or "0xe00002c0" in low
+            or ("update_aht" in low and ("failed" in low or "error" in low))
+        ):
+            return _attach_checkpoint_context(_format_diagnosis(DFU_ERROR_KB["130C"], line), last_checkpoint)
         if "0x1227" in low and ("not detected" in low or "did not enumerate" in low):
             return _attach_checkpoint_context(_format_diagnosis(DFU_ERROR_KB["4042"], line), last_checkpoint)
 
     return _attach_checkpoint_context(None, last_checkpoint)
+
+
+_broken_tool_binaries: dict[str, str] = {}
+
+
+def _detect_broken_binary_failure(binary_path: str, rc: int, stderr: str) -> bool:
+    """Circuit-breaker for Homebrew/system binaries crashing on missing dylibs (SIGABRT/dyld)."""
+    err_low = (stderr or "").lower()
+    is_crash = rc < 0 or rc in (133, 134, 139) or any(
+        tok in err_low
+        for tok in ("dyld:", "library not loaded", "symbol not found", "abort trap", "image not found")
+    )
+    if is_crash:
+        if binary_path not in _broken_tool_binaries:
+            reason = (stderr or "").strip().splitlines()[0] if (stderr or "").strip() else f"exit code {rc}"
+            _broken_tool_binaries[binary_path] = reason
+            logger.warning(
+                "Disabling broken helper binary %s (%s) to prevent crash storm. Reinstall via: brew reinstall libimobiledevice",
+                binary_path,
+                reason[:200],
+            )
+        return True
+    return False
 
 
 def resolve_tool_binary(name: str) -> Optional[str]:
@@ -2680,14 +2723,24 @@ async def _poll_native_devices_locked(db: DeviceDatabase) -> list[dict[str, Any]
     async def _probe_idevice() -> list[tuple[str, str]]:
         if not (idevice_id_bin and ideviceinfo_bin):
             return []
-        rc, out, _ = await run_cmd([idevice_id_bin, "-l"], timeout=3.5)
+        if idevice_id_bin in _broken_tool_binaries or ideviceinfo_bin in _broken_tool_binaries:
+            return []
+        rc, out, err = await run_cmd([idevice_id_bin, "-l"], timeout=3.5)
+        if _detect_broken_binary_failure(idevice_id_bin, rc, err):
+            return []
         if rc != 0 or not out.strip():
             return []
         udids = [ln.strip() for ln in out.splitlines() if re.match(r"^[A-Za-z0-9_-]{8,64}$", ln.strip())]
         if not udids:
             return []
         infos = await asyncio.gather(*(run_cmd([ideviceinfo_bin, "-u", u], timeout=3.5) for u in udids[:6]))
-        return [(u, info_out) for u, (rc2, info_out, _) in zip(udids[:6], infos) if rc2 == 0 and info_out.strip()]
+        results: list[tuple[str, str]] = []
+        for u, (rc2, info_out, err2) in zip(udids[:6], infos):
+            if _detect_broken_binary_failure(ideviceinfo_bin, rc2, err2):
+                return []
+            if rc2 == 0 and info_out.strip():
+                results.append((u, info_out))
+        return results
 
     async def _probe_spusb() -> tuple[int, str, str]:
         if not IS_MACOS:
@@ -7571,7 +7624,7 @@ async def _tap_amp_agent_logs(
             "--style",
             "compact",
             "--predicate",
-            'process == "AMPDevicesAgent"',
+            'process == "AMPDevicesAgent" OR process == "DeviceService" OR process == "Apple Configurator"',
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -7598,6 +7651,342 @@ async def _tap_amp_agent_logs(
         return
     finally:
         await _terminate_subprocess(proc, timeout=1.2)
+
+
+def _parse_ioreg_apple_usb_modes(ioreg_text: str) -> dict[str, Any]:
+    """
+    Parse read-only `/usr/sbin/ioreg -p IOUSB -w0 -l` output for Apple USB boot modes
+    without ever opening a USB pipe or interfering with cfgutil / idevicerestore.
+    Returns: {"modes": set[str], "pids": list[int], "ecidMatched": bool, "rawMode": Optional[str]}
+    """
+    modes: set[str] = set()
+    pids: list[int] = []
+    # Split into per-device property blocks bounded by `{ ... }`
+    blocks = re.split(r"\n\s*\+-o\s+", ioreg_text or "")
+    for blk in blocks:
+        m_vid = re.search(r'"idVendor"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+        if not m_vid:
+            continue
+        try:
+            vid = int(m_vid.group(1), 0)
+        except ValueError:
+            continue
+        if vid != 0x05AC:
+            continue
+        m_pid = re.search(r'"idProduct"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+        if not m_pid:
+            continue
+        try:
+            pid = int(m_pid.group(1), 0)
+        except ValueError:
+            continue
+        pids.append(pid)
+        if pid == 0x1227:
+            modes.add("DFU")
+        elif pid == 0x1281:
+            modes.add("Recovery")
+        elif pid == 0x1881:
+            modes.add("RestoreOS")
+        elif pid in (0x12A8, 0x12AB, 0x1338, 0x1905):
+            modes.add("Normal")
+    primary = (
+        "RestoreOS"
+        if "RestoreOS" in modes
+        else "Recovery"
+        if "Recovery" in modes
+        else "DFU"
+        if "DFU" in modes
+        else "Normal"
+        if "Normal" in modes
+        else None
+    )
+    return {"modes": modes, "pids": pids, "primaryMode": primary}
+
+
+def _parse_netstat_anri_obytes(
+    netstat_text: str,
+    baseline_ifaces: Optional[set[str]] = None,
+) -> dict[str, int]:
+    """
+    Parse read-only `/usr/sbin/netstat -ibn` `<Link#N>` rows to extract outgoing byte counts
+    (Obytes) for Apple's RestoreOS USB-NCM interfaces (`anri*`, plus any newly created `en*`
+    interface that appeared after the restore job started).
+    """
+    result: dict[str, int] = {}
+    for line in (netstat_text or "").splitlines():
+        if "<Link#" not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 10:
+            continue
+        iface = parts[0].rstrip("*")
+        is_anri = iface.startswith("anri")
+        is_new_en = baseline_ifaces is not None and iface.startswith("en") and iface not in baseline_ifaces
+        if not (is_anri or is_new_en):
+            continue
+        # On macOS netstat -ibn, <Link#N> rows end with: ... Ibytes Opkts Oerrs Obytes Coll
+        try:
+            obytes = int(parts[-2])
+        except (ValueError, IndexError):
+            continue
+        result[iface] = max(result.get(iface, 0), obytes)
+    return result
+
+
+def _compute_ncm_restore_progress(
+    delta_bytes: int,
+    profile_id: str,
+    stalled_secs: float = 0.0,
+) -> tuple[int, str, RestoreStageKey, str]:
+    """
+    Map live RestoreOS USB-NCM transmitted bytes to architecture-accurate progress percentage,
+    stage label, stageKey, and transition banner text.
+    """
+    mb = max(0.0, delta_bytes / (1024.0 * 1024.0))
+    if profile_id == "intel_t2":
+        # Intel T2 bridgeOS ASR payload is ~179 MB; after ASR completes, Stockholm SE + MacEFI SPI flash runs.
+        if delta_bytes <= 0:
+            return 48, "NAND, SEP & MacEFI Init", "sep", "RestoreOS (0x1881) · Initializing NAND/SEP/MacEFI"
+        if mb >= 182.0 or (mb >= 40.0 and stalled_secs >= 6.0):
+            # Post-ASR firmware flashing (Stockholm SE 0x132F + MacEFI SPI 0x667)
+            spi_bonus = min(10, int(max(0.0, stalled_secs - 5.0) * 0.45))
+            pct = min(94, 84 + spi_bonus)
+            return (
+                pct,
+                "Flashing Stockholm SE & MacEFI SPI",
+                "sep",
+                f"RestoreOS (0x1881) · ASR Sent ({mb:.0f} MB) → Flashing SE & MacEFI SPI",
+            )
+        ratio = min(1.0, mb / 180.0)
+        pct = min(82, max(57, 57 + int(ratio * 25)))
+        return (
+            pct,
+            "Streaming bridgeOS ASR Image",
+            "filesystem",
+            f"RestoreOS USB-NCM · Streaming bridgeOS ASR ({mb:.1f} / ~180 MB)",
+        )
+
+    # Apple Silicon UniversalMac (~11.3 GB ASR + ~2.5 GB Cryptex1 + Paired RecoveryOS)
+    gb = mb / 1024.0
+    if delta_bytes <= 0:
+        return 44, "NAND, SEP & Coprocessor Init", "sep", "RestoreOS (0x1881) · Initializing NAND/SEP/TCON/Retimer"
+    if gb < 10.8 and not (gb >= 8.0 and stalled_secs >= 10.0):
+        ratio = min(1.0, gb / 10.8)
+        pct = min(76, max(55, 55 + int(ratio * 21)))
+        return (
+            pct,
+            "Streaming macOS APFS ASR Image",
+            "filesystem",
+            f"RestoreOS USB-NCM · Streaming macOS APFS ({gb:.2f} / ~11.3 GB)",
+        )
+    if gb < 13.5 and stalled_secs < 12.0:
+        ratio = min(1.0, max(0.0, (gb - 10.8) / 2.7))
+        pct = min(87, max(77, 77 + int(ratio * 10)))
+        return (
+            pct,
+            "Installing Cryptex1 & LocalPolicy",
+            "cryptex",
+            f"RestoreOS USB-NCM · Cryptex1 SPLAT & LocalPolicy ({gb:.2f} GB sent)",
+        )
+    rec_bonus = min(7, int(max(0.0, stalled_secs) * 0.25))
+    pct = min(95, 88 + rec_bonus)
+    return (
+        pct,
+        "Populating RecoveryOS & L6 Attest",
+        "recoveryos",
+        f"RestoreOS (0x1881) · RecoveryOS & Level 6 Attestation ({gb:.2f} GB sent)",
+    )
+
+
+async def _monitor_live_restore_telemetry(
+    stop_event: asyncio.Event,
+    profile_id: str,
+    on_telemetry_update: Any,
+    on_ibridge_log_line: Any,
+) -> None:
+    """
+    100% passive, read-only kernel telemetry monitor during active cfgutil/idevicerestore runs.
+    Never opens USB pipes — reads only:
+      1. `/usr/sbin/ioreg -p IOUSB -w0 -l` (exact live DFU 0x1227 -> Recovery 0x1281 -> RestoreOS 0x1881 -> Reboot)
+      2. `/usr/sbin/netstat -ibn` (exact live USB-NCM `anri*`/new `en*` byte counter & MB/s speed)
+      3. `~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log` (new lines written during T2 restores)
+    """
+    if not IS_MACOS or state.get("demo_mode"):
+        return
+
+    # Capture baseline network interfaces before RestoreOS creates its USB-NCM interface
+    baseline_ifaces: set[str] = set()
+    rc_base, out_base, _ = await run_cmd(["/usr/sbin/netstat", "-ibn"], timeout=2.5)
+    if rc_base == 0 and out_base:
+        for ln in out_base.splitlines():
+            if "<Link#" in ln:
+                parts = ln.split()
+                if parts:
+                    baseline_ifaces.add(parts[0].rstrip("*"))
+
+    start_wall_ts = time.time()
+    ibridge_log_dir = Path.home() / "Library" / "Logs" / "iBridge Updater Logs"
+    tailed_log_path: Optional[Path] = None
+    tailed_offset = 0
+
+    last_usb_mode: Optional[str] = None
+    saw_restoreos = False
+    saw_recovery_count = 0
+    ncm_baseline_by_iface: dict[str, int] = {}
+    last_total_delta = 0
+    last_bytes_change_ts = time.monotonic()
+    last_sample_ts = time.monotonic()
+    last_emit_pct = -1
+    last_emit_stage = ""
+    last_emit_ts = 0.0
+
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=1.15)
+            break
+        except asyncio.TimeoutError:
+            pass
+
+        now_m = time.monotonic()
+        # 1. Read-only IORegistry USB PID poll
+        rc_io, out_io, _ = await run_cmd(["/usr/sbin/ioreg", "-p", "IOUSB", "-w0", "-l"], timeout=2.5)
+        if rc_io == 0 and out_io:
+            usb_info = _parse_ioreg_apple_usb_modes(out_io)
+            mode = usb_info["primaryMode"]
+            if mode != last_usb_mode:
+                prev_mode = last_usb_mode
+                last_usb_mode = mode
+                if mode == "DFU":
+                    await on_telemetry_update(
+                        20,
+                        "Sending iBSS",
+                        "ibss",
+                        "DFU Mode (0x1227) · Sending iBSS / TSS",
+                        "Kernel USB telemetry: Target active in DFU Mode (PID 0x1227)",
+                    )
+                elif mode == "Recovery":
+                    saw_recovery_count += 1
+                    if saw_recovery_count >= 2 and profile_id != "intel_t2":
+                        await on_telemetry_update(
+                            34,
+                            "Sending iBEC (Recovery #2)",
+                            "ibec",
+                            "Recovery #2 (0x1281 · iBEC) → Booting RestoreOS",
+                            "Kernel USB telemetry: Target re-enumerated in Recovery #2 (PID 0x1281 · iBEC)",
+                        )
+                    else:
+                        await on_telemetry_update(
+                            30,
+                            "Recovery Mode & iBEC",
+                            "ibec",
+                            "Recovery Mode (0x1281) · Loading iBEC & Ramdisk",
+                            "Kernel USB telemetry: Target transitioned to Recovery Mode (PID 0x1281)",
+                        )
+                elif mode == "RestoreOS":
+                    saw_restoreos = True
+                    last_bytes_change_ts = now_m
+                    await on_telemetry_update(
+                        46 if profile_id == "intel_t2" else 42,
+                        "NAND, SEP & MacEFI Init" if profile_id == "intel_t2" else "NAND, SEP & Coprocessor Init",
+                        "sep",
+                        "RestoreOS (0x1881) · USB-NCM Connected",
+                        "Kernel USB telemetry: Target entered RestoreOS (PID 0x1881) — tracking live USB-NCM image transfer",
+                    )
+                elif mode is None and saw_restoreos and prev_mode == "RestoreOS":
+                    await on_telemetry_update(
+                        97,
+                        "Commit & Target Reboot" if profile_id == "intel_t2" else "APFS Seal & Target Reboot",
+                        "seal",
+                        "RestoreOS Disconnected · Target Rebooting & Committing",
+                        "Kernel USB telemetry: RestoreOS (0x1881) detached — target is finalizing firmware commit & rebooting",
+                    )
+
+        # 2. Read-only USB-NCM byte counter poll while RestoreOS is active (or any anri* exists)
+        rc_ns, out_ns, _ = await run_cmd(["/usr/sbin/netstat", "-ibn"], timeout=2.5)
+        if rc_ns == 0 and out_ns:
+            anri_map = _parse_netstat_anri_obytes(out_ns, baseline_ifaces=baseline_ifaces)
+            if anri_map:
+                saw_restoreos = True
+                total_delta = 0
+                for iface, obytes in anri_map.items():
+                    if iface not in ncm_baseline_by_iface:
+                        # If interface is brand new (appeared after restore started), baseline is 0 so we don't miss initial burst
+                        ncm_baseline_by_iface[iface] = 0 if iface not in baseline_ifaces else obytes
+                    total_delta += max(0, obytes - ncm_baseline_by_iface[iface])
+
+                dt = max(0.25, now_m - last_sample_ts)
+                speed_mb_s = max(0.0, (total_delta - last_total_delta) / (1024.0 * 1024.0) / dt)
+                if total_delta > last_total_delta + 65536:
+                    last_bytes_change_ts = now_m
+                last_total_delta = total_delta
+                last_sample_ts = now_m
+                stalled_secs = max(0.0, now_m - last_bytes_change_ts)
+
+                pct, st_label, st_key, trans_txt = _compute_ncm_restore_progress(
+                    total_delta, profile_id, stalled_secs=stalled_secs
+                )
+                if speed_mb_s >= 0.5:
+                    trans_txt = f"{trans_txt} ({speed_mb_s:.1f} MB/s)"
+
+                if (
+                    pct > last_emit_pct
+                    or st_label != last_emit_stage
+                    or (now_m - last_emit_ts) >= 4.0
+                ):
+                    last_emit_pct = max(last_emit_pct, pct)
+                    last_emit_stage = st_label
+                    last_emit_ts = now_m
+                    mb_sent = total_delta / (1024.0 * 1024.0)
+                    iface_names = ",".join(sorted(anri_map.keys()))
+                    speed_str = f" @ {speed_mb_s:.1f} MB/s" if speed_mb_s >= 0.2 else ""
+                    await on_telemetry_update(
+                        pct,
+                        st_label,
+                        st_key,
+                        trans_txt,
+                        f"USB-NCM ({iface_names}): {mb_sent:.1f} MB transferred{speed_str} — {st_label} ({pct}%)",
+                    )
+
+        # 3. Passive tail of any new iBridgeUpdater-*.log file written during this restore
+        if ibridge_log_dir.is_dir():
+            try:
+                if tailed_log_path is None:
+                    newest: Optional[Path] = None
+                    newest_mtime = start_wall_ts - 2.0
+                    for cand in ibridge_log_dir.glob("iBridgeUpdater-*.log"):
+                        try:
+                            mt = cand.stat().st_mtime
+                            if mt >= newest_mtime:
+                                newest_mtime = mt
+                                newest = cand
+                        except OSError:
+                            continue
+                    if newest is not None:
+                        tailed_log_path = newest
+                        tailed_offset = 0
+                if tailed_log_path is not None and tailed_log_path.is_file():
+                    with tailed_log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(tailed_offset)
+                        new_chunk = fh.read(65536)
+                        tailed_offset = fh.tell()
+                    if new_chunk:
+                        for raw_ln in new_chunk.splitlines():
+                            ln = raw_ln.strip()
+                            if not ln:
+                                continue
+                            parsed = parse_amp_log_line(ln, profile_id=profile_id)
+                            low_ln = ln.lower()
+                            if (
+                                any(
+                                    parsed.get(k) is not None
+                                    for k in ("checkpointId", "transitionState", "attestationLevel", "boardConfig", "progress", "stageKey")
+                                )
+                                or "ipd update failed" in low_ln
+                                or "restore checkpoint fingerprint" in low_ln
+                            ):
+                                await on_ibridge_log_line(parsed, ln)
+            except Exception:
+                pass
 
 
 def validate_ipsw_file_for_device(
@@ -7689,14 +8078,32 @@ def build_restore_command(
 ) -> tuple[list[str], str, Optional[str]]:
     """
     Build the exact CLI argument array for cfgutil (preferred) or idevicerestore (fallback).
-    IMPORTANT: idevicerestore uses `-i <decimal_ecid>` for ECID targeting (NEVER `-e`, which means --erase!).
-    `--erase` is appended ONLY when mode == 'restore'.
+    IMPORTANT:
+    - `cfgutil restore` accepts `-I <ipsw>` and `--ignore-boot-transition-timeout` (prevents 3-4 min post-erase boot-wait hang on T2 Macs with wiped SSD keys).
+    - `cfgutil revive` does NOT accept `-I` (`cfgutil: error: Unknown option 'I'`); it revives non-destructively using Apple Configurator's managed firmware service.
+    - `idevicerestore` uses `-i <decimal_ecid>` for ECID targeting (NEVER `-e`, which means --erase!). `--erase` is appended ONLY when mode == 'restore'.
     """
     if cfgutil_bin:
+        if mode == "restore":
+            return (
+                [
+                    cfgutil_bin,
+                    "-v",
+                    "--progress",
+                    "-e",
+                    canonical_ecid,
+                    "restore",
+                    "-I",
+                    str(ipsw_path),
+                    "--ignore-boot-transition-timeout",
+                ],
+                "cfgutil",
+                None,
+            )
         return (
-            [cfgutil_bin, "-v", "-e", canonical_ecid, mode, "-I", str(ipsw_path)],
+            [cfgutil_bin, "-v", "--progress", "-e", canonical_ecid, "revive"],
             "cfgutil",
-            None,
+            "Using Apple Configurator native 'cfgutil revive' (preserves macOS & user data; cfgutil manages IPSW matching automatically without -I).",
         )
     if not idevicerestore_bin:
         raise ValueError("Neither cfgutil nor idevicerestore binary is available.")
@@ -7935,7 +8342,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             # Keep passive UART tap, AMP agent tap, and benign Apple lines out of captured_lines
             if (
                 include_in_verdict
-                and source not in ("uart_tap", "amp_agent")
+                and source not in ("uart_tap", "amp_agent", "usb_telemetry")
                 and not is_amp_benign_line(line)
             ):
                 captured_lines.append(line)
@@ -8009,6 +8416,31 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         stop_console_tap = asyncio.Event()
         console_tap_task: Optional[asyncio.Task[Any]] = None
         amp_tap_task: Optional[asyncio.Task[Any]] = None
+        live_telemetry_task: Optional[asyncio.Task[Any]] = None
+        restoreos_phase_reached = False
+
+        async def _on_live_telemetry(
+            pct: int,
+            stage_label: str,
+            stage_key: RestoreStageKey,
+            transition_txt: str,
+            log_msg: str,
+        ) -> None:
+            nonlocal current_stage, current_stage_key, current_pct, current_transition_state, restoreos_phase_reached
+            if stage_key in ("sep", "filesystem", "cryptex", "recoveryos", "seal"):
+                restoreos_phase_reached = True
+            current_stage = stage_label
+            current_stage_key = stage_key
+            current_transition_state = transition_txt
+            current_pct = max(current_pct, min(99, int(pct)))
+            await _record_line(
+                "usb_telemetry",
+                log_msg,
+                current_stage,
+                current_pct,
+                include_in_verdict=False,
+                stage_key_override=current_stage_key,
+            )
 
         try:
             if auto_corrected_note:
@@ -8135,13 +8567,22 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 15,
             )
 
-            console_tap_task = asyncio.create_task(
-                _tap_device_console_during_restore(stop_console_tap, _record_uart_tap_line)
-            )
+            if workflow_profile.get("supportedCommands", {}).get("uart1v2Serial", False):
+                console_tap_task = asyncio.create_task(
+                    _tap_device_console_during_restore(stop_console_tap, _record_uart_tap_line)
+                )
             if tool_used == "cfgutil":
                 amp_tap_task = asyncio.create_task(
                     _tap_amp_agent_logs(stop_console_tap, workflow_profile["profileId"], _on_amp_event)
                 )
+            live_telemetry_task = asyncio.create_task(
+                _monitor_live_restore_telemetry(
+                    stop_console_tap,
+                    workflow_profile["profileId"],
+                    _on_live_telemetry,
+                    _on_amp_event,
+                )
+            )
 
             cmd, _, fallback_warning = build_restore_command(
                 mode=req.mode,
@@ -8227,7 +8668,23 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 if pct_match:
                     parsed_pct = int(pct_match.group(1))
                     if 0 <= parsed_pct <= 99:
-                        current_pct = max(current_pct, parsed_pct)
+                        # cfgutil jumps immediately to 49% right after DFU finishes and sits silent for minutes
+                        # while RestoreOS transfers the actual image. Cap that premature jump at 32% so live
+                        # USB-PID + USB-NCM byte-transfer telemetry drives smooth stage 02 -> 06/07 progress.
+                        if (
+                            tool_used == "cfgutil"
+                            and "installing system" in low
+                            and parsed_pct <= 49
+                            and not restoreos_phase_reached
+                            and current_pct < 45
+                        ):
+                            mapped_cfg_pct = min(32, max(20, int(parsed_pct * 0.65)))
+                            current_pct = max(current_pct, mapped_cfg_pct)
+                            if current_stage_key in (None, "ibss"):
+                                current_stage = "Recovery Mode & iBEC"
+                                current_stage_key = "ibec"
+                        else:
+                            current_pct = max(current_pct, parsed_pct)
 
                 now_m = time.monotonic()
                 if (
@@ -8278,7 +8735,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
 
             rc = await proc.wait()
             stop_console_tap.set()
-            for tap_t in (console_tap_task, amp_tap_task):
+            for tap_t in (console_tap_task, amp_tap_task, live_telemetry_task):
                 if tap_t is not None:
                     try:
                         await asyncio.wait_for(tap_t, timeout=1.5)
@@ -8348,7 +8805,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             )
         except asyncio.CancelledError:
             stop_console_tap.set()
-            for tap_t in (console_tap_task, amp_tap_task):
+            for tap_t in (console_tap_task, amp_tap_task, live_telemetry_task):
                 if tap_t is not None and not tap_t.done():
                     tap_t.cancel()
             await _terminate_subprocess(state.get("active_proc"))
@@ -8366,7 +8823,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             raise
         except Exception as exc:
             stop_console_tap.set()
-            for tap_t in (console_tap_task, amp_tap_task):
+            for tap_t in (console_tap_task, amp_tap_task, live_telemetry_task):
                 if tap_t is not None and not tap_t.done():
                     tap_t.cancel()
             err_msg = f"Restore engine error: {exc}"
@@ -9142,7 +9599,7 @@ async def device_preflight(
     usb_pd_voltage: Optional[float] = None
     usb_pd_current: Optional[float] = None
     usb_pd_watts: Optional[float] = None
-    usb_location_id: Optional[str] = str(target_device.get("usbLocation") or "") or None
+    usb_location_id: Optional[str] = str((target_device or {}).get("usbLocation") or "") or None
 
     if state.get("demo_mode"):
         usb_speed = "super_speed (5 Gbps simulated)"

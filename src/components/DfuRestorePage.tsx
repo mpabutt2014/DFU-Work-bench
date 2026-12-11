@@ -2344,6 +2344,48 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
         previewMode={previewMode}
       />
 
+      {/* Post-Restore Next-Step Technician Card (Explains T2 Wiped-Key Boot Loop & Cmd+Opt+R Steps) */}
+      {restoreJob?.status === 'completed' && isT2Profile && restoreJob.mode === 'restore' && (
+        <section className="rounded-xl border border-amber-400/45 bg-amber-500/12 p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-amber-200">
+              <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0" />
+              <h3 className="text-sm font-semibold text-amber-100">
+                Intel T2 bridgeOS Erased &amp; Restored — Mandatory macOS Reinstall Required
+              </h3>
+            </div>
+            <span className="rounded-full border border-amber-400/40 bg-amber-500/20 px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-200">
+              NOT CORRUPT · SSD KEYS WIPED
+            </span>
+          </div>
+          <p className="text-xs text-amber-100/90 leading-relaxed">
+            <strong>Why the Mac shows a blank backlit screen, spinning fan, or boot loop right now:</strong>{' '}
+            Intel T2 <span className="font-mono">iBridgeOS</span> firmware (~179 MB) does <em>not</em> include macOS.
+            Running <strong>Erase &amp; Restore</strong> intentionally wiped the T2 hardware SSD encryption keys, so the previous macOS volume can no longer decrypt or boot.
+          </p>
+          <ol className="grid grid-cols-1 gap-2.5 md:grid-cols-3 text-xs text-slate-100">
+            <li className="rounded-lg border border-white/10 bg-black/30 p-3 space-y-1">
+              <div className="font-mono text-[10px] font-bold uppercase text-amber-300">Step 1 · Boot Internet Recovery</div>
+              <p className="text-[11px] text-slate-200 leading-relaxed">
+                Unplug the DFU cable, power on the MacBook, and immediately hold <strong>⌥⌘R (Option + Command + R)</strong> until the spinning globe appears (connect to Wi-Fi).
+              </p>
+            </li>
+            <li className="rounded-lg border border-white/10 bg-black/30 p-3 space-y-1">
+              <div className="font-mono text-[10px] font-bold uppercase text-amber-300">Step 2 · Erase Internal SSD</div>
+              <p className="text-[11px] text-slate-200 leading-relaxed">
+                Open <strong>Disk Utility → View → Show All Devices</strong>, select the top-level <strong>APPLE SSD</strong>, and click <strong>Erase</strong> (APFS · GUID Partition Map) to clear the boot-looping volume.
+              </p>
+            </li>
+            <li className="rounded-lg border border-white/10 bg-black/30 p-3 space-y-1">
+              <div className="font-mono text-[10px] font-bold uppercase text-amber-300">Step 3 · Reinstall macOS</div>
+              <p className="text-[11px] text-slate-200 leading-relaxed">
+                Quit Disk Utility and choose <strong>Reinstall macOS</strong> (or hold <strong>⌥ Option</strong> at power-on with a bootable macOS USB installer). For future T2 boot loops where you want to keep macOS, run <strong>Revive</strong> first.
+              </p>
+            </li>
+          </ol>
+        </section>
+      )}
+
       {/* SECTION BELOW CONTROLS: Complete DFU Hardware & SecureROM Telemetry Specification Table */}
       <section className="rounded-xl border border-white/10 bg-[var(--wb-surface)] overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-3.5">

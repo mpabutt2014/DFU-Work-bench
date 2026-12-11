@@ -107,8 +107,8 @@ function getStageLogPatterns(stage: WorkflowBootStage): {
   if (stage.id === 'se_macefi_fw') {
     return {
       logPattern:
-        /(0x667|0x670|0x644|stockholm|macefi\s+(fw|firmware|flash)|update_stockholm|update_macefi_firmware|t2\s+iboot|se\s+firmware)/i,
-      stagePattern: /(stockholm|macefi\s+fw|se\s+&\s+macefi|iboot,\s*se)/i,
+        /(0x132f|0x667|0x670|0x644|stockholm|macefi\s+(fw|firmware|flash|spi)|update_stockholm|await_update_se|update_macefi_firmware|t2\s+iboot|se\s+firmware|flashing\s+stockholm)/i,
+      stagePattern: /(stockholm|macefi\s+(fw|spi)|se\s+&\s+macefi|iboot,\s*se)/i,
     };
   }
   if (stage.id === 'nand_sep_macefi' || stage.id === 'nand_sep_coproc' || stage.key === 'sep') {
@@ -125,7 +125,7 @@ function getStageLogPatterns(stage: WorkflowBootStage): {
   ) {
     return {
       logPattern:
-        /(0x603|0x608|asr_stream|restoring\s+filesystem|sending\s+filesystem|bridgeos\s+asr|macos\s+apfs\s+asr|\basr\b|formatting\s+apfs|\bapfs\b|179\s*mb|11\.?3?\s*gb|system\s+image)/i,
+        /(0x65b|0x6b4|0x603|0x608|usb-ncm|mb\s+transferred|asr_stream|restoring\s+filesystem|sending\s+filesystem|streaming\s+bridgeos|streaming\s+macos|bridgeos\s+asr|macos\s+apfs\s+asr|\basr\b|formatting\s+apfs|\bapfs\b|179\s*mb|180\s*mb|11\.?3?\s*gb|system\s+image)/i,
       stagePattern: /(filesystem|apfs|asr|bridgeos)/i,
     };
   }
@@ -349,10 +349,14 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
     // Priority 2: explicit backend stageKey match
     let explicitKeyIdx = -1;
     if (activeJob.stageKey) {
-      if (activeJob.stageKey === 'ibss') {
-        explicitKeyIdx = isT2Profile && activeJob.progressPercent >= 80
-          ? adaptiveStages.findIndex((s) => s.id === 'se_macefi_fw')
-          : 0;
+      if (
+        isT2Profile &&
+        (activeJob.stageKey === 'ibss' || activeJob.stageKey === 'sep') &&
+        (activeJob.progressPercent >= 82 || /stockholm|macefi\s+spi/i.test(String(activeJob.stage ?? '')))
+      ) {
+        explicitKeyIdx = adaptiveStages.findIndex((s) => s.id === 'se_macefi_fw');
+      } else if (activeJob.stageKey === 'ibss') {
+        explicitKeyIdx = 0;
       } else {
         explicitKeyIdx = adaptiveStages.findIndex((s) => s.key === activeJob.stageKey);
       }
@@ -649,7 +653,8 @@ export const RestoreStageProgressBar: React.FC<RestoreStageProgressBarProps> = (
           <div className="flex items-center gap-2 font-mono text-cyan-200">
             <Usb className="h-3.5 w-3.5 text-cyan-400 animate-pulse shrink-0" />
             <span>
-              <strong>Transitioning:</strong> {activeJob.transitionState}
+              <strong>Live USB Phase:</strong>{' '}
+              {activeJob.transitionState.replace(/^Transitioning:\s*/i, '')}
             </span>
           </div>
           <span className="font-mono text-[10px] text-cyan-300/80">

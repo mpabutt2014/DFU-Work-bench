@@ -681,6 +681,9 @@ export function App() {
     [activeDevice, ipswStatus, showToast]
   );
 
+  const activeDeviceRef = useRef(activeDevice);
+  activeDeviceRef.current = activeDevice;
+
   const fetchDevices = useCallback(async () => {
     if (previewMode && !bridgeOnline) return;
     const res = await safeBridgeFetch('/api/devices', undefined, {
@@ -728,21 +731,22 @@ export function App() {
         setFirmwareAuto(data.firmwareAuto);
       }
       setSelectedIpsw((prev) => {
-        const key = activeDevice?.ecid ?? '__global__';
+        const currentDev = activeDeviceRef.current;
+        const key = currentDev?.ecid ?? '__global__';
         const manualPick = manualIpswByEcidRef.current[key];
-        if (manualPick && isIpswCompatibleWithDevice(manualPick, data, activeDevice)) {
+        if (manualPick && isIpswCompatibleWithDevice(manualPick, data, currentDev)) {
           return manualPick;
         }
         if (manualPick && !data.files.some((f) => f.filename === manualPick)) {
           delete manualIpswByEcidRef.current[key];
         }
-        if (prev && isIpswCompatibleWithDevice(prev, data, activeDevice)) {
+        if (prev && isIpswCompatibleWithDevice(prev, data, currentDev)) {
           return prev;
         }
-        return getPreferredIpswForDevice(data, activeDevice);
+        return getPreferredIpswForDevice(data, currentDev);
       });
     },
-    [activeDevice, previewMode, bridgeOnline, safeBridgeFetch]
+    [previewMode, bridgeOnline, safeBridgeFetch]
   );
 
   const fetchSystemScan = useCallback(async () => {
@@ -921,16 +925,36 @@ export function App() {
     [safeBridgeFetch]
   );
 
-  // Initial live data load once bridge connects
+  // Stable refs for initial load & WebSocket lifecycle (prevents polling storms on device/state updates)
+  const selectedEcidRef = useRef(selectedEcid);
+  selectedEcidRef.current = selectedEcid;
+  const fetchDevicesRef = useRef(fetchDevices);
+  fetchDevicesRef.current = fetchDevices;
+  const fetchDbRecordsRef = useRef(fetchDbRecords);
+  fetchDbRecordsRef.current = fetchDbRecords;
+  const fetchIpswStatusRef = useRef(fetchIpswStatus);
+  fetchIpswStatusRef.current = fetchIpswStatus;
+  const fetchSerialPortsAndLogsRef = useRef(fetchSerialPortsAndLogs);
+  fetchSerialPortsAndLogsRef.current = fetchSerialPortsAndLogs;
+  const fetchPermissionsRef = useRef(fetchPermissions);
+  fetchPermissionsRef.current = fetchPermissions;
+  const safeBridgeFetchRef = useRef(safeBridgeFetch);
+  safeBridgeFetchRef.current = safeBridgeFetch;
+  const probeBridgeRef = useRef(probeBridge);
+  probeBridgeRef.current = probeBridge;
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+
+  // Initial live data load once per bridge connection (depends ONLY on bridgeOnline!)
   useEffect(() => {
     if (!bridgeOnline) return;
-    void fetchDevices();
-    void fetchDbRecords();
-    void fetchIpswStatus(undefined, false);
-    void fetchSerialPortsAndLogs();
+    void fetchDevicesRef.current();
+    void fetchDbRecordsRef.current();
+    void fetchIpswStatusRef.current(undefined, false);
+    void fetchSerialPortsAndLogsRef.current();
     if (!permCheckedOnBootRef.current) {
       permCheckedOnBootRef.current = true;
-      void fetchPermissions(true);
+      void fetchPermissionsRef.current(true);
     }
 
     if (!autoScanTriggeredRef.current) {
@@ -938,7 +962,7 @@ export function App() {
       void (async () => {
         setIsScanningSystem(true);
         try {
-          const scanRes = await safeBridgeFetch('/api/ipsw/system-scan?deep=true', undefined, {
+          const scanRes = await safeBridgeFetchRef.current('/api/ipsw/system-scan?deep=true', undefined, {
             silent: true,
           });
           if (scanRes?.ok) {
@@ -946,7 +970,7 @@ export function App() {
             setSystemScan(scanData);
             const uncached = scanData.discovered.filter((d) => !d.alreadyInCache);
             if (uncached.length > 0 && scanData.settings?.autoPullSystemIpsw !== false) {
-              const pullRes = await safeBridgeFetch(
+              const pullRes = await safeBridgeFetchRef.current(
                 '/api/ipsw/pull-system',
                 {
                   method: 'POST',
@@ -962,11 +986,11 @@ export function App() {
                 };
                 setSystemScan(pullData.scan);
                 if (pullData.pulledCount > 0) {
-                  showToast(
+                  showToastRef.current(
                     'success',
                     `Auto-linked ${pullData.pulledCount} macOS/iBridge IPSW archive(s) from your MacBook into ./ipsw_cache.`
                   );
-                  void fetchIpswStatus(undefined, false);
+                  void fetchIpswStatusRef.current(undefined, false);
                 }
               }
             }
@@ -978,16 +1002,7 @@ export function App() {
         }
       })();
     }
-  }, [
-    bridgeOnline,
-    fetchDevices,
-    fetchDbRecords,
-    fetchIpswStatus,
-    fetchPermissions,
-    fetchSerialPortsAndLogs,
-    safeBridgeFetch,
-    showToast,
-  ]);
+  }, [bridgeOnline]);
 
   // Auto-select compatible IPSW whenever activeDevice or architecture switches,
   // clearing incompatible selections and triggering /api/ipsw/auto-resolve when missing.
@@ -1047,39 +1062,23 @@ export function App() {
     fetchIpswStatus,
   ]);
 
-  // Re-query IPSW status when switching live devices
+  // Re-query IPSW status when switching live devices (paused during active restore jobs)
   useEffect(() => {
     if (!bridgeOnline || !activeDevice?.productType) return;
+    if (activeJobRef.current?.status === 'running') return;
     const apiId =
       activeDevice.productType !== 'Unknown' &&
       activeDevice.productType !== 'Apple Silicon / T2 Target'
         ? activeDevice.productType
         : activeDevice.fallbackApiIdentifier;
-    void fetchIpswStatus(apiId, false, activeDevice.requiredFirmwareKind);
+    void fetchIpswStatusRef.current(apiId, false, activeDevice.requiredFirmwareKind);
   }, [
     bridgeOnline,
     activeDevice?.ecid,
     activeDevice?.productType,
     activeDevice?.requiredFirmwareKind,
     activeDevice?.fallbackApiIdentifier,
-    fetchIpswStatus,
   ]);
-
-  // Latest refs for stable WebSocket lifecycle (prevents reconnect storms on device/callback changes)
-  const activeDeviceRef = useRef(activeDevice);
-  activeDeviceRef.current = activeDevice;
-  const selectedEcidRef = useRef(selectedEcid);
-  selectedEcidRef.current = selectedEcid;
-  const fetchDevicesRef = useRef(fetchDevices);
-  fetchDevicesRef.current = fetchDevices;
-  const fetchDbRecordsRef = useRef(fetchDbRecords);
-  fetchDbRecordsRef.current = fetchDbRecords;
-  const fetchIpswStatusRef = useRef(fetchIpswStatus);
-  fetchIpswStatusRef.current = fetchIpswStatus;
-  const probeBridgeRef = useRef(probeBridge);
-  probeBridgeRef.current = probeBridge;
-  const showToastRef = useRef(showToast);
-  showToastRef.current = showToast;
 
   // WebSocket Subscriptions (Telemetry, Job Logs, Serial Stream)
   // Depends ONLY on [bridgeOnline] with per-socket exponential backoff reconnect (1.5s -> 3s -> 6s -> 12s).
