@@ -17,6 +17,7 @@ import getpass
 import glob
 import hashlib
 import hmac
+import html
 import io
 import json
 import logging
@@ -28,6 +29,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -40,8 +42,21 @@ from urllib.parse import urljoin, urlparse
 import aiohttp
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
+
+_BACKEND_DIR = str(Path(__file__).resolve().parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+from core.board_catalog import APPLE_BOARD_CATALOG, lookup_apple_board, parse_hex_id
+from core.manifest_verifier import inspect_ipsw_build_manifest
+from core.amp_log_parser import (
+    AMP_BENIGN_PATTERNS,
+    AMP_CHECKPOINT_MAP,
+    is_amp_benign_line,
+    parse_amp_log_line,
+)
 
 try:
     import serial  # type: ignore
@@ -304,6 +319,14 @@ class IpswDownloadRequest(BaseModel):
 class IpswPinRequest(BaseModel):
     filename: str = Field(..., min_length=5, max_length=180)
     pinned: bool
+
+
+class IpswInspectRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    chipId: Optional[str] = None
+    boardId: Optional[str] = None
+    mode: Optional[Literal["revive", "restore"]] = None
+    requiredFirmwareKind: Optional[str] = None
 
 
 class PanicAnalyzeRequest(BaseModel):
@@ -849,12 +872,70 @@ def _format_diagnosis(entry: dict[str, Any], matched_line: str) -> dict[str, Any
     return out
 
 
-def diagnose_dfu_failure(log_text: str) -> Optional[dict[str, Any]]:
+def _attach_checkpoint_context(
+    diag: Optional[dict[str, Any]],
+    last_checkpoint: Optional[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    if not last_checkpoint or not isinstance(last_checkpoint, dict):
+        return diag
+    cp_id = str(last_checkpoint.get("id") or last_checkpoint.get("checkpointId") or "").strip()
+    cp_name = str(last_checkpoint.get("name") or last_checkpoint.get("checkpointName") or "").strip()
+    cp_hw = str(last_checkpoint.get("hardware") or last_checkpoint.get("checkpointHardware") or "").strip()
+    if not (cp_id or cp_name):
+        return diag
+    cp_label = f"{cp_id} ({cp_name})" if (cp_id and cp_name) else (cp_id or cp_name)
+    hw_suffix = f" — Physical Subsystem: {cp_hw}" if cp_hw else ""
+    if diag is None:
+        cause = f"Restore halted at AMRestore checkpoint {cp_label}{hw_suffix}."
+        return {
+            "code": f"CP-{cp_id}" if cp_id else "CP-FAIL",
+            "domain": "AMPDevicesAgent / AMRestore Checkpoint",
+            "title": f"Restore Halted at Checkpoint {cp_label}",
+            "stage": str(last_checkpoint.get("stage") or cp_name or "AMRestore Checkpoint"),
+            "severity": "critical",
+            "likelyCause": cause,
+            "rootCause": cause,
+            "checkpointId": cp_id or None,
+            "checkpointName": cp_name or None,
+            "checkpointHardware": cp_hw or None,
+            "steps": [
+                f"Inspect physical logic-board subsystem associated with checkpoint {cp_label}: {cp_hw or 'target coprocessor / storage rail'}.",
+                "Verify direct passive USB-C cable on designated DFU port and retry after a full power cycle.",
+            ],
+            "matchedLine": f"Last active checkpoint: {cp_label}{hw_suffix}",
+        }
+    enriched = dict(diag)
+    enriched["checkpointId"] = cp_id or None
+    enriched["checkpointName"] = cp_name or None
+    enriched["checkpointHardware"] = cp_hw or None
+    extra_cause = f" Last active AMRestore checkpoint: {cp_label}{hw_suffix}."
+    base_cause = str(enriched.get("likelyCause") or enriched.get("rootCause") or "").strip()
+    if cp_label not in base_cause:
+        enriched["likelyCause"] = (base_cause + extra_cause).strip()
+        enriched["rootCause"] = enriched["likelyCause"]
+    steps = list(enriched.get("steps") or [])
+    cp_step = f"Checkpoint {cp_label} fault isolation: inspect {cp_hw or cp_name} power rails, flex connectors, and SPI/I2C bus."
+    if cp_step not in steps:
+        steps.insert(0, cp_step)
+    enriched["steps"] = steps
+    return enriched
+
+
+def diagnose_dfu_failure(
+    log_text: str,
+    last_checkpoint: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
     """Extract known Apple AMRestore / BootROM / hardware DFU error codes from console logs without false positives."""
     if not log_text or not log_text.strip():
-        return None
+        return _attach_checkpoint_context(None, last_checkpoint)
 
-    lines = [ln.strip() for ln in log_text.splitlines() if ln.strip()]
+    # Strip known benign Apple AMPDevicesAgent lines before error-code scanning
+    # so normal getenv/2008, error:21, error:1, alternate setting: 2001 never false-trigger!
+    lines = [
+        ln.strip()
+        for ln in log_text.splitlines()
+        if ln.strip() and not is_amp_benign_line(ln)
+    ]
 
     # Pass 1: Explicit domain / error-code patterns per line
     for line in lines:
@@ -862,14 +943,14 @@ def diagnose_dfu_failure(log_text: str) -> Optional[dict[str, Any]]:
             for m in pat.finditer(line):
                 code = m.group(1)
                 if code in DFU_ERROR_KB:
-                    return _format_diagnosis(DFU_ERROR_KB[code], line)
+                    return _attach_checkpoint_context(_format_diagnosis(DFU_ERROR_KB[code], line), last_checkpoint)
 
     # Pass 2: High-confidence 4-digit Apple error codes (>= 1000)
     for line in lines:
         for m in _DFU_LONG_CODE_RE.finditer(line):
             code = m.group(1)
             if code in DFU_ERROR_KB:
-                return _format_diagnosis(DFU_ERROR_KB[code], line)
+                return _attach_checkpoint_context(_format_diagnosis(DFU_ERROR_KB[code], line), last_checkpoint)
 
     # Pass 3: Short error codes (< 1000) ONLY when error context exists on the same line
     # (prevents false positives on percentages like '9%', '14%', '100%' or timestamps like '14:21:53')
@@ -879,7 +960,7 @@ def diagnose_dfu_failure(log_text: str) -> Optional[dict[str, Any]]:
         for m in _DFU_SHORT_CODE_RE.finditer(line):
             code = m.group(1)
             if code in DFU_ERROR_KB:
-                return _format_diagnosis(DFU_ERROR_KB[code], line)
+                return _attach_checkpoint_context(_format_diagnosis(DFU_ERROR_KB[code], line), last_checkpoint)
 
     # Pass 4: Known textual failure signatures
     for line in lines:
@@ -890,49 +971,55 @@ def diagnose_dfu_failure(log_text: str) -> Optional[dict[str, Any]]:
             or "usb restricted" in low
             or ("usb accessory" in low and ("blocked" in low or "denied" in low or "approve" in low))
         ):
-            return _format_diagnosis(DFU_ERROR_KB["USB_ACCESSORY_BLOCKED"], line)
+            return _attach_checkpoint_context(_format_diagnosis(DFU_ERROR_KB["USB_ACCESSORY_BLOCKED"], line), last_checkpoint)
         if (
             "no devices matching" in low
             or "no matching device" in low
             or ("cfgutil" in low and ("no device" in low or "0 devices" in low or "not found" in low))
         ):
-            return _format_diagnosis(DFU_ERROR_KB["CFGUTIL_NO_DEVICE"], line)
+            return _attach_checkpoint_context(_format_diagnosis(DFU_ERROR_KB["CFGUTIL_NO_DEVICE"], line), last_checkpoint)
         if "macvdmtool" in low and ("hpm" in low or "permission" in low or "failed to open" in low):
-            return _format_diagnosis(
-                {
-                    "code": "VDM-HPM",
-                    "domain": "AppleHPM / macvdmtool",
-                    "title": "USB-C PD VDM Controller Access Denied or Unsupported Host",
-                    "stage": "Sending USB-PD VDM",
-                    "severity": "warning",
-                    "likelyCause": "macvdmtool requires an Apple Silicon Host Mac with administrator privileges and a SuperSpeed USB-C cable wired for SBU1/SBU2.",
-                    "steps": [
-                        "Approve the macOS administrator prompt when triggering USB-C VDM.",
-                        "Ensure Host Mac is Apple Silicon (M1/M2/M3/M4) and connected directly to Target's DFU port.",
-                    ],
-                },
-                line,
+            return _attach_checkpoint_context(
+                _format_diagnosis(
+                    {
+                        "code": "VDM-HPM",
+                        "domain": "AppleHPM / macvdmtool",
+                        "title": "USB-C PD VDM Controller Access Denied or Unsupported Host",
+                        "stage": "Sending USB-PD VDM",
+                        "severity": "warning",
+                        "likelyCause": "macvdmtool requires an Apple Silicon Host Mac with administrator privileges and a SuperSpeed USB-C cable wired for SBU1/SBU2.",
+                        "steps": [
+                            "Approve the macOS administrator prompt when triggering USB-C VDM.",
+                            "Ensure Host Mac is Apple Silicon (M1/M2/M3/M4) and connected directly to Target's DFU port.",
+                        ],
+                    },
+                    line,
+                ),
+                last_checkpoint,
             )
         if "panic(cpu" in low or ("nand" in low and ("timeout" in low or "error" in low)):
-            return _format_diagnosis(
-                {
-                    "code": "PANIC-NAND",
-                    "domain": "iBoot / ANS2 NVMe",
-                    "title": "Target Hardware Kernel / NAND Panic Detected in UART Console",
-                    "stage": "RestoreOS / Storage Initialization",
-                    "severity": "critical",
-                    "likelyCause": "Target device reported a kernel or ANS2 NAND controller panic over the serial console during restore.",
-                    "steps": [
-                        "Capture the full panic stack in USB-C Serial Console and inspect NAND power rails (PP2V5_NAND / PP0V9_NAND).",
-                        "Attempt Erase & Restore if APFS metadata corruption is causing panic on boot.",
-                    ],
-                },
-                line,
+            return _attach_checkpoint_context(
+                _format_diagnosis(
+                    {
+                        "code": "PANIC-NAND",
+                        "domain": "iBoot / ANS2 NVMe",
+                        "title": "Target Hardware Kernel / NAND Panic Detected in UART Console",
+                        "stage": "RestoreOS / Storage Initialization",
+                        "severity": "critical",
+                        "likelyCause": "Target device reported a kernel or ANS2 NAND controller panic over the serial console during restore.",
+                        "steps": [
+                            "Capture the full panic stack in USB-C Serial Console and inspect NAND power rails (PP2V5_NAND / PP0V9_NAND).",
+                            "Attempt Erase & Restore if APFS metadata corruption is causing panic on boot.",
+                        ],
+                    },
+                    line,
+                ),
+                last_checkpoint,
             )
         if "0x1227" in low and ("not detected" in low or "did not enumerate" in low):
-            return _format_diagnosis(DFU_ERROR_KB["4042"], line)
+            return _attach_checkpoint_context(_format_diagnosis(DFU_ERROR_KB["4042"], line), last_checkpoint)
 
-    return None
+    return _attach_checkpoint_context(None, last_checkpoint)
 
 
 def resolve_tool_binary(name: str) -> Optional[str]:
@@ -1753,6 +1840,7 @@ CHIP_ID_MAP: dict[str, tuple[str, str, str, str]] = {
     "0x6040": ("apple_silicon", "Apple M4 Pro", "universal_mac", "Mac16,6"),
     "0x6041": ("apple_silicon", "Apple M4 Max", "universal_mac", "Mac16,5"),
     "0x6042": ("apple_silicon", "Apple M4 Ultra", "universal_mac", "Mac16,9"),
+    "0x8142": ("apple_silicon", "Apple M5", "universal_mac", "Mac17,2"),
 }
 
 T2_INTEL_PREFIXES = (
@@ -1957,10 +2045,10 @@ def _apple_silicon_dfu_port_hint(product_type: str, model_name: str) -> str:
 def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str, Any]:
     """
     Build a strict Apple hardware & software diagnostics workflow profile for the connected target.
-    Differentiates Intel Mac + Apple T2 (bridgeOS, CPID 0x8012) vs Apple Silicon (UniversalMac) vs iOS
-    and enforces host-architecture & target-architecture command guardrails.
+    Grounded in real Apple AMPDevicesAgent Intel T2 (6-stage) and Apple Silicon (7-stage) pipelines.
     """
     host_arm64 = bool(HOST_IS_APPLE_SILICON)
+    board_port_hint: Optional[str] = None
 
     if not device or not isinstance(device, dict):
         arch = "unknown"
@@ -1972,11 +2060,21 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
         mode = str(device.get("mode") or "Unknown").strip()
         ptype = str(device.get("productType") or "").strip()
         mname = str(device.get("modelName") or "").strip()
+        board_port_hint = str(device.get("boardDfuPortHint") or "").strip() or None
+        if not board_port_hint:
+            b_info = lookup_apple_board(device.get("chipId"), device.get("boardId"))
+            if b_info:
+                board_port_hint = b_info.get("dfuPortHint")
         if arch not in ("ibridge_t2", "apple_silicon", "ios"):
             hw = classify_apple_device_hardware(device.get("chipId"), ptype, mname)
             arch = hw["architecture"]
 
     if arch == "ibridge_t2":
+        t2_port_hint = board_port_hint or (
+            'Intel T2 MacBooks: front-left USB-C port closest to trackpad. '
+            'T2 Mac mini (2018): rear rightmost TB port closest to HDMI. '
+            'T2 iMac 27" / iMac Pro: rear rightmost TB port closest to Ethernet.'
+        )
         return {
             "profileId": "intel_t2",
             "displayName": "Intel Mac + Apple T2 (bridgeOS)",
@@ -1984,10 +2082,34 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
             "firmwareClassLabel": "iBridgeOS (bridgeOS .ipsw)",
             "requiredFirmwareKind": "ibridge",
             "hostIsAppleSilicon": host_arm64,
+            "estimatedReviveLabel": "~1 min (61s avg)",
+            "estimatedRestoreLabel": "~1.5 min (96s avg) + macOS Cmd+R",
+            "requiredHostDiskGb": 4,
+            "tssRequestCount": 2,
+            "supportsAttestation": False,
+            "payloadSummary": "~700 MB iBridgeOS · 179 MB ASR + MacEFI + Stockholm SE",
+            "reviveCheckpoints": [
+                "0x60E (update_NAND_firmware)",
+                "0x609 (load_sep_os)",
+                "0x666 (boot_mac_efi)",
+                "0x65B (restore_system_image)",
+                "0x132F (await_update_se)",
+                "0x667 (wait_for_macefi_firmware_update)",
+            ],
+            "restoreCheckpoints": [
+                "0x60E (update_NAND_firmware)",
+                "0x609 (load_sep_os)",
+                "0x61F (format_effaceable_storage)",
+                "0x621 (create_filesystem_partitions)",
+                "0x65B (restore_system_image)",
+                "0x132F (await_update_se)",
+                "0x667 (wait_for_macefi_firmware_update)",
+                "0x66F (commit_sep_os)",
+            ],
             "reviveEffect": "Repairs bridgeOS firmware & T2 recovery volume only. Preserves macOS and user data on the internal NVMe SSD.",
             "restoreEffect": "Re-flashes bridgeOS and erases T2 Secure Enclave keybag + internal SSD encryption keys. Internal macOS volume will be wiped.",
             "postRestoreNote": "T2 Erase & Restore flashes bridgeOS only — after the Mac reboots, hold Cmd+R (Internet Recovery) or boot a macOS USB installer to reinstall macOS.",
-            "dfuPortHint": 'Intel T2 MacBooks: front-left USB-C port closest to trackpad. T2 Mac mini (2018): rear rightmost TB port closest to HDMI. T2 iMac 27" / iMac Pro: rear rightmost TB port closest to Ethernet.',
+            "dfuPortHint": t2_port_hint,
             "keyComboHint": "Power off completely, then hold Power + Right Shift + Left Option + Left Control for 3 seconds (screen stays black).",
             "hostCompatibilityNote": (
                 "Host is Apple Silicon — fully compatible with cfgutil bridgeOS Revive/Restore. "
@@ -1998,7 +2120,7 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
             "technicianChecklist": [
                 "Verify AC power / battery >20% and confirm CD3215/CD3217 USB-C controller negotiates power cleanly.",
                 "Use an authentic iBridgeOS (.ipsw, ~700 MB) archive ONLY — UniversalMac macOS IPSWs are blocked for Intel T2 Macs.",
-                "Use a direct passive USB-C data cable — avoid active Thunderbolt 3 cables, docks, and external hubs.",
+                "Ensure >= 4 GB free SSD space on the Host Mac for iBridgeOS staging and 2× TSS personalization.",
                 "Confirm target is on the designated T2 DFU port (front-left port closest to trackpad on MacBooks) using the 3-second T2 key combo.",
                 "After T2 Erase & Restore, plan to reinstall macOS via Cmd+R (Internet Recovery) or a bootable macOS USB installer.",
             ],
@@ -2019,53 +2141,64 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
             },
             "stages": [
                 {
-                    "id": "t2_securerom",
-                    "key": "securerom",
-                    "label": "T2 SecureROM",
-                    "subtitle": "CPID 0x8012 · DFU 0x1227",
-                    "thresholdPct": 5,
+                    "id": "dfu_tss",
+                    "key": "ibss",
+                    "label": "DFU & TSS Signing",
+                    "subtitle": "CPID 0x8012 · USB 0x1227 · 2× TSS",
+                    "thresholdPct": 8,
                     "failureHints": [
                         "Error 9 / 4014: Check CD3215/CD3217 USB-C power rail, direct passive cable, and front-left DFU port.",
                         "Accept any macOS 'Allow accessory to connect' prompt immediately.",
                     ],
                 },
                 {
-                    "id": "t2_ibss",
-                    "key": "ibss",
-                    "label": "iBSS / iBEC",
-                    "subtitle": "bridgeOS Stage 1 & 2",
-                    "thresholdPct": 25,
+                    "id": "recovery_iboot",
+                    "key": "ibec",
+                    "label": "Recovery & iBEC",
+                    "subtitle": "iBSS → Recovery → iBEC · 2s Debounce",
+                    "thresholdPct": 24,
                     "failureHints": [
                         "Error 4005 / 4013: USB bulk transfer drop during iBSS/iBEC handoff; inspect USB-C port and T2 DRAM rails.",
                         "Error 75 / 78: Ensure host Apple Configurator is updated and iBridgeOS IPSW is currently signed.",
                     ],
                 },
                 {
-                    "id": "t2_sep",
+                    "id": "nand_sep_macefi",
                     "key": "sep",
-                    "label": "T2 SEP & NOR",
-                    "subtitle": "Secure Enclave & Keybag",
-                    "thresholdPct": 50,
+                    "label": "NAND, SEP & MacEFI",
+                    "subtitle": "0x60E NAND · 0x609 SEP · 0x666 MacEFI",
+                    "thresholdPct": 45,
                     "failureHints": [
-                        "Error 4010 / 4042: Inspect T2 SPI NOR flash, Touch ID / Touch Bar flex shorts, and SLPS2R / SLPDDR rails.",
+                        "0x60E / Error 4013: Check internal SSD NAND rails (PP2V5_NAND_SSD0 / PP0V9_SSD0).",
+                        "0x666 / Error 4010: Inspect MacEFI SPI ROM, T2 SLPS2R/SLPDDR rails, and Touch ID flex.",
                     ],
                 },
                 {
-                    "id": "t2_filesystem",
+                    "id": "bridgeos_asr",
                     "key": "filesystem",
-                    "label": "bridgeOS Volume",
-                    "subtitle": "T2 OS Flash & Personalization",
-                    "thresholdPct": 72,
+                    "label": "bridgeOS ASR Image",
+                    "subtitle": "0x65B · ~179 MB iBridgeOS Stream",
+                    "thresholdPct": 68,
                     "failureHints": [
-                        "Error 4013 / 4047: Internal NVMe SSD rail fault (PP2V5_NAND_SSD0 / PP0V9_SSD0) or host personalization mismatch.",
+                        "0x61F / 0x65B: Effaceable storage or APFS bridgeOS write failure — try Erase & Restore if Revive stalls.",
                     ],
                 },
                 {
-                    "id": "t2_seal",
+                    "id": "se_macefi_fw",
+                    "key": "sep",
+                    "label": "Stockholm SE & EFI FW",
+                    "subtitle": "0x132F SE/NFC · 0x667 MacEFI SPI Flash",
+                    "thresholdPct": 85,
+                    "failureHints": [
+                        "0x132F / 0x667: Stockholm SE or x86 MacEFI SPI flash commit failure — check Touch Bar / audio / EFI SPI lines.",
+                    ],
+                },
+                {
+                    "id": "seal_ready",
                     "key": "seal",
-                    "label": "Verify & Reboot",
-                    "subtitle": "T2 Ready (macOS via Cmd+R if Erased)",
-                    "thresholdPct": 92,
+                    "label": "Commit & T2 Ready",
+                    "subtitle": "0x66F Commit · Cmd+R for macOS if Erased",
+                    "thresholdPct": 95,
                     "failureHints": [
                         "After T2 Erase & Restore, hold Cmd+R at boot for Internet Recovery or attach a macOS USB installer.",
                     ],
@@ -2085,6 +2218,7 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
             blocked_as["uart1v2Serial"] = (
                 "1.2V SBU1/SBU2 UART trigger via macvdmtool requires an Apple Silicon host Mac."
             )
+        as_port_hint = board_port_hint or _apple_silicon_dfu_port_hint(ptype, mname)
         return {
             "profileId": "apple_silicon",
             "displayName": "Apple Silicon Mac (UniversalMac)",
@@ -2092,10 +2226,38 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
             "firmwareClassLabel": "UniversalMac macOS (.ipsw)",
             "requiredFirmwareKind": "universal_mac",
             "hostIsAppleSilicon": host_arm64,
+            "estimatedReviveLabel": "~3–5 min",
+            "estimatedRestoreLabel": "~11–14 min (687s avg)",
+            "requiredHostDiskGb": 35,
+            "tssRequestCount": 6,
+            "supportsAttestation": True,
+            "payloadSummary": "~15 GB UniversalMac · 11.3 GB ASR + Cryptex1 + RecoveryOS",
+            "reviveCheckpoints": [
+                "0x60E (update_NAND_firmware)",
+                "0x609 (load_sep_os)",
+                "0x1300 (update_iBoot)",
+                "0x1318 (update_usbcretimer)",
+                "0x68D (preserve_source_boot_objects)",
+                "0x1600 (recovery_os_restore)",
+                "0x6BF (attest_restore)",
+            ],
+            "restoreCheckpoints": [
+                "0x60E (update_NAND_firmware)",
+                "0x609 (load_sep_os)",
+                "0x61F (format_effaceable_storage)",
+                "0x65B (restore_system_image)",
+                "0x1318 (update_usbcretimer)",
+                "0x1332 (await_update_appletcon)",
+                "0x6A6 (install_splat)",
+                "0x68E (generate_default_local_policy)",
+                "0x1614 (macos_populate_system_recovery_os)",
+                "0x6BF (attest_restore)",
+                "0x68B (seal_system_volume)",
+            ],
             "reviveEffect": "Updates iBoot, LLB, SEP, and System RecoveryOS without erasing the APFS macOS Data volume or user files.",
-            "restoreEffect": "Erases internal NVMe/APFS completely and flashes fresh iBoot, SEP, RecoveryOS, and full macOS directly to Setup Assistant.",
-            "postRestoreNote": "Apple Silicon Erase & Restore installs full macOS directly from the UniversalMac IPSW — the Mac boots straight into macOS Setup Assistant.",
-            "dfuPortHint": _apple_silicon_dfu_port_hint(ptype, mname),
+            "restoreEffect": "Erases internal NVMe/APFS completely and flashes fresh iBoot, SEP, Cryptex1, RecoveryOS, and full macOS directly to Setup Assistant.",
+            "postRestoreNote": "Apple Silicon Erase & Restore installs full macOS directly from the UniversalMac IPSW — the Mac boots straight into macOS Setup Assistant (Level 6 attested).",
+            "dfuPortHint": as_port_hint,
             "keyComboHint": "Power off, press & release Power once, then immediately press & hold Power + Left Control + Left Option + Right Shift for 10s, then release the 3 keys while holding Power until DFU enumerates.",
             "hostCompatibilityNote": (
                 "Host is Apple Silicon — full AppleHPM USB-PD VDM support (1-click DFU trigger & 1.2V SBU1/SBU2 UART) plus cfgutil UniversalMac Revive/Restore."
@@ -2105,7 +2267,7 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
             "technicianChecklist": [
                 "Use a direct passive USB-C data cable straight to the Host Mac — avoid external hubs and active Thunderbolt cables.",
                 "Verify Host macOS version is >= target UniversalMac IPSW version to avoid AMRestoreErrorDomain Error 10 / 4047.",
-                "Ensure >= 30 GB free SSD space on the Host Mac for IPSW staging and personalization.",
+                "Ensure >= 35 GB free SSD space on the Host Mac for ~15 GB UniversalMac staging, Cryptex1, and 6× TSS personalization.",
                 'Verify the exact model-specific DFU port (M4/M5 MacBook Air and base M4/M5 14" MBP use the FRONT-LEFT USB-C port).',
                 (
                     "AppleHPM VDM is available on this Apple Silicon host for 1-click DFU trigger and 1.2V SBU1/SBU2 UART diagnostics."
@@ -2125,61 +2287,72 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
             "blockedCommandReasons": blocked_as,
             "stages": [
                 {
-                    "id": "as_securerom",
-                    "key": "securerom",
-                    "label": "SecureROM DFU",
-                    "subtitle": "USB 0x1227 · BootROM Handshake",
-                    "thresholdPct": 5,
-                    "failureHints": [
-                        "Error 9 / 4014: Check direct passive USB-C cable, designated DFU port, and ACE2/CD3217 USB-PD negotiation.",
-                    ],
-                },
-                {
-                    "id": "as_ibss",
+                    "id": "dfu_dual_tss",
                     "key": "ibss",
-                    "label": "iBSS Stage 1",
-                    "subtitle": "DRAM & LLB Initialization",
-                    "thresholdPct": 20,
+                    "label": "DFU & Dual TSS",
+                    "subtitle": "USB 0x1227 · 6× TSS · iBSS Stage 1",
+                    "thresholdPct": 6,
                     "failureHints": [
-                        "Error 4005 / 4014: SoC DRAM calibration or PMIC rail instability during iBSS load.",
+                        "Error 9 / 4014: Check direct passive USB-C cable, designated DFU port, and ACE2/ACE3 USB-PD negotiation.",
                     ],
                 },
                 {
-                    "id": "as_ibec",
+                    "id": "mboot_ibec_chain",
                     "key": "ibec",
-                    "label": "iBEC / RestoreOS",
-                    "subtitle": "APTicket & Restore Kernel",
-                    "thresholdPct": 40,
+                    "label": "mBoot / iBEC Chain",
+                    "subtitle": "Recovery #1 → #2 · 2s USB Debounce",
+                    "thresholdPct": 20,
                     "failureHints": [
                         "Error 10 / 4047: Host macOS is older than target UniversalMac IPSW or TSS personalization failed.",
                     ],
                 },
                 {
-                    "id": "as_sep",
+                    "id": "nand_sep_coproc",
                     "key": "sep",
-                    "label": "SEP & System FW",
-                    "subtitle": "SEPOS, LLB & SPI NOR",
+                    "label": "NAND, SEP & Coproc",
+                    "subtitle": "0x60E ANS2 · 0x1318 Retimer · 0x1332 TCON",
+                    "thresholdPct": 38,
+                    "failureHints": [
+                        "0x60E / 0x609: Inspect ANS2 NAND rails and SEP Secure Enclave rails.",
+                        "0x1318 / 0x131D / 0x1332: Inspect USB-C Retimer (rt13m0), ACE3 PD controller, or AppleTCON eDP display flex.",
+                    ],
+                },
+                {
+                    "id": "macos_apfs_asr",
+                    "key": "filesystem",
+                    "label": "macOS APFS ASR",
+                    "subtitle": "0x65B · ~11.3 GB System Volume Stream",
                     "thresholdPct": 60,
                     "failureHints": [
-                        "Error 4010 / 4042: Inspect SEP rails, lid angle / Touch ID flexes, and SPI NOR flash.",
+                        "Error 4013 / 21: ANS2 NAND controller timeout or corrupted APFS container — try Erase & Restore if Revive fails.",
                     ],
                 },
                 {
-                    "id": "as_filesystem",
-                    "key": "filesystem",
-                    "label": "APFS / macOS",
-                    "subtitle": "NVMe Volume & RecoveryOS Flash",
+                    "id": "cryptex_localpolicy",
+                    "key": "cryptex",
+                    "label": "Cryptex1 & Policy",
+                    "subtitle": "0x6A6 SPLAT · 0x68E LocalPolicy",
                     "thresholdPct": 78,
                     "failureHints": [
-                        "Error 4013 / 21: ANS2 NAND controller timeout or corrupted APFS volume — try Erase & Restore if Revive fails.",
+                        "0x6A6 / 0x68E: Cryptex1 SPLAT (SystemOS/AppOS/RosettaOS) or BootabilityBundle LocalPolicy signing failure.",
                     ],
                 },
                 {
-                    "id": "as_seal",
+                    "id": "recoveryos_attest",
+                    "key": "recoveryos",
+                    "label": "RecoveryOS & Attest",
+                    "subtitle": "0x1614 RecoveryOS · 0x6BF Level 6",
+                    "thresholdPct": 89,
+                    "failureHints": [
+                        "0x1600 / 0x1614 / 0x6BF: Paired/System RecoveryOS write or Level 6 cryptographic attestation failure.",
+                    ],
+                },
+                {
+                    "id": "seal_setup",
                     "key": "seal",
-                    "label": "APFS Seal & Boot",
-                    "subtitle": "Signed System Volume Verification",
-                    "thresholdPct": 93,
+                    "label": "APFS Seal & Setup",
+                    "subtitle": "0x68B Seal · 0x669 Snapshot",
+                    "thresholdPct": 96,
                     "failureHints": [
                         "After Erase & Restore, Mac boots straight into macOS Setup Assistant.",
                     ],
@@ -2207,6 +2380,14 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
             "firmwareClassLabel": "Model-Specific iOS / iPadOS (.ipsw)",
             "requiredFirmwareKind": "ios",
             "hostIsAppleSilicon": host_arm64,
+            "estimatedReviveLabel": "~5–8 min",
+            "estimatedRestoreLabel": "~8–12 min",
+            "requiredHostDiskGb": 15,
+            "tssRequestCount": 3,
+            "supportsAttestation": True,
+            "payloadSummary": "~7 GB Model-Specific iOS / iPadOS IPSW + Baseband",
+            "reviveCheckpoints": ["0x60E (update_NAND_firmware)", "0x609 (load_sep_os)", "0x65B (restore_system_image)"],
+            "restoreCheckpoints": ["0x60E (update_NAND_firmware)", "0x609 (load_sep_os)", "0x61F (format_effaceable_storage)", "0x65B (restore_system_image)", "0x68B (seal_system_volume)"],
             "reviveEffect": "Updates iOS / iPadOS system firmware & Baseband while preserving user data (Update / Retain Data mode).",
             "restoreEffect": "Factory erases internal NAND storage and flashes a clean signed iOS / iPadOS build.",
             "postRestoreNote": "iOS / iPadOS Erase & Restore boots straight into Hello / Setup Assistant (Activation Lock applies if Find My was enabled).",
@@ -2298,6 +2479,14 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
         "firmwareClassLabel": "Auto-Detect on Connect (.ipsw)",
         "requiredFirmwareKind": "other",
         "hostIsAppleSilicon": host_arm64,
+        "estimatedReviveLabel": "~1–5 min (auto-detect)",
+        "estimatedRestoreLabel": "~1.5–14 min (auto-detect)",
+        "requiredHostDiskGb": 35,
+        "tssRequestCount": 6,
+        "supportsAttestation": True,
+        "payloadSummary": "Auto-detects iBridgeOS (~700 MB) vs UniversalMac (~15 GB)",
+        "reviveCheckpoints": [],
+        "restoreCheckpoints": [],
         "reviveEffect": "Connect an Intel T2 or Apple Silicon Mac in DFU Mode to see architecture-specific Revive behavior.",
         "restoreEffect": "Connect an Intel T2 or Apple Silicon Mac in DFU Mode to see architecture-specific Erase & Restore behavior.",
         "postRestoreNote": "Intel T2 Erase & Restore flashes bridgeOS only (reinstall macOS via Cmd+R); Apple Silicon Erase & Restore flashes full macOS directly.",
@@ -2310,7 +2499,7 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
         ),
         "technicianChecklist": [
             "Use a direct passive USB-C data cable plugged straight into the Host Mac.",
-            "Verify >= 30 GB free host disk space for IPSW staging.",
+            "Verify >= 35 GB free host disk space for UniversalMac IPSW staging (4 GB for Intel T2).",
             "Confirm whether target is Intel T2 (iBridgeOS) or Apple Silicon (UniversalMac) before flashing.",
         ],
         "supportedCommands": {
@@ -2374,7 +2563,6 @@ def build_device_workflow_profile(device: Optional[dict[str, Any]]) -> dict[str,
             },
         ],
     }
-
 
 def _build_firmware_mismatch_detail(profile: dict[str, Any], filename: str, actual_kind: str) -> str:
     req_kind = profile.get("requiredFirmwareKind", "other")
@@ -2450,11 +2638,25 @@ async def _poll_native_devices_locked(db: DeviceDatabase) -> list[dict[str, Any]
         active_job
         and active_job.get("status") == "running"
         and active_job.get("mode") in ("revive", "restore")
-        and state.get("active_proc") is not None
     ):
+        now_ts = utc_now_iso()
+        active_ecid = active_job.get("ecid")
+        transition_label = (
+            active_job.get("transitionState")
+            or active_job.get("stage")
+            or "Restore In Progress"
+        )
         existing_devices = state.get("devices") or []
-        if existing_devices:
-            return existing_devices
+        sticky_list: list[dict[str, Any]] = []
+        for d in existing_devices:
+            d_copy = dict(d)
+            if not active_ecid or d_copy.get("ecid") == active_ecid:
+                d_copy["transitioning"] = True
+                d_copy["transitionState"] = transition_label
+                d_copy["lastSyncedAt"] = now_ts
+            sticky_list.append(d_copy)
+        if sticky_list:
+            return sticky_list
 
     discovered: dict[str, dict[str, Any]] = {}
     now = utc_now_iso()
@@ -3381,6 +3583,7 @@ async def lifespan(_application: FastAPI):
                     pass
         await _terminate_subprocess(state.get("active_proc"))
         state["active_proc"] = None
+        _release_all_sleep_assertions()
         await stop_serial_stream_internal()
 
 
@@ -3453,7 +3656,73 @@ state: dict[str, Any] = {
     "serial_recent_lines": [],
     "poller_task": None,
     "startup_pull_task": None,
+    "sleep_assertions": {},
+    "caffeinate_proc": None,
 }
+
+
+def _is_sleep_assertion_active() -> bool:
+    assertions = state.get("sleep_assertions")
+    return bool(assertions and len(assertions) > 0)
+
+
+def _acquire_sleep_assertion(reason: str) -> str:
+    """Hold a macOS caffeinate -dims sleep-prevention lock (reference-counted, graceful no-op in demo/non-macOS)."""
+    token = f"caff-{str(uuid.uuid4())[:8]}"
+    assertions = state.setdefault("sleep_assertions", {})
+    assertions[token] = reason
+    if IS_MACOS and not state.get("demo_mode"):
+        proc = state.get("caffeinate_proc")
+        if proc is None or proc.poll() is not None:
+            caff_bin = "/usr/bin/caffeinate" if Path("/usr/bin/caffeinate").is_file() else shutil.which("caffeinate")
+            if caff_bin:
+                try:
+                    state["caffeinate_proc"] = subprocess.Popen(
+                        [caff_bin, "-dims"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    logger.info("Acquired macOS caffeinate sleep-prevention lock (%s)", reason)
+                except OSError:
+                    state["caffeinate_proc"] = None
+    return token
+
+
+def _release_sleep_assertion(token: Optional[str]) -> None:
+    if not token:
+        return
+    assertions = state.get("sleep_assertions")
+    if isinstance(assertions, dict):
+        assertions.pop(token, None)
+    if not _is_sleep_assertion_active():
+        proc = state.get("caffeinate_proc")
+        state["caffeinate_proc"] = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def _release_all_sleep_assertions() -> None:
+    assertions = state.get("sleep_assertions")
+    if isinstance(assertions, dict):
+        assertions.clear()
+    proc = state.get("caffeinate_proc")
+    state["caffeinate_proc"] = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 CONSOLE_FAILURE_PATTERNS: list[re.Pattern[str]] = [
@@ -3477,6 +3746,7 @@ CONSOLE_BENIGN_PATTERNS: list[re.Pattern[str]] = [
         r"\b(?:no errors?|0 errors?|error_count\s*=\s*0|err\s*=\s*0x?0\b|error\s*[:=]\s*0x?0\b|status\s*[:=]\s*0\b|without error)\b",
         re.IGNORECASE,
     ),
+    *AMP_BENIGN_PATTERNS,
 ]
 
 
@@ -3515,20 +3785,27 @@ def evaluate_attempt_verdict(
     return True, "passed", None
 
 
+RestoreStageKey = Literal["ibss", "ibec", "sep", "filesystem", "cryptex", "recoveryos", "seal"]
+
+
 def infer_restore_stage_key(
     stage: Optional[str],
     message: str = "",
-) -> Optional[Literal["ibss", "ibec", "sep", "filesystem", "seal"]]:
+) -> Optional[RestoreStageKey]:
     s = (stage or "").lower()
-    if "ibss" in s:
+    if "cryptex" in s or "splat" in s or "localpolicy" in s or "bootability" in s:
+        return "cryptex"
+    if "recoveryos" in s or "recovery os" in s or "attest" in s:
+        return "recoveryos"
+    if "ibss" in s or ("dfu" in s and "recovery" not in s):
         return "ibss"
-    if "ibec" in s:
+    if "ibec" in s or "mboot" in s or "recovery" in s:
         return "ibec"
-    if "sep" in s:
+    if any(k in s for k in ("sep", "macefi", "nand", "stockholm", "retimer", "tcon", "ace3", "coproc", "fud", "iboot", "ean", "restoreos")):
         return "sep"
-    if "filesystem" in s or "apfs" in s and "seal" not in s:
+    if "filesystem" in s or "asr" in s or "bridgeos" in s or ("apfs" in s and "seal" not in s) or "partition" in s or "effaceable" in s or "format" in s:
         return "filesystem"
-    if "seal" in s or "verify" in s:
+    if "seal" in s or "verify" in s or "snapshot" in s or "commit" in s:
         return "seal"
     return None
 
@@ -3546,13 +3823,21 @@ async def emit_job_log(
     failure_reason: Optional[str] = None,
     tool_used: Optional[str] = None,
     diagnosis: Optional[dict[str, Any]] = None,
-    stage_key: Optional[Literal["ibss", "ibec", "sep", "filesystem", "seal"]] = None,
+    stage_key: Optional[RestoreStageKey] = None,
+    checkpoint_id: Optional[str] = None,
+    checkpoint_name: Optional[str] = None,
+    checkpoint_hardware: Optional[str] = None,
+    transition_state: Optional[str] = None,
+    attestation_level: Optional[str] = None,
+    sleep_assertion_active: Optional[bool] = None,
 ) -> None:
     resolved_stage_key = stage_key if stage_key is not None else infer_restore_stage_key(stage, message)
     started_at: Optional[str] = None
-    if state["active_job"] and state["active_job"].get("jobId") == job_id:
-        started_at = state["active_job"].setdefault("startedAt", utc_now_iso())
+    active_job = state.get("active_job")
+    if active_job and active_job.get("jobId") == job_id:
+        started_at = active_job.setdefault("startedAt", utc_now_iso())
 
+    sleep_active = _is_sleep_assertion_active() if sleep_assertion_active is None else bool(sleep_assertion_active)
     payload: dict[str, Any] = {
         "type": "job_log",
         "jobId": job_id,
@@ -3564,6 +3849,7 @@ async def emit_job_log(
         "progressPercent": progress,
         "message": message,
         "status": status,
+        "sleepAssertionActive": sleep_active,
         "timestamp": utc_now_iso(),
     }
     if verdict is not None:
@@ -3576,23 +3862,44 @@ async def emit_job_log(
         payload["toolUsed"] = tool_used
     if diagnosis is not None:
         payload["diagnosis"] = diagnosis
+    if checkpoint_id is not None:
+        payload["checkpointId"] = checkpoint_id
+    if checkpoint_name is not None:
+        payload["checkpointName"] = checkpoint_name
+    if checkpoint_hardware is not None:
+        payload["checkpointHardware"] = checkpoint_hardware
+    if transition_state is not None:
+        payload["transitionState"] = transition_state
+    if attestation_level is not None:
+        payload["attestationLevel"] = attestation_level
 
-    if state["active_job"] and state["active_job"].get("jobId") == job_id:
-        state["active_job"]["stage"] = stage
-        state["active_job"]["stageKey"] = resolved_stage_key
-        state["active_job"]["startedAt"] = started_at
-        state["active_job"]["progressPercent"] = progress
-        state["active_job"]["status"] = status
+    if active_job and active_job.get("jobId") == job_id:
+        active_job["stage"] = stage
+        active_job["stageKey"] = resolved_stage_key
+        active_job["startedAt"] = started_at
+        active_job["progressPercent"] = progress
+        active_job["status"] = status
+        active_job["sleepAssertionActive"] = sleep_active
         if verdict is not None:
-            state["active_job"]["verdict"] = verdict
+            active_job["verdict"] = verdict
         if attempt_log_file is not None:
-            state["active_job"]["attemptLogFile"] = attempt_log_file
+            active_job["attemptLogFile"] = attempt_log_file
         if failure_reason is not None:
-            state["active_job"]["failureReason"] = failure_reason
+            active_job["failureReason"] = failure_reason
         if tool_used is not None:
-            state["active_job"]["toolUsed"] = tool_used
+            active_job["toolUsed"] = tool_used
         if diagnosis is not None:
-            state["active_job"]["diagnosis"] = diagnosis
+            active_job["diagnosis"] = diagnosis
+        if checkpoint_id is not None:
+            active_job["checkpointId"] = checkpoint_id
+        if checkpoint_name is not None:
+            active_job["checkpointName"] = checkpoint_name
+        if checkpoint_hardware is not None:
+            active_job["checkpointHardware"] = checkpoint_hardware
+        if transition_state is not None:
+            active_job["transitionState"] = transition_state
+        if attestation_level is not None:
+            active_job["attestationLevel"] = attestation_level
         logs_buf = state["active_job"].setdefault("logs", [])
         logs_buf.append(f"[{payload['timestamp']}] {message}")
         # Cap in-memory job log ring buffer so job_snapshot never balloons WKWebView memory
@@ -3668,27 +3975,58 @@ def _compare_version_tuples(ver_a: str, ver_b: str) -> int:
 
 
 def _enrich_device_with_firmware_match(dev: dict[str, Any], cached_files: list[dict[str, Any]]) -> dict[str, Any]:
+    dev["chipId"] = normalize_chip_id(dev.get("chipId")) or dev.get("chipId", "")
+    dev["boardId"] = normalize_board_id(dev.get("boardId")) or dev.get("boardId", "")
+
+    board_info = lookup_apple_board(dev.get("chipId"), dev.get("boardId"))
+    if board_info:
+        dev["boardConfig"] = board_info["boardConfig"]
+        dev["boardModelLabel"] = board_info["modelName"]
+        dev["boardDfuPortHint"] = board_info["dfuPortHint"]
+    else:
+        dev.setdefault("boardConfig", None)
+        dev.setdefault("boardModelLabel", None)
+
     hw = classify_apple_device_hardware(
         dev.get("chipId"),
         dev.get("productType"),
         dev.get("modelName"),
     )
-    dev["chipId"] = normalize_chip_id(dev.get("chipId")) or dev.get("chipId", "")
     dev["architecture"] = hw["architecture"]
     dev["chipFamily"] = hw["chipFamily"]
     dev["requiredFirmwareKind"] = hw["requiredFirmwareKind"]
-    dev["fallbackApiIdentifier"] = hw["fallbackApiIdentifier"]
+    dev["fallbackApiIdentifier"] = board_info["productType"] if board_info else hw["fallbackApiIdentifier"]
 
-    # Improve generic DFU names using CPID classification (e.g. 0x8012 -> Apple T2 iBridgeOS, 0x8103 -> Apple M1)
-    generic_names = {"Apple Target (DFU)", "Apple Mobile Device (DFU Mode)", "Apple Silicon / T2 Target", "Unknown", ""}
-    if dev.get("modelName") in generic_names or (dev.get("modelName") or "").lower().startswith("apple mobile device"):
-        if hw["architecture"] == "ibridge_t2":
-            dev["modelName"] = "Apple T2 Mac (iBridgeOS DFU)"
-        elif hw["architecture"] == "apple_silicon":
-            dev["modelName"] = f"{hw['chipFamily']} Mac (DFU)"
+    # Improve generic DFU names using exact (ChipID, BoardID) catalog first, then CPID fallback
+    generic_names = {
+        "Apple Target (DFU)",
+        "Apple Mobile Device (DFU Mode)",
+        "Apple Silicon / T2 Target",
+        "Apple T2 Mac (iBridgeOS DFU)",
+        "Unknown",
+        "",
+    }
+    cur_model = str(dev.get("modelName") or "")
+    is_generic_model = (
+        cur_model in generic_names
+        or cur_model.lower().startswith("apple mobile device")
+        or cur_model.lower().endswith("mac (dfu)")
+    )
+    cur_ptype = str(dev.get("productType") or "")
+    is_generic_ptype = cur_ptype in ("Unknown", "Apple Silicon / T2 Target", "")
 
-    if dev.get("productType") in ("Unknown", "Apple Silicon / T2 Target", ""):
-        dev["productType"] = hw["fallbackApiIdentifier"]
+    if board_info:
+        if is_generic_model or is_generic_ptype:
+            dev["modelName"] = board_info["modelName"]
+            dev["productType"] = board_info["productType"]
+    else:
+        if is_generic_model:
+            if hw["architecture"] == "ibridge_t2":
+                dev["modelName"] = "Apple T2 Mac (iBridgeOS DFU)"
+            elif hw["architecture"] == "apple_silicon":
+                dev["modelName"] = f"{hw['chipFamily']} Mac (DFU)"
+        if is_generic_ptype:
+            dev["productType"] = hw["fallbackApiIdentifier"]
 
     best_ipsw = select_best_ipsw_for_device(cached_files, dev)
     dev["recommendedIpsw"] = best_ipsw["filename"] if best_ipsw else None
@@ -3947,9 +4285,19 @@ async def get_current_devices() -> list[dict[str, Any]]:
         return enriched
 
     devices = await poll_native_devices(device_db)
+    active_job = state.get("active_job")
+    is_flashing = bool(
+        active_job
+        and active_job.get("status") == "running"
+        and active_job.get("mode") in ("revive", "restore")
+    )
     for dev in devices:
+        if not is_flashing:
+            dev["transitioning"] = False
+            dev["transitionState"] = None
         _enrich_device_with_firmware_match(dev, cached_files)
-        await _maybe_background_pull_for_device(dev)
+        if not is_flashing:
+            await _maybe_background_pull_for_device(dev)
     state["devices"] = devices
     return devices
 
@@ -4029,6 +4377,7 @@ async def health() -> dict[str, Any]:
         "settings": load_settings(),
         "serialActive": state["serial_active"],
         "serialPort": state["serial_port"],
+        "sleepAssertionActive": _is_sleep_assertion_active(),
         "timestamp": utc_now_iso(),
     }
 
@@ -6647,6 +6996,7 @@ def start_ipsw_download_task(
     async def _run_download() -> None:
         tmp_path = dest_path.with_suffix(".ipsw.part")
         delete_part_on_fail = True
+        sleep_token = _acquire_sleep_assertion(f"ipsw_download:{parsed_name}")
         try:
             resume_offset = tmp_path.stat().st_size if tmp_path.exists() else 0
             await emit_job_log(
@@ -6793,6 +7143,8 @@ def start_ipsw_download_task(
                 identifier,
                 "download",
             )
+        finally:
+            _release_sleep_assertion(sleep_token)
 
     dl_task = asyncio.create_task(_run_download())
     dl_record["task"] = dl_task
@@ -7196,15 +7548,68 @@ async def _tap_device_console_during_restore(
                 pass
 
 
+async def _tap_amp_agent_logs(
+    stop_event: asyncio.Event,
+    profile_id: str,
+    on_amp_event: Any,
+) -> None:
+    """
+    Stream live macOS AMPDevicesAgent logs during active cfgutil restores to surface
+    exact AMRestore checkpoint IDs, USB debounce transitions, and Level 6 attestation
+    without tainting cfgutil's pass/fail verdict buffer.
+    """
+    if not IS_MACOS or state.get("demo_mode"):
+        return
+    log_bin = "/usr/bin/log" if Path("/usr/bin/log").is_file() else shutil.which("log")
+    if not log_bin:
+        return
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            log_bin,
+            "stream",
+            "--style",
+            "compact",
+            "--predicate",
+            'process == "AMPDevicesAgent"',
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        while not stop_event.is_set():
+            try:
+                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=0.4)
+            except asyncio.TimeoutError:
+                continue
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            parsed = parse_amp_log_line(line, profile_id=profile_id)
+            if any(
+                parsed.get(k) is not None
+                for k in ("checkpointId", "transitionState", "attestationLevel", "boardConfig", "progress", "stageKey")
+            ):
+                await on_amp_event(parsed, line)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return
+    finally:
+        await _terminate_subprocess(proc, timeout=1.2)
+
+
 def validate_ipsw_file_for_device(
     ipsw_path: Path,
     target_device: Optional[dict[str, Any]],
+    mode: Optional[str] = None,
 ) -> dict[str, Any]:
     """
-    Pre-flight IPSW integrity & architecture verification before flashing:
-    1. Confirms file exists and is non-empty.
-    2. Confirms valid ZIP container with BuildManifest.plist or Restore.plist.
-    3. Confirms architecture matches target device (never flash UniversalMac onto T2 or iBridge onto Apple Silicon).
+    Pre-flight IPSW integrity, architecture, and BuildManifest.plist BuildIdentities[] verification:
+    1. Confirms file exists and is non-empty valid ZIP with BuildManifest.plist / Restore.plist.
+    2. Confirms architecture matches target device (never flash UniversalMac onto T2 or iBridge onto Apple Silicon).
+    3. When BuildIdentities[] is present and target ChipID/BoardID is known, strictly rejects mismatches.
     """
     if not ipsw_path.exists():
         raise HTTPException(status_code=404, detail=f"Cached IPSW not found: {ipsw_path.name}")
@@ -7220,48 +7625,47 @@ def validate_ipsw_file_for_device(
             detail=f"IPSW archive {ipsw_path.name} failed ZIP integrity check (corrupt or truncated download).",
         )
 
-    supported_devices: list[str] = []
-    product_version = "Unknown"
-    build_id = "Unknown"
+    target_profile = build_device_workflow_profile(target_device) if target_device else None
+    req_kind = target_profile["requiredFirmwareKind"] if target_profile else None
+    chip_id = target_device.get("chipId") if target_device else None
+    board_id = target_device.get("boardId") if target_device else None
+
     try:
-        with zipfile.ZipFile(ipsw_path, "r") as zf:
-            names = set(zf.namelist())
-            manifest_name = (
-                "BuildManifest.plist"
-                if "BuildManifest.plist" in names
-                else "Restore.plist"
-                if "Restore.plist" in names
-                else None
-            )
-            if not manifest_name:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"IPSW archive {ipsw_path.name} is missing BuildManifest.plist / Restore.plist.",
-                )
-            with zf.open(manifest_name) as mf:
-                plist_data = plistlib.load(mf)
-                if isinstance(plist_data, dict):
-                    product_version = str(plist_data.get("ProductVersion") or "Unknown")
-                    build_id = str(plist_data.get("ProductBuildVersion") or "Unknown")
-                    raw_supported = plist_data.get("SupportedProductTypes") or []
-                    if isinstance(raw_supported, list):
-                        supported_devices = [str(s) for s in raw_supported]
-    except HTTPException:
-        raise
+        manifest_info = inspect_ipsw_build_manifest(
+            ipsw_path,
+            chip_id=chip_id,
+            board_id=board_id,
+            mode=mode,
+            required_firmware_kind=req_kind,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=400,
             detail=f"IPSW archive {ipsw_path.name} manifest could not be parsed: {exc}",
         ) from exc
 
+    supported_devices = manifest_info.get("supportedProductTypes") or []
+    product_version = manifest_info.get("productVersion") or "Unknown"
+    build_id = manifest_info.get("buildId") or "Unknown"
     ipsw_kind = classify_ipsw_firmware_kind(ipsw_path.name, None, supported_devices)
-    if target_device:
-        target_profile = build_device_workflow_profile(target_device)
-        req_kind = target_profile["requiredFirmwareKind"]
+
+    if target_device and target_profile:
         if req_kind in ("ibridge", "universal_mac", "ios") and ipsw_kind != req_kind:
             raise HTTPException(
                 status_code=400,
                 detail=_build_firmware_mismatch_detail(target_profile, ipsw_path.name, ipsw_kind),
+            )
+        verification = manifest_info.get("verification") or {}
+        if (
+            manifest_info.get("identityCount", 0) > 0
+            and (parse_hex_id(chip_id, allow_decimal_chip=True) is not None or parse_hex_id(board_id) is not None)
+            and not verification.get("matched", True)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=verification.get("detail") or f"BuildManifest.plist verification failed for {ipsw_path.name}.",
             )
 
     return {
@@ -7271,6 +7675,8 @@ def validate_ipsw_file_for_device(
         "buildId": build_id,
         "supportedDevices": supported_devices[:32],
         "sizeBytes": st.st_size,
+        "manifestVerification": manifest_info.get("verification"),
+        "manifest": manifest_info,
     }
 
 
@@ -7344,7 +7750,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         try:
             candidate_path = validate_safe_path(IPSW_CACHE_DIR, selected_filename, ".ipsw", allow_symlink_file=True)
             if candidate_path.exists():
-                cached_meta = validate_ipsw_file_for_device(candidate_path, target_device)
+                cached_meta = validate_ipsw_file_for_device(candidate_path, target_device, mode=req.mode)
                 sel_kind = str(cached_meta.get("firmwareKind") or sel_kind)
         except HTTPException as exc:
             # Propagate 400 validation / architecture mismatch immediately; ignore 404 when checking demo / name-only
@@ -7454,7 +7860,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
     preflight_meta: Optional[dict[str, Any]] = None
     if not state["demo_mode"] and pending_download_record is None:
         ipsw_path = validate_safe_path(IPSW_CACHE_DIR, selected_filename, ".ipsw", allow_symlink_file=True)
-        preflight_meta = validate_ipsw_file_for_device(ipsw_path, target_device)
+        preflight_meta = validate_ipsw_file_for_device(ipsw_path, target_device, mode=req.mode)
 
     cfgutil_bin = resolve_tool_binary("cfgutil")
     idevicerestore_bin = resolve_tool_binary("idevicerestore")
@@ -7489,6 +7895,12 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         "attemptLogFile": attempt_filename,
         "failureReason": None,
         "diagnosis": None,
+        "checkpointId": None,
+        "checkpointName": None,
+        "checkpointHardware": None,
+        "transitionState": None,
+        "attestationLevel": None,
+        "sleepAssertionActive": False,
         "ipswFilename": selected_filename,
         "logs": [],
     }
@@ -7498,7 +7910,12 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         action_label = "Revive (Preserve Data)" if req.mode == "revive" else "Erase & Restore (Factory Reset)"
         captured_lines: list[str] = []
         current_stage = initial_stage
+        current_stage_key: Optional[RestoreStageKey] = None
         current_pct = 5
+        last_checkpoint: Optional[dict[str, Any]] = None
+        current_transition_state: Optional[str] = None
+        current_attestation_level: Optional[str] = None
+        sleep_token = _acquire_sleep_assertion(f"{req.mode}:{canonical_ecid}")
 
         async def _record_line(
             source: str,
@@ -7506,14 +7923,21 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             stage_override: Optional[str] = None,
             pct_override: Optional[int] = None,
             include_in_verdict: bool = True,
+            stage_key_override: Optional[RestoreStageKey] = None,
         ) -> None:
-            nonlocal current_stage, current_pct
+            nonlocal current_stage, current_stage_key, current_pct
             if stage_override:
                 current_stage = stage_override
+            if stage_key_override is not None:
+                current_stage_key = stage_key_override
             if pct_override is not None:
                 current_pct = pct_override
-            # Keep passive UART tap lines out of captured_lines so benign iBoot/driver messages never taint rc==0 verdicts
-            if include_in_verdict and source != "uart_tap":
+            # Keep passive UART tap, AMP agent tap, and benign Apple lines out of captured_lines
+            if (
+                include_in_verdict
+                and source not in ("uart_tap", "amp_agent")
+                and not is_amp_benign_line(line)
+            ):
                 captured_lines.append(line)
             device_db.append_attempt_line(attempt_path, source, line)
             await emit_job_log(
@@ -7526,6 +7950,12 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 req.mode,
                 attempt_log_file=attempt_filename,
                 tool_used=tool_used,
+                stage_key=stage_key_override if stage_key_override is not None else current_stage_key,
+                checkpoint_id=last_checkpoint["id"] if last_checkpoint else None,
+                checkpoint_name=last_checkpoint["name"] if last_checkpoint else None,
+                checkpoint_hardware=last_checkpoint["hardware"] if last_checkpoint else None,
+                transition_state=current_transition_state,
+                attestation_level=current_attestation_level,
             )
             await emit_serial_frame(
                 "uart" if source in ("device-uart", "uart_tap") else "system",
@@ -7535,8 +7965,50 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
         async def _record_uart_tap_line(source: str, line: str) -> None:
             await _record_line("uart_tap", line, include_in_verdict=False)
 
+        async def _on_amp_event(parsed: dict[str, Any], raw_line: str) -> None:
+            nonlocal current_stage, current_stage_key, current_pct, last_checkpoint
+            nonlocal current_transition_state, current_attestation_level
+            if parsed.get("checkpointId"):
+                last_checkpoint = {
+                    "id": parsed["checkpointId"],
+                    "name": parsed.get("checkpointName") or parsed["checkpointId"],
+                    "hardware": parsed.get("checkpointHardware") or "",
+                    "stage": parsed.get("stage") or current_stage,
+                }
+            if parsed.get("transitionState"):
+                current_transition_state = parsed["transitionState"]
+            if parsed.get("attestationLevel"):
+                current_attestation_level = parsed["attestationLevel"]
+            if parsed.get("stage"):
+                current_stage = parsed["stage"]
+            if parsed.get("stageKey"):
+                current_stage_key = parsed["stageKey"]
+            if parsed.get("progress") is not None:
+                current_pct = max(current_pct, min(99, int(parsed["progress"])))
+            summary_parts: list[str] = []
+            if parsed.get("checkpointId"):
+                hw_txt = f" [{parsed['checkpointHardware']}]" if parsed.get("checkpointHardware") else ""
+                summary_parts.append(f"Checkpoint {parsed['checkpointId']} ({parsed.get('checkpointName')}){hw_txt}")
+            elif parsed.get("transitionState"):
+                summary_parts.append(parsed["transitionState"])
+            elif parsed.get("attestationLevel"):
+                summary_parts.append(f"Attestation: {parsed['attestationLevel']}")
+            elif parsed.get("boardConfig"):
+                summary_parts.append(f"Detected boardConfig={parsed['boardConfig']}")
+            else:
+                summary_parts.append(raw_line[:240])
+            await _record_line(
+                "amp_agent",
+                " · ".join(summary_parts),
+                current_stage,
+                current_pct,
+                include_in_verdict=False,
+                stage_key_override=current_stage_key,
+            )
+
         stop_console_tap = asyncio.Event()
         console_tap_task: Optional[asyncio.Task[Any]] = None
+        amp_tap_task: Optional[asyncio.Task[Any]] = None
 
         try:
             if auto_corrected_note:
@@ -7633,7 +8105,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                         f"Automatic Apple firmware download failed: {pending_download_record.get('error') or 'cancelled'}"
                     )
                 ipsw_path = validate_safe_path(IPSW_CACHE_DIR, selected_filename, ".ipsw", allow_symlink_file=True)
-                preflight_meta = validate_ipsw_file_for_device(ipsw_path, target_device)
+                preflight_meta = validate_ipsw_file_for_device(ipsw_path, target_device, mode=req.mode)
 
             assert ipsw_path is not None
             ver_info = (
@@ -7666,6 +8138,10 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             console_tap_task = asyncio.create_task(
                 _tap_device_console_during_restore(stop_console_tap, _record_uart_tap_line)
             )
+            if tool_used == "cfgutil":
+                amp_tap_task = asyncio.create_task(
+                    _tap_amp_agent_logs(stop_console_tap, workflow_profile["profileId"], _on_amp_event)
+                )
 
             cmd, _, fallback_warning = build_restore_command(
                 mode=req.mode,
@@ -7696,7 +8172,8 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             last_emitted_pct = -1
 
             async def _handle_output_line(raw_text: str) -> None:
-                nonlocal current_stage, current_pct, last_progress_emit_ts, last_emitted_pct
+                nonlocal current_stage, current_stage_key, current_pct, last_progress_emit_ts, last_emitted_pct
+                nonlocal last_checkpoint, current_transition_state, current_attestation_level
                 text = raw_text.strip()
                 if not text:
                     return
@@ -7704,16 +8181,41 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     text = text[:1200] + "…"
                 low = text.lower()
                 prev_stage = current_stage
-                if "ibss" in low or ("sending" in low and current_pct < 24):
-                    current_stage, current_pct = "Sending iBSS", max(current_pct, 24)
-                elif "ibec" in low or "apticket" in low or "tss" in low or "restoreos" in low:
-                    current_stage, current_pct = "Sending iBEC", max(current_pct, 42)
-                elif "sep" in low or "sepos" in low or "llb" in low or "nor" in low or "baseband" in low:
-                    current_stage, current_pct = "Flashing SEP", max(current_pct, 62)
-                elif "filesystem" in low or "apfs" in low or "system volume" in low or "nand" in low or "bridge" in low or "flash" in low or "restoring" in low:
-                    current_stage, current_pct = "Restoring Filesystem", max(current_pct, 78)
-                elif "verify" in low or "seal" in low or "unmount" in low:
-                    current_stage, current_pct = "Verifying APFS Seal", max(current_pct, 92)
+
+                amp_parsed = parse_amp_log_line(text, profile_id=workflow_profile["profileId"])
+                if amp_parsed.get("checkpointId"):
+                    last_checkpoint = {
+                        "id": amp_parsed["checkpointId"],
+                        "name": amp_parsed.get("checkpointName") or amp_parsed["checkpointId"],
+                        "hardware": amp_parsed.get("checkpointHardware") or "",
+                        "stage": amp_parsed.get("stage") or current_stage,
+                    }
+                if amp_parsed.get("transitionState"):
+                    current_transition_state = amp_parsed["transitionState"]
+                if amp_parsed.get("attestationLevel"):
+                    current_attestation_level = amp_parsed["attestationLevel"]
+                if amp_parsed.get("stage"):
+                    current_stage = amp_parsed["stage"]
+                if amp_parsed.get("stageKey"):
+                    current_stage_key = amp_parsed["stageKey"]
+                if amp_parsed.get("progress") is not None:
+                    current_pct = max(current_pct, min(99, int(amp_parsed["progress"])))
+
+                if not amp_parsed.get("stage"):
+                    if "ibss" in low or ("sending" in low and current_pct < 24):
+                        current_stage, current_stage_key, current_pct = "Sending iBSS", "ibss", max(current_pct, 24)
+                    elif "ibec" in low or "apticket" in low or "tss" in low or "restoreos" in low:
+                        current_stage, current_stage_key, current_pct = "Sending iBEC", "ibec", max(current_pct, 42)
+                    elif "cryptex" in low or "splat" in low or "localpolicy" in low:
+                        current_stage, current_stage_key, current_pct = "Installing Cryptex1", "cryptex", max(current_pct, 80)
+                    elif "recoveryos" in low or "recovery os" in low or "attest" in low:
+                        current_stage, current_stage_key, current_pct = "Populating RecoveryOS", "recoveryos", max(current_pct, 90)
+                    elif "sep" in low or "sepos" in low or "llb" in low or "nor" in low or "baseband" in low:
+                        current_stage, current_stage_key, current_pct = "Flashing SEP", "sep", max(current_pct, 62)
+                    elif "filesystem" in low or "apfs" in low or "system volume" in low or "nand" in low or "bridge" in low or "flash" in low or "restoring" in low:
+                        current_stage, current_stage_key, current_pct = "Restoring Filesystem", "filesystem", max(current_pct, 78)
+                    elif "verify" in low or "seal" in low or "unmount" in low:
+                        current_stage, current_stage_key, current_pct = "Verifying APFS Seal", "seal", max(current_pct, 92)
 
                 pct_match = re.search(r"(\d{1,3})(?:\.\d+)?\s*%", text)
                 is_pure_progress_bar = bool(pct_match) and (
@@ -7776,14 +8278,15 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
 
             rc = await proc.wait()
             stop_console_tap.set()
-            if console_tap_task is not None:
-                try:
-                    await asyncio.wait_for(console_tap_task, timeout=1.5)
-                except Exception:
-                    console_tap_task.cancel()
+            for tap_t in (console_tap_task, amp_tap_task):
+                if tap_t is not None:
+                    try:
+                        await asyncio.wait_for(tap_t, timeout=1.5)
+                    except Exception:
+                        tap_t.cancel()
 
             passed, verdict, failure_reason = evaluate_attempt_verdict(req.mode, rc, captured_lines)
-            diagnosis = None if passed else diagnose_dfu_failure("\n".join(captured_lines))
+            diagnosis = None if passed else diagnose_dfu_failure("\n".join(captured_lines), last_checkpoint=last_checkpoint)
             if passed:
                 final_summary = f"{action_label} passed via {tool_used}"
                 await emit_job_log(
@@ -7798,6 +8301,11 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     attempt_log_file=attempt_filename,
                     failure_reason=None,
                     tool_used=tool_used,
+                    checkpoint_id=last_checkpoint["id"] if last_checkpoint else None,
+                    checkpoint_name=last_checkpoint["name"] if last_checkpoint else None,
+                    checkpoint_hardware=last_checkpoint["hardware"] if last_checkpoint else None,
+                    transition_state=current_transition_state,
+                    attestation_level=current_attestation_level,
                 )
                 await emit_serial_frame("system", f"[{req.mode}] VERDICT: PASSED — {final_summary}")
             else:
@@ -7819,6 +8327,11 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     failure_reason=detail_msg,
                     tool_used=tool_used,
                     diagnosis=diagnosis,
+                    checkpoint_id=last_checkpoint["id"] if last_checkpoint else None,
+                    checkpoint_name=last_checkpoint["name"] if last_checkpoint else None,
+                    checkpoint_hardware=last_checkpoint["hardware"] if last_checkpoint else None,
+                    transition_state=current_transition_state,
+                    attestation_level=current_attestation_level,
                 )
                 await emit_serial_frame("system", f"[{req.mode}] VERDICT: FAILED — {detail_msg}")
 
@@ -7835,8 +8348,9 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             )
         except asyncio.CancelledError:
             stop_console_tap.set()
-            if console_tap_task is not None and not console_tap_task.done():
-                console_tap_task.cancel()
+            for tap_t in (console_tap_task, amp_tap_task):
+                if tap_t is not None and not tap_t.done():
+                    tap_t.cancel()
             await _terminate_subprocess(state.get("active_proc"))
             device_db.append_attempt_line(attempt_path, "engine", "Operation aborted by technician.")
             await device_db.finalize_attempt_log(
@@ -7852,10 +8366,11 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
             raise
         except Exception as exc:
             stop_console_tap.set()
-            if console_tap_task is not None and not console_tap_task.done():
-                console_tap_task.cancel()
+            for tap_t in (console_tap_task, amp_tap_task):
+                if tap_t is not None and not tap_t.done():
+                    tap_t.cancel()
             err_msg = f"Restore engine error: {exc}"
-            diagnosis = diagnose_dfu_failure(err_msg + "\n" + "\n".join(captured_lines))
+            diagnosis = diagnose_dfu_failure(err_msg + "\n" + "\n".join(captured_lines), last_checkpoint=last_checkpoint)
             device_db.append_attempt_line(attempt_path, "engine", err_msg)
             await emit_job_log(
                 job_id,
@@ -7884,6 +8399,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 diagnosis=diagnosis,
             )
         finally:
+            _release_sleep_assertion(sleep_token)
             if state.get("active_proc") is not None:
                 state["active_proc"] = None
             if state.get("active_job_task") is asyncio.current_task():
@@ -8534,23 +9050,43 @@ def _format_usb_pd_info(info: Optional[dict[str, Any]]) -> Optional[str]:
     return "AppleHPM USB-PD Controller Active"
 
 
-async def _probe_apple_hpm_usb_pd() -> Optional[str]:
-    if not IS_MACOS or state.get("demo_mode"):
-        return None
-    rc, out, _ = await run_cmd(["/usr/sbin/ioreg", "-r", "-c", "AppleHPM", "-w", "0"], timeout=3.5)
-    if rc != 0 or not out.strip():
-        return None
+def _parse_apple_hpm_usb_pd_metrics(out: str) -> dict[str, Any]:
     info: dict[str, Any] = {"present": True}
     m_volt = re.search(r'"(?:PortVoltage|OperatingVoltage|Voltage)"\s*=\s*(\d+)', out)
     m_curr = re.search(r'"(?:PortCurrent|OperatingCurrent|Current)"\s*=\s*(\d+)', out)
     m_role = re.search(r'"(?:PowerRole|DataRole)"\s*=\s*"?([^"\n]+)"?', out)
+    m_loc = re.search(r'"(?:LocationID|locationID)"\s*=\s*(0x[0-9A-Fa-f]+|\d+)', out)
     if m_volt:
-        info["voltageMv"] = int(m_volt.group(1))
+        vmv = int(m_volt.group(1))
+        info["voltageMv"] = vmv
+        info["usbPdVoltage"] = round(vmv / 1000.0, 2) if vmv >= 100 else float(vmv)
     if m_curr:
-        info["currentMa"] = int(m_curr.group(1))
+        cma = int(m_curr.group(1))
+        info["currentMa"] = cma
+        info["usbPdCurrent"] = round(cma / 1000.0, 2) if cma >= 100 else float(cma)
+    if info.get("usbPdVoltage") is not None and info.get("usbPdCurrent") is not None:
+        info["usbPdWatts"] = round(float(info["usbPdVoltage"]) * float(info["usbPdCurrent"]), 1)
     if m_role:
         info["role"] = m_role.group(1).strip()
-    return _format_usb_pd_info(info)
+    if m_loc:
+        raw_loc = m_loc.group(1)
+        info["usbLocationId"] = raw_loc if raw_loc.lower().startswith("0x") else f"0x{int(raw_loc):08X}"
+    return info
+
+
+async def _probe_apple_hpm_usb_pd_details() -> tuple[Optional[str], dict[str, Any]]:
+    if not IS_MACOS or state.get("demo_mode"):
+        return None, {}
+    rc, out, _ = await run_cmd(["/usr/sbin/ioreg", "-r", "-c", "AppleHPM", "-w", "0"], timeout=3.5)
+    if rc != 0 or not out.strip():
+        return None, {}
+    metrics = _parse_apple_hpm_usb_pd_metrics(out)
+    return _format_usb_pd_info(metrics), metrics
+
+
+async def _probe_apple_hpm_usb_pd() -> Optional[str]:
+    formatted, _ = await _probe_apple_hpm_usb_pd_details()
+    return formatted
 
 
 @app.get("/api/device/preflight")
@@ -8567,6 +9103,7 @@ async def device_preflight(
     if target_device and not canonical_ecid:
         canonical_ecid = target_device.get("ecid")
 
+    workflow_profile = build_device_workflow_profile(target_device)
     checks: list[dict[str, str]] = []
 
     # (a) Target detected in DFU / Recovery
@@ -8598,20 +9135,29 @@ async def device_preflight(
             }
         )
 
-    # (b) USB link speed, hub detection, and AppleHPM USB-PD info
+    # (b) USB link speed, hub detection, and AppleHPM USB-PD info + structured metrics
     usb_speed = "unknown"
     hub_detected = False
     usb_pd_info: Optional[str] = None
+    usb_pd_voltage: Optional[float] = None
+    usb_pd_current: Optional[float] = None
+    usb_pd_watts: Optional[float] = None
+    usb_location_id: Optional[str] = str(target_device.get("usbLocation") or "") or None
+
     if state.get("demo_mode"):
         usb_speed = "super_speed (5 Gbps simulated)"
         hub_detected = False
         usb_pd_info = "AppleHPM USB-PD · 20.0V / 3.25A (Source · Simulated)"
+        usb_pd_voltage = 20.0
+        usb_pd_current = 3.25
+        usb_pd_watts = 65.0
+        usb_location_id = usb_location_id or "0x02100000"
         checks.append(
             {
                 "id": "usb_link",
                 "label": "Direct USB-C Link & Power Delivery",
                 "status": "pass",
-                "detail": "Simulated direct SuperSpeed USB-C link (20V / 3.25A, no hub).",
+                "detail": "Simulated direct SuperSpeed USB-C link (20.0V / 3.25A · 65.0W, no hub).",
             }
         )
     else:
@@ -8624,9 +9170,16 @@ async def device_preflight(
                     if topo:
                         usb_speed = topo["usbSpeed"]
                         hub_detected = bool(topo["hubDetected"])
+                        if topo.get("locationId"):
+                            usb_location_id = topo["locationId"]
                 except Exception:
                     pass
-            usb_pd_info = await _probe_apple_hpm_usb_pd()
+            usb_pd_info, pd_metrics = await _probe_apple_hpm_usb_pd_details()
+            usb_pd_voltage = pd_metrics.get("usbPdVoltage")
+            usb_pd_current = pd_metrics.get("usbPdCurrent")
+            usb_pd_watts = pd_metrics.get("usbPdWatts")
+            if pd_metrics.get("usbLocationId") and not usb_location_id:
+                usb_location_id = pd_metrics["usbLocationId"]
 
         if hub_detected:
             checks.append(
@@ -8656,19 +9209,28 @@ async def device_preflight(
                 }
             )
 
-    # (c) Host free disk space on DATA_DIR (>= 30 GB pass, 15-30 GB warn, < 15 GB fail)
+    # (c) Architecture-specific Host free disk space (Intel T2 >= 4 GB, Apple Silicon >= 35 GB, iOS >= 15 GB)
+    req_disk_gb = float(workflow_profile.get("requiredHostDiskGb") or 35)
+    warn_disk_gb = round(max(2.0, req_disk_gb * 0.5), 1)
     usage = shutil.disk_usage(DATA_DIR)
     free_bytes = int(usage.free)
     free_gb = round(free_bytes / (1024**3), 2)
-    if free_gb >= 30.0:
+    profile_label = workflow_profile.get("shortBadge") or workflow_profile.get("profileId") or "target"
+    if free_gb >= req_disk_gb:
         disk_status = "pass"
-        disk_detail = f"{free_gb:.1f} GB free on host storage (recommended >= 30 GB for IPSW extraction)."
-    elif free_gb >= 15.0:
+        disk_detail = f"{free_gb:.1f} GB free on host storage (meets >= {req_disk_gb:.0f} GB requirement for {profile_label})."
+    elif free_gb >= warn_disk_gb:
         disk_status = "warn"
-        disk_detail = f"{free_gb:.1f} GB free on host storage (15-30 GB; consider freeing space before extracting large UniversalMac IPSWs)."
+        disk_detail = (
+            f"{free_gb:.1f} GB free on host storage ({warn_disk_gb:.0f}–{req_disk_gb:.0f} GB; "
+            f"recommended >= {req_disk_gb:.0f} GB for {profile_label} IPSW staging)."
+        )
     else:
         disk_status = "fail"
-        disk_detail = f"Only {free_gb:.1f} GB free on host storage (< 15 GB minimum required for IPSW staging)."
+        disk_detail = (
+            f"Only {free_gb:.1f} GB free on host storage (< {warn_disk_gb:.0f} GB minimum / "
+            f"{req_disk_gb:.0f} GB required for {profile_label})."
+        )
     checks.append(
         {
             "id": "disk_space",
@@ -8678,14 +9240,30 @@ async def device_preflight(
         }
     )
 
-    workflow_profile = build_device_workflow_profile(target_device)
-
-    # (d) Selected / recommended IPSW cached, verified & architecture-matched
+    # (d) Selected / recommended IPSW cached, verified, architecture-matched & BuildManifest inspected
     cached_files = await asyncio.to_thread(load_ipsw_cache_list)
     selected_name = (ipsw or "").strip() or (target_device.get("recommendedIpsw") if target_device else None)
     matched_entry = next((c for c in cached_files if selected_name and c.get("filename") == selected_name), None)
     req_fw_kind = workflow_profile["requiredFirmwareKind"]
+    manifest_verification: Optional[dict[str, Any]] = None
+
     if matched_entry is not None:
+        try:
+            ipsw_candidate = validate_safe_path(
+                IPSW_CACHE_DIR, matched_entry["filename"], ".ipsw", allow_symlink_file=True
+            )
+            if ipsw_candidate.exists():
+                m_info = await asyncio.to_thread(
+                    inspect_ipsw_build_manifest,
+                    ipsw_candidate,
+                    chip_id=target_device.get("chipId") if target_device else None,
+                    board_id=target_device.get("boardId") if target_device else None,
+                    required_firmware_kind=req_fw_kind if target_device else None,
+                )
+                manifest_verification = m_info.get("verification")
+        except Exception:
+            manifest_verification = None
+
         if (
             target_device is not None
             and req_fw_kind in ("ibridge", "universal_mac", "ios")
@@ -8701,6 +9279,15 @@ async def device_preflight(
                         matched_entry["filename"],
                         str(matched_entry.get("firmwareKind") or "other"),
                     ),
+                }
+            )
+        elif manifest_verification is not None and not manifest_verification.get("matched", True):
+            checks.append(
+                {
+                    "id": "ipsw_ready",
+                    "label": "Cached & Verified IPSW Firmware",
+                    "status": "fail",
+                    "detail": str(manifest_verification.get("detail") or "BuildManifest.plist identity mismatch."),
                 }
             )
         elif matched_entry.get("verified"):
@@ -8791,8 +9378,14 @@ async def device_preflight(
         "usbSpeed": usb_speed,
         "hubDetected": hub_detected,
         "usbPdInfo": usb_pd_info,
+        "usbPdVoltage": usb_pd_voltage,
+        "usbPdCurrent": usb_pd_current,
+        "usbPdWatts": usb_pd_watts,
+        "usbLocationId": usb_location_id,
         "freeDiskBytes": free_bytes,
         "freeDiskGb": free_gb,
+        "requiredHostDiskGb": req_disk_gb,
+        "manifestVerification": manifest_verification,
         "checks": checks,
         "workflowProfile": workflow_profile,
         "timestamp": utc_now_iso(),
@@ -8922,6 +9515,24 @@ async def ipsw_signing_status(
     }
 
 
+@app.post("/api/ipsw/inspect")
+async def inspect_ipsw_endpoint(req: IpswInspectRequest) -> dict[str, Any]:
+    path = validate_safe_path(IPSW_CACHE_DIR, req.filename, ".ipsw", allow_symlink_file=True)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"Cached IPSW not found: {req.filename}")
+    try:
+        return await asyncio.to_thread(
+            inspect_ipsw_build_manifest,
+            path,
+            chip_id=req.chipId,
+            board_id=req.boardId,
+            mode=req.mode,
+            required_firmware_kind=req.requiredFirmwareKind,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/ipsw/pin")
 async def pin_ipsw_file(req: IpswPinRequest) -> dict[str, Any]:
     validate_safe_path(
@@ -8980,6 +9591,262 @@ async def download_device_diagnostics_bundle(ecid: str) -> Response:
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{bundle_name}"'},
     )
+
+
+@app.get("/api/devices/{ecid}/service-report")
+async def get_device_service_report(ecid: str) -> HTMLResponse:
+    canonical = normalize_ecid(ecid)
+    if not canonical:
+        raise HTTPException(status_code=400, detail="Invalid ECID format.")
+
+    rec = await device_db.get_record(canonical)
+    live_dev = next((d for d in state.get("devices", []) if d.get("ecid") == canonical), None)
+    if rec is None and live_dev is None:
+        raise HTTPException(status_code=404, detail=f"No device record found for ECID {canonical}.")
+
+    merged: dict[str, Any] = {}
+    if isinstance(rec, dict):
+        merged.update(rec)
+    if isinstance(live_dev, dict):
+        for k, v in live_dev.items():
+            if v not in (None, "", [], {}):
+                merged[k] = v
+
+    chip_id = normalize_chip_id(merged.get("chipId")) or str(merged.get("chipId") or "Unknown")
+    board_id = normalize_board_id(merged.get("boardId")) or str(merged.get("boardId") or "Unknown")
+    board_info = lookup_apple_board(chip_id, board_id)
+    board_config = (
+        merged.get("boardConfig")
+        or (board_info["boardConfig"] if board_info else None)
+        or "N/A"
+    )
+    model_name = (
+        (board_info["modelName"] if board_info and merged.get("modelName") in (None, "", "Unknown", "Apple Target (DFU)") else None)
+        or merged.get("modelName")
+        or "Apple Hardware Target"
+    )
+    product_type = (
+        merged.get("productType")
+        or (board_info["productType"] if board_info else None)
+        or "Unknown"
+    )
+    serial_number = str(merged.get("serialNumber") or "Not Recorded")
+    ecid_dec = ecid_to_decimal(canonical)
+    workflow_profile = build_device_workflow_profile(merged)
+    bootrom_regs = merged.get("bootromRegisters") if isinstance(merged.get("bootromRegisters"), dict) else {}
+    history = merged.get("history") if isinstance(merged.get("history"), list) else []
+    repair_notes = str(merged.get("repairNotes") or "").strip()
+    report_ts = utc_now_iso()
+
+    def _esc(val: Any) -> str:
+        return html.escape(str(val if val is not None else ""))
+
+    reg_rows = "".join(
+        f"<tr><td class='mono'>{_esc(k.upper())}</td><td class='mono'>{_esc(v)}</td></tr>"
+        for k, v in sorted(bootrom_regs.items())
+    ) or "<tr><td colspan='2' class='muted'>No BootROM registers captured in this session.</td></tr>"
+
+    history_rows_list: list[str] = []
+    diagnosis_cards: list[str] = []
+    for entry in reversed(history[-30:]):
+        if not isinstance(entry, dict):
+            continue
+        ts = _esc(entry.get("timestamp") or "—")
+        action = _esc(str(entry.get("action") or "event").upper())
+        status = str(entry.get("status") or entry.get("verdict") or "info").lower()
+        badge_cls = "ok" if status in ("passed", "success", "completed") else ("fail" if status in ("failed", "error") else "warn")
+        tool = _esc(entry.get("toolUsed") or "—")
+        ipsw_f = _esc(entry.get("ipswFilename") or "—")
+        summary = _esc(entry.get("summary") or entry.get("failureReason") or "—")
+        history_rows_list.append(
+            f"<tr><td class='mono'>{ts}</td><td><span class='badge {badge_cls}'>{action} · {_esc(status.upper())}</span></td>"
+            f"<td class='mono'>{tool}</td><td class='mono'>{ipsw_f}</td><td>{summary}</td></tr>"
+        )
+        diag = entry.get("diagnosis")
+        if isinstance(diag, dict) and diag.get("title"):
+            d_code = _esc(diag.get("code") or "ERR")
+            d_title = _esc(diag.get("title"))
+            d_cause = _esc(diag.get("likelyCause") or diag.get("rootCause") or "")
+            cp_hw = diag.get("checkpointHardware")
+            cp_id = diag.get("checkpointId")
+            cp_line = (
+                f"<div class='cp'>Checkpoint: <span class='mono'>{_esc(cp_id)}</span> · {_esc(cp_hw)}</div>"
+                if cp_id or cp_hw
+                else ""
+            )
+            steps_html = "".join(f"<li>{_esc(s)}</li>" for s in (diag.get("steps") or [])[:5])
+            diagnosis_cards.append(
+                f"<div class='diag-card'><div class='diag-head'><span class='badge fail'>{d_code}</span> <strong>{d_title}</strong></div>"
+                f"{cp_line}<p>{d_cause}</p><ul>{steps_html}</ul></div>"
+            )
+
+    history_rows = "".join(history_rows_list) or "<tr><td colspan='5' class='muted'>No DFU / restore attempts recorded yet.</td></tr>"
+    diagnoses_html = "".join(diagnosis_cards) or "<p class='muted'>No fault diagnoses recorded — device history is clean.</p>"
+    notes_html = f"<pre class='notes'>{_esc(repair_notes)}</pre>" if repair_notes else "<p class='muted'>No technician bench notes recorded.</p>"
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Apple Service Bench Report — {_esc(canonical)}</title>
+  <style>
+    :root {{
+      --bg: #0b0f17;
+      --card: rgba(20, 26, 38, 0.88);
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --fail: #ef4444;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 28px;
+      background: radial-gradient(circle at top, #131b2e 0%, var(--bg) 65%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.5;
+    }}
+    .wrap {{ max-width: 1020px; margin: 0 auto; }}
+    .header {{
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 16px;
+      padding: 22px 24px; border-radius: 14px; background: var(--card); border: 1px solid var(--border);
+      margin-bottom: 18px;
+    }}
+    h1 {{ margin: 0 0 6px 0; font-size: 22px; letter-spacing: -0.02em; }}
+    h2 {{ margin: 0 0 12px 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); }}
+    .meta {{ color: var(--muted); font-size: 12px; }}
+    .mono {{ font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }}
+    .print-btn {{
+      background: #0ea5e9; color: #041019; border: 0; border-radius: 8px; padding: 9px 14px;
+      font-weight: 600; cursor: pointer; font-size: 13px;
+    }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }}
+    .card {{
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px;
+      margin-bottom: 16px;
+    }}
+    .kv-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }}
+    .kv-val {{ font-size: 15px; font-weight: 600; margin-top: 2px; word-break: break-word; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+    th, td {{ text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }}
+    th {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }}
+    .badge {{
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      border: 1px solid transparent;
+    }}
+    .badge.ok {{ background: rgba(34, 197, 94, 0.16); color: #86efac; border-color: rgba(34, 197, 94, 0.35); }}
+    .badge.warn {{ background: rgba(245, 158, 11, 0.16); color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); }}
+    .badge.fail {{ background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }}
+    .diag-card {{
+      border: 1px solid rgba(239, 68, 68, 0.32); background: rgba(239, 68, 68, 0.07);
+      border-radius: 10px; padding: 12px 14px; margin-bottom: 10px;
+    }}
+    .diag-head {{ display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }}
+    .cp {{ font-size: 12px; color: #fcd34d; margin-bottom: 4px; }}
+    .notes {{
+      margin: 0; white-space: pre-wrap; background: rgba(15, 23, 42, 0.65); padding: 12px;
+      border-radius: 8px; border: 1px solid var(--border); font-family: inherit; font-size: 13px;
+    }}
+    .muted {{ color: var(--muted); }}
+    .signoff {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 10px; }}
+    .sig-line {{ border-bottom: 1px solid var(--muted); height: 28px; margin-bottom: 4px; }}
+    @media print {{
+      body {{ background: #ffffff; color: #0f172a; padding: 12px; }}
+      .card, .header {{ background: #ffffff; border: 1px solid #cbd5e1; box-shadow: none; break-inside: avoid; }}
+      .print-btn {{ display: none !important; }}
+      h2 {{ color: #0369a1; }}
+      .meta, .kv-label, th, .muted {{ color: #475569; }}
+      .badge.ok {{ background: #dcfce7; color: #166534; border-color: #86efac; }}
+      .badge.warn {{ background: #fef3c7; color: #92400e; border-color: #fcd34d; }}
+      .badge.fail {{ background: #fee2e2; color: #991b1b; border-color: #fca5a5; }}
+      .diag-card {{ background: #fff5f5; border-color: #fca5a5; }}
+      .notes {{ background: #f8fafc; color: #0f172a; border-color: #cbd5e1; }}
+    }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>Apple Service Bench Report</h1>
+        <div class="meta">AppleDFU &amp; Serial Workbench v{_esc(APP_VERSION)} · Generated {_esc(report_ts)}</div>
+        <div class="meta">Architecture Profile: <strong>{_esc(workflow_profile.get("displayName"))}</strong> ({_esc(workflow_profile.get("shortBadge"))})</div>
+      </div>
+      <button class="print-btn" onclick="window.print()">Print / Save PDF</button>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="kv-label">Model Name</div>
+        <div class="kv-val">{_esc(model_name)}</div>
+        <div class="meta">ProductType: <span class="mono">{_esc(product_type)}</span></div>
+      </div>
+      <div class="card">
+        <div class="kv-label">ECID (Hex / Decimal)</div>
+        <div class="kv-val mono">{_esc(canonical)}</div>
+        <div class="meta mono">{_esc(ecid_dec)}</div>
+      </div>
+      <div class="card">
+        <div class="kv-label">Hardware Identity</div>
+        <div class="kv-val mono">{_esc(chip_id)} / {_esc(board_id)}</div>
+        <div class="meta">Board Config: <strong class="mono">{_esc(board_config)}</strong></div>
+      </div>
+      <div class="card">
+        <div class="kv-label">Serial Number &amp; Stats</div>
+        <div class="kv-val mono">{_esc(serial_number)}</div>
+        <div class="meta">Passed: {_esc(merged.get("passedCount", 0))} · Failed: {_esc(merged.get("failedCount", 0))} · Sessions: {_esc(merged.get("sessionCount", 0))}</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>DFU Port &amp; Firmware Specification</h2>
+      <p style="margin:0 0 6px 0;"><strong>Designated DFU Port:</strong> {_esc(workflow_profile.get("dfuPortHint"))}</p>
+      <p style="margin:0;"><strong>Payload Profile:</strong> {_esc(workflow_profile.get("payloadSummary"))} · Revive: {_esc(workflow_profile.get("estimatedReviveLabel"))} · Restore: {_esc(workflow_profile.get("estimatedRestoreLabel"))}</p>
+    </div>
+
+    <div class="card">
+      <h2>BootROM &amp; Secure Boot Registers</h2>
+      <table>
+        <thead><tr><th>Register</th><th>Captured Value</th></tr></thead>
+        <tbody>{reg_rows}</tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Restore &amp; Service History Timeline</h2>
+      <table>
+        <thead><tr><th>Timestamp (UTC)</th><th>Operation / Verdict</th><th>Engine</th><th>IPSW Archive</th><th>Summary</th></tr></thead>
+        <tbody>{history_rows}</tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Diagnostic Findings &amp; Checkpoint Fault Isolation</h2>
+      {diagnoses_html}
+    </div>
+
+    <div class="card">
+      <h2>Technician Repair Notes</h2>
+      {notes_html}
+    </div>
+
+    <div class="card">
+      <h2>Technician Sign-Off</h2>
+      <div class="signoff">
+        <div><div class="sig-line"></div><div class="kv-label">Lead Technician Name &amp; ID</div></div>
+        <div><div class="sig-line"></div><div class="kv-label">QA / Post-Restore Verification</div></div>
+        <div><div class="sig-line"></div><div class="kv-label">Signature &amp; Date</div></div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>"""
+    return HTMLResponse(content=html_doc, status_code=200)
 
 
 @app.get("/api/diagnostics/backend-log")

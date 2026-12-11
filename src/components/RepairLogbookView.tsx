@@ -57,6 +57,7 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
   const [wrapLogLines, setWrapLogLines] = useState(true);
   const [copiedLog, setCopiedLog] = useState(false);
   const [exportingBundle, setExportingBundle] = useState(false);
+  const [openingReport, setOpeningReport] = useState(false);
 
   // Inline editable repair notes state
   const [notesDraft, setNotesDraft] = useState('');
@@ -262,6 +263,57 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
     }
   };
 
+  const handlePrintServiceReport = async (rec: DeviceDbRecord) => {
+    if (openingReport) return;
+    setOpeningReport(true);
+    try {
+      let htmlContent = '';
+      if (!previewMode) {
+        const url = `${apiBaseUrl}/api/devices/${encodeURIComponent(rec.ecid)}/service-report`;
+        const headers: Record<string, string> = {};
+        if (authToken) {
+          headers.Authorization = `Bearer ${authToken}`;
+          headers['X-Workbench-Token'] = authToken;
+        }
+        const res = await fetch(url, { headers });
+        if (res.ok) {
+          htmlContent = await res.text();
+        }
+      }
+      if (!htmlContent) {
+        const esc = (s: string) =>
+          String(s ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+        const rows = rec.history
+          .slice(0, 12)
+          .map(
+            (h) =>
+              `<tr><td>${esc(h.timestamp)}</td><td>${esc(h.action.toUpperCase())}</td><td>${esc(h.outcome ?? h.status)}</td><td>${esc(h.summary)}</td></tr>`
+          )
+          .join('');
+        htmlContent = `<!doctype html><html><head><meta charset="utf-8"/><title>AppleDFU Service Bench Report - ${esc(rec.ecid)}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:32px;color:#0f172a;max-width:860px;margin:0 auto;}h1{font-size:20px;margin:0 0 6px;}table{width:100%;border-collapse:collapse;margin-top:16px;font-size:12px;}th,td{border:1px solid #cbd5e1;padding:6px 8px;text-align:left;}th{background:#f1f5f9;}.meta{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:16px;font-family:ui-monospace,monospace;font-size:12px;background:#f8fafc;padding:12px;border:1px solid #e2e8f0;border-radius:8px;}</style></head><body><h1>AppleDFU Workbench — Apple Service Bench Certificate</h1><div>Generated: ${esc(new Date().toISOString())}</div><div class="meta"><div><strong>Model:</strong> ${esc(rec.modelName)} (${esc(rec.productType)})</div><div><strong>ECID:</strong> ${esc(rec.ecid)}</div><div><strong>Serial:</strong> ${esc(rec.serialNumber || 'Uncached')}</div><div><strong>Chip / Board:</strong> ${esc(rec.chipId)} / ${esc(rec.boardId)}</div><div><strong>Sessions:</strong> ${rec.sessionCount} Total (${rec.passedCount} Passed / ${rec.failedCount} Failed)</div><div><strong>Notes:</strong> ${esc(rec.repairNotes || '—')}</div></div><table><thead><tr><th>Timestamp</th><th>Action</th><th>Outcome</th><th>Summary</th></tr></thead><tbody>${rows || '<tr><td colspan="4">No session history recorded yet.</td></tr>'}</tbody></table></body></html>`;
+      }
+      const win = window.open('', '_blank', 'width=940,height=760');
+      if (win) {
+        win.document.open();
+        win.document.write(htmlContent);
+        win.document.close();
+        win.focus();
+        window.setTimeout(() => {
+          try {
+            win.print();
+          } catch {
+            // Print dialog dismissed or blocked
+          }
+        }, 250);
+      }
+    } finally {
+      setOpeningReport(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -432,6 +484,21 @@ export const RepairLogbookView: React.FC<RepairLogbookViewProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={openingReport}
+                      onClick={() => void handlePrintServiceReport(selectedRecord)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/12 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                      title="Open printable Apple Service Bench Certificate (Save as PDF)"
+                    >
+                      {openingReport ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FileText className="h-3.5 w-3.5 text-emerald-400" />
+                      )}
+                      <span>{openingReport ? 'Opening...' : 'Print / PDF Bench Report'}</span>
+                    </button>
+
                     {!previewMode && (
                       <button
                         type="button"

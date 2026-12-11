@@ -936,6 +936,218 @@ export function decodeDfuErrorLocally(input: string): DfuErrorDiagnosis | null {
   return null;
 }
 
+export interface AppleCheckpointSpec {
+  id: string;
+  name: string;
+  stage: string;
+  architecture: 'Both' | 'Intel T2' | 'Apple Silicon';
+  hardwareComponent: string;
+  boardIc: string;
+  rootCause: string;
+  actions: string[];
+}
+
+export const APPLE_CHECKPOINT_CATALOG: AppleCheckpointSpec[] = [
+  {
+    id: '0x1318',
+    name: 'wait_for_dfu_device',
+    stage: 'DFU & TSS Handshake',
+    architecture: 'Both',
+    hardwareComponent: 'SecureROM DFU / USB-C Port Controller',
+    boardIc: 'CD3217 / ACE2 / ACE3 USB-C Controller',
+    rootCause:
+      'Host is enumerating SecureROM DFU (05AC:1227) and requesting personalized TSS APTicket blobs from gs.apple.com. Stalls here indicate wrong DFU port, USB hub, blocked accessory approval, or damaged USB-C CC/D+/D- lines.',
+    actions: [
+      'Confirm cable is in the exact model-specific DFU port (front-left on M4/M5 Air & Base M4 14" MBP and Intel T2 laptops).',
+      'Set macOS Privacy & Security → Allow accessories to connect to "Always" and bypass all hubs.',
+      'Check CD3217/ACE2/ACE3 VBUS negotiation (5V/20V) and USB 2.0 D+/D- diode-mode readings.',
+    ],
+  },
+  {
+    id: '0x131A',
+    name: 'send_ibec_enter_recovery',
+    stage: 'Recovery iBoot / mBoot → iBEC',
+    architecture: 'Both',
+    hardwareComponent: 'iBSS / iBEC / LPDDR Unified Memory',
+    boardIc: 'SoC LPDDR / PMIC / SPI NOR',
+    rootCause:
+      'Uploading signed stage-1/2 bootloaders and transitioning USB PID from 0x1227 (DFU) to 0x1281 (Recovery). Failures (4014/4042/4045) point to DRAM init fault, outdated host macOS, or accessory lock blocking re-enumeration.',
+    actions: [
+      'Ensure target Mac has its own AC charger connected during DFU handoff.',
+      'Update host macOS / Apple Configurator to match or exceed target IPSW version.',
+      'Capture 1.2V UART serial logs (Apple Silicon) to see whether SecureROM halts before DRAM training.',
+    ],
+  },
+  {
+    id: '0x60E',
+    name: 'update_NAND_firmware',
+    stage: 'NAND, SEP & Coprocessor Firmware',
+    architecture: 'Both',
+    hardwareComponent: 'NAND / ANS2 NVMe Storage Controller',
+    boardIc: 'ANS2 NAND Modules · PP2V5_NAND / PP0V9_NAND / PP1V8_SSD',
+    rootCause:
+      'Flashing low-level ANS2/NVMe controller firmware and initializing NAND namespaces. Halts or Error 4013/9 at 0x60E are the #1 hardware signature of shorted PP2V5_NAND, failed NAND IC, or missing SSD power rail.',
+    actions: [
+      'Measure PP2V5_NAND, PP0V9_NAND, and PP1V8_SSD rails for shorts to ground (common on T2 & M-Series liquid/surge boards).',
+      'Inspect NAND power PMIC (TPS62180 / U9080 / UP800) and thermal-cam the SSD modules during DFU boot.',
+      'Verify direct passive USB-C cable with target AC power attached to rule out VBUS brownout.',
+    ],
+  },
+  {
+    id: '0x666',
+    name: 'update_SEP_firmware',
+    stage: 'NAND, SEP & Coprocessor Firmware',
+    architecture: 'Both',
+    hardwareComponent: 'Secure Enclave Processor (SEPOS)',
+    boardIc: 'SoC / T2 SEP Subsystem · PMU / Touch ID Mesa Rail',
+    rootCause:
+      'Personalizing and flashing SEPOS firmware and Secure Enclave keybags. Failures at 0x666 indicate corrupted SEP keybag, TSS personalization mismatch, or PMU/SEP power instability.',
+    actions: [
+      'Verify host internet connectivity to gs.apple.com without VPN/TLS proxy interception.',
+      'If Revive fails at 0x666 (Error 75/78), the existing SEP keybag is corrupt — switch to Erase & Restore.',
+      'Inspect logic board SEP/PMU rails and disconnect damaged Touch Bar / trackpad flexes on T2 boards.',
+    ],
+  },
+  {
+    id: '0x643',
+    name: 'update_macefi_precheck',
+    stage: 'NAND, SEP & MacEFI',
+    architecture: 'Intel T2',
+    hardwareComponent: 'x86 MacEFI SPI Flash',
+    boardIc: 'MacEFI SPI ROM / T2-to-PCH Bridge',
+    rootCause:
+      'Verifying x86 host MacEFI flash interface over the T2 bridge before writing bridgeOS system volume. Stalls here point to corrupt EFI SPI ROM or missing T2-to-PCH communication.',
+    actions: [
+      'Check T2-to-PCH SPI lines and MacEFI SPI ROM rail stability.',
+      'Disconnect external peripherals and retry Intel T2 Revive before Erase & Restore.',
+    ],
+  },
+  {
+    id: '0x603',
+    name: 'asr_stream_filesystem',
+    stage: 'APFS ASR System Stream',
+    architecture: 'Both',
+    hardwareComponent: 'Internal NVMe APFS System Volume',
+    boardIc: 'ANS2 NAND Array · USB Bulk Endpoint',
+    rootCause:
+      'Apple Software Restore (ASR) streaming the compressed APFS system image (~179 MB bridgeOS on T2; ~11.3 GB macOS on Apple Silicon). Drops here (Error 9/14/2003) indicate unstable USB link, corrupt IPSW, or NAND write errors.',
+    actions: [
+      'Verify host IPSW SHA-1/SHA-256 hash and free host disk space (>=4 GB T2 / >=35 GB Apple Silicon).',
+      'Swap to a short shielded USB-C / passive TB4 cable plugged directly into the host Mac.',
+    ],
+  },
+  {
+    id: '0x667',
+    name: 'update_stockholm_se',
+    stage: 'iBoot, SE & MacEFI FW',
+    architecture: 'Intel T2',
+    hardwareComponent: 'Stockholm Secure Element (NFC / Apple Pay)',
+    boardIc: 'Stockholm SE IC / T2 I2C Bus',
+    rootCause:
+      'Flashing Stockholm Secure Element applet firmware on Intel T2 logic boards. Failures here suggest I2C bus fault or damaged Stockholm IC.',
+    actions: [
+      'Inspect Stockholm SE I2C pull-ups and power rail if restore consistently fails at 0x667.',
+      'Verify latest signed iBridgeOS IPSW is cached and selected.',
+    ],
+  },
+  {
+    id: '0x670',
+    name: 'update_macefi_firmware',
+    stage: 'iBoot, SE & MacEFI FW',
+    architecture: 'Intel T2',
+    hardwareComponent: 'MacEFI & T2 iBoot Firmware',
+    boardIc: 'T2 SPI NOR / x86 MacEFI Flash',
+    rootCause:
+      'Committing final T2 iBoot and x86 MacEFI firmware payloads after bridgeOS ASR completes.',
+    actions: [
+      'Wait for completion — never unplug cable during MacEFI SPI commit.',
+      'After T2 Erase & Restore completes, hold Cmd+R / Cmd+Opt+R to reinstall macOS.',
+    ],
+  },
+  {
+    id: '0x6A6',
+    name: 'install_splat',
+    stage: 'Cryptex1 & LocalPolicy',
+    architecture: 'Apple Silicon',
+    hardwareComponent: 'Cryptex1 OS / App Splat & LocalPolicy',
+    boardIc: 'SEP LocalPolicy · APFS Preboot / Cryptex1',
+    rootCause:
+      'Personalizing and installing Cryptex1 OS/App splats (Safari/WebKit/Rosetta/Dyld shared cache) and signing LocalPolicy with SEP. Failures (Error 4047/75) indicate outdated host macOS/Configurator or corrupted Preboot volume.',
+    actions: [
+      'Update host macOS and Apple Configurator to match or exceed the target UniversalMac IPSW version.',
+      'If Revive fails at 0x6A6, switch to Erase & Restore to rebuild Cryptex1 and Preboot cleanly.',
+    ],
+  },
+  {
+    id: '0x6A5',
+    name: 'update_local_policy',
+    stage: 'Cryptex1 & LocalPolicy',
+    architecture: 'Apple Silicon',
+    hardwareComponent: 'Apple Silicon LocalPolicy / SEP',
+    boardIc: 'SEP Keystore · APFS Preboot Volume',
+    rootCause:
+      'Signing and sealing the boot-time LocalPolicy object linking iBoot, SEP, and the macOS SSV.',
+    actions: [
+      'Ensure gs.apple.com is reachable for all 6 Apple Silicon TSS personalization rounds.',
+      'Retry with Erase & Restore if Preboot metadata is corrupted.',
+    ],
+  },
+  {
+    id: '0x69E',
+    name: 'install_recoveryos',
+    stage: 'RecoveryOS & L6 Attest',
+    architecture: 'Apple Silicon',
+    hardwareComponent: 'Paired RecoveryOS & SFR Volume',
+    boardIc: 'APFS Recovery / SFR Container · TCON / Retimer',
+    rootCause:
+      'Writing paired RecoveryOS, System Firmware Recovery (SFR), and verifying display TCON / USB-C Retimer firmware consistency.',
+    actions: [
+      'Verify UniversalMac IPSW BuildManifest contains RecoveryOS and matches target BoardID.',
+      'Inspect Ace/Retimer/TCON rails if RestoreOS panics during coprocessor firmware verification.',
+    ],
+  },
+  {
+    id: '0x699',
+    name: 'verify_dfu_attestation_l6',
+    stage: 'RecoveryOS & L6 Attest',
+    architecture: 'Apple Silicon',
+    hardwareComponent: 'Level 6 DFU Cryptographic Attestation',
+    boardIc: 'Apple Silicon SEP · SSV Seal',
+    rootCause:
+      'Final Level 6 cryptographic DFU attestation and APFS Signed System Volume (SSV) seal verification before rebooting to Setup Assistant.',
+    actions: [
+      'Allow target Mac to reboot cleanly into macOS Setup Assistant without disconnecting power.',
+    ],
+  },
+];
+
+export function decodeCheckpointLocally(input: string): AppleCheckpointSpec | null {
+  const clean = input.trim();
+  if (!clean) return null;
+  const low = clean.toLowerCase();
+  const hexMatch = low.match(/0x([0-9a-f]{3,4})/);
+  if (hexMatch) {
+    const norm = `0x${hexMatch[1]}`.toLowerCase();
+    const byHex = APPLE_CHECKPOINT_CATALOG.find((c) => c.id.toLowerCase() === norm);
+    if (byHex) return byHex;
+  }
+  const byExact = APPLE_CHECKPOINT_CATALOG.find(
+    (c) => c.id.toLowerCase() === low || c.name.toLowerCase() === low
+  );
+  if (byExact) return byExact;
+  if (clean.length >= 3) {
+    return (
+      APPLE_CHECKPOINT_CATALOG.find(
+        (c) =>
+          c.name.toLowerCase().includes(low) ||
+          c.hardwareComponent.toLowerCase().includes(low) ||
+          c.boardIc.toLowerCase().includes(low)
+      ) ?? null
+    );
+  }
+  return null;
+}
+
 export function inferFirmwareKind(filename: string, identifier?: string): FirmwareKind {
   const fn = (filename || '').toLowerCase();
   const id = (identifier || '').toLowerCase();
@@ -1085,136 +1297,173 @@ export function formatDateShort(iso: string): string {
 
 const INTEL_T2_STAGES: WorkflowBootStage[] = [
   {
-    id: 't2-securerom',
+    id: 'dfu_tss',
     key: 'securerom',
-    label: 'T2 SecureROM DFU',
-    subtitle: 'USB 05AC:1227 · ChipID 0x8012 handshake',
+    label: 'DFU & TSS',
+    subtitle: 'USB 05AC:1227 · CPID 0x8012 & 2× TSS',
     thresholdPct: 8,
+    checkpointIds: ['0x1318', '0x1319'],
+    hardwareComponents: ['T2 SecureROM', 'CD3217 USB-C', 'gs.apple.com TSS'],
     failureHints: [
       'Confirm cable is in the FRONT-left Thunderbolt 3 port on 2018–2020 T2 laptops (rightmost rear TB3 on Mac mini 2018 / iMac 2020).',
-      'Verify host macOS "Allow accessories to connect" is set to Always.',
+      'Verify host macOS "Allow accessories to connect" is set to Always and gs.apple.com is reachable (2 TSS calls).',
     ],
   },
   {
-    id: 't2-ibss',
-    key: 'ibss',
-    label: 'iBridge iBSS Stage 1',
-    subtitle: 'Sending signed T2 iBSS & calibrating Bridge DRAM',
+    id: 'recovery_iboot',
+    key: 'ibec',
+    label: 'Recovery iBoot',
+    subtitle: 'iBSS → iBEC → RecoveryOS handoff',
     thresholdPct: 24,
+    checkpointIds: ['0x131A', '0x131B'],
+    hardwareComponents: ['T2 LPDDR4', 'iBSS / iBEC', 'RestoreRamDisk'],
     failureHints: [
       'Error 4014/4042 here points to T2 LPDDR instability, weak VBUS, or active Thunderbolt 3 cable.',
-      'Connect the target MacBook AC charger directly during DFU.',
+      'Error 21/4045 means macOS blocked USB re-enumeration from DFU (0x1227) to Recovery (0x1281).',
     ],
   },
   {
-    id: 't2-ibec',
-    key: 'ibec',
-    label: 'iBridge iBEC & TSS',
-    subtitle: 'Personalizing APTicket via gs.apple.com & booting RestoreOS',
-    thresholdPct: 48,
-    failureHints: [
-      'Error 3194/3014 indicates unsigned iBridgeOS IPSW or blocked gs.apple.com.',
-      'Error 21/4045 means macOS blocked USB re-enumeration from DFU to Recovery.',
-    ],
-  },
-  {
-    id: 't2-sep',
+    id: 'nand_sep_macefi',
     key: 'sep',
-    label: 'T2 SEP & SPI NOR',
-    subtitle: 'Flashing T2 Secure Enclave, SoC ROM & Touch Bar firmware',
-    thresholdPct: 70,
+    label: 'NAND, SEP & MacEFI',
+    subtitle: 'ANS2 NAND FW, SEPOS & MacEFI pre-check',
+    thresholdPct: 45,
+    checkpointIds: ['0x60E', '0x666', '0x643'],
+    hardwareComponents: ['ANS2 NAND', 'T2 SEP', 'MacEFI SPI'],
     failureHints: [
-      'Error 4013/9 during SEP or NAND init often indicates shorted PP2V5_NAND or failed SSD controller.',
-      'Disconnect damaged Touch Bar / trackpad flexes if T2 hangs on peripheral init.',
+      'Error 4013/9 at 0x60E (update_NAND_firmware) indicates shorted PP2V5_NAND or failed T2 SSD controller.',
+      'Disconnect damaged Touch Bar / trackpad flexes if T2 hangs during SEP (0x666) or peripheral init.',
     ],
   },
   {
-    id: 't2-filesystem',
+    id: 'bridgeos_asr',
     key: 'filesystem',
-    label: 'BridgeOS Volume',
-    subtitle: 'Writing ~650 MB iBridgeOS system image to T2 storage',
-    thresholdPct: 90,
+    label: 'bridgeOS ASR (179 MB)',
+    subtitle: 'Streaming 179 MB iBridgeOS APFS image',
+    thresholdPct: 68,
+    checkpointIds: ['0x603', '0x608'],
+    hardwareComponents: ['bridgeOS APFS', 'T2 NVMe'],
     failureHints: [
-      'Error 75/78 during Revive means BridgeOS metadata is corrupted — switch to Erase & Restore.',
-      'Persistent Error 4013/6 points to failing T2 NAND or power rail droop.',
+      'Error 75/78 during T2 Revive means bridgeOS metadata is corrupt — switch to T2 Erase & Restore.',
+      'Persistent Error 4013/6/9 during ASR points to failing T2 NAND or VBUS power rail droop.',
     ],
   },
   {
-    id: 't2-seal',
-    key: 'seal',
-    label: 'BridgeOS Verified',
-    subtitle: 'T2 firmware sealed — ready to boot x86_64 macOS / Internet Recovery',
-    thresholdPct: 100,
+    id: 'se_macefi_fw',
+    key: 'ibss',
+    label: 'iBoot, SE & MacEFI FW',
+    subtitle: 'Flashing T2 iBoot, Stockholm SE & MacEFI',
+    thresholdPct: 86,
+    checkpointIds: ['0x667', '0x670', '0x644'],
+    hardwareComponents: ['Stockholm SE', 'MacEFI NOR', 'T2 iBoot'],
     failureHints: [
-      'After Erase & Restore on Intel T2, boot with Cmd+Opt+R (Internet Recovery) or USB installer to reinstall macOS.',
+      'Checkpoint 0x667/0x670 flashes Stockholm Secure Element and x86 MacEFI SPI ROM — never unplug cable.',
+      'Failures here point to Stockholm I2C bus fault or corrupted x86 MacEFI SPI flash.',
+    ],
+  },
+  {
+    id: 'seal_ready',
+    key: 'seal',
+    label: 'Seal & Ready',
+    subtitle: 'bridgeOS sealed — boot macOS or Cmd+R',
+    thresholdPct: 100,
+    checkpointIds: ['0x699'],
+    hardwareComponents: ['T2 Secure Boot', 'x86_64 Handoff'],
+    failureHints: [
+      'After T2 Erase & Restore (~96s avg), hold Cmd+R / Cmd+Opt+R (Internet Recovery) or use a bootable USB installer to reinstall macOS.',
     ],
   },
 ];
 
 const APPLE_SILICON_STAGES: WorkflowBootStage[] = [
   {
-    id: 'as-securerom',
+    id: 'dfu_dual_tss',
     key: 'securerom',
-    label: 'M-Series SecureROM',
-    subtitle: 'USB 05AC:1227 · SoC BootROM DFU enumeration',
-    thresholdPct: 8,
+    label: 'DFU & Dual-TSS',
+    subtitle: 'USB 05AC:1227 · Dual-TSS & iBSS stage 1',
+    thresholdPct: 6,
+    checkpointIds: ['0x1318', '0x1319'],
+    hardwareComponents: ['M-Series SecureROM', 'ACE2/ACE3 USB-C', 'Dual TSS'],
     failureHints: [
       'Confirm the exact model DFU port (FRONT-left on M4/M5 Air & Base M4/M5 14" MBP; REAR-left beside MagSafe 3 on M1–M3 & Pro/Max).',
       'Use a direct passive USB-C / TB4 cable with no hubs or active TB3 cables.',
     ],
   },
   {
-    id: 'as-ibss',
-    key: 'ibss',
-    label: 'iBSS & LLB Init',
-    subtitle: 'Uploading signed iBSS stage 1 & unified memory training',
-    thresholdPct: 24,
+    id: 'mboot_ibec_chain',
+    key: 'ibec',
+    label: 'mBoot → iBEC (12 FWs)',
+    subtitle: 'Unified RAM init, 12 boot FWs & RestoreOS',
+    thresholdPct: 18,
+    checkpointIds: ['0x131A', '0x131B'],
+    hardwareComponents: ['mBoot / LLB', 'iBEC', 'LPDDR Unified RAM'],
     failureHints: [
       'Error 4014/4042 here suggests wrong DFU port, outdated host macOS, or unified memory/PMU fault.',
       'Capture 1.2V UART serial output on an Apple Silicon host to inspect SecureROM/iBoot halts.',
     ],
   },
   {
-    id: 'as-ibec',
-    key: 'ibec',
-    label: 'iBEC & RestoreOS',
-    subtitle: 'Verifying TSS APTicket & launching Apple Silicon RestoreOS',
-    thresholdPct: 48,
-    failureHints: [
-      'Error 4047/10 indicates host macOS / Apple Configurator is older than the target UniversalMac IPSW.',
-      'Error 3194/3014 means gs.apple.com signing failed or IPSW is unsigned.',
-    ],
-  },
-  {
-    id: 'as-sep',
+    id: 'nand_sep_coproc',
     key: 'sep',
-    label: 'SEPOS & System Firmware',
-    subtitle: 'Flashing Secure Enclave, iBoot2, ANS2 & RecoveryOS',
-    thresholdPct: 70,
+    label: 'NAND, SEP, TCON & Retimer',
+    subtitle: 'ANS2 NAND, SEPOS, display TCON & Retimers',
+    thresholdPct: 36,
+    checkpointIds: ['0x60E', '0x666'],
+    hardwareComponents: ['ANS2 NAND', 'SEPOS', 'TCON', 'USB-C Retimer'],
     failureHints: [
-      'Error 4013/9 during ANS2 handoff points to NAND power rails (PP2V5_NAND) or failing SSD module.',
+      'Error 4013/9 at 0x60E points to NAND power rails (PP2V5_NAND) or failing SSD module.',
       'Verify target AC power is attached so VBUS never sags under NAND write load.',
     ],
   },
   {
-    id: 'as-filesystem',
+    id: 'macos_apfs_asr',
     key: 'filesystem',
-    label: 'macOS APFS Volume',
-    subtitle: 'Streaming UniversalMac IPSW (~15 GB) to internal NVMe',
-    thresholdPct: 92,
+    label: 'macOS APFS ASR (11 GB)',
+    subtitle: 'Streaming 11.3 GB UniversalMac APFS volume',
+    thresholdPct: 56,
+    checkpointIds: ['0x603', '0x608'],
+    hardwareComponents: ['APFS System Volume', 'ANS2 NVMe'],
     failureHints: [
       'Error 75/78 on Revive indicates corrupted APFS Preboot or low disk space — use Erase & Restore.',
-      'Ensure host Mac has 25–35 GB free disk space for IPSW extraction.',
+      'Ensure host Mac has >=35 GB free scratch space for UniversalMac extraction.',
     ],
   },
   {
-    id: 'as-seal',
-    key: 'seal',
-    label: 'APFS Seal & Boot',
-    subtitle: 'Cryptographic SSV seal verified — booting directly into macOS',
-    thresholdPct: 100,
+    id: 'cryptex_localpolicy',
+    key: 'cryptex',
+    label: 'Cryptex1 & LocalPolicy',
+    subtitle: 'Installing Cryptex1 splats & signing LocalPolicy',
+    thresholdPct: 76,
+    checkpointIds: ['0x6A6', '0x6A5'],
+    hardwareComponents: ['Cryptex1 OS/App', 'SEP LocalPolicy'],
     failureHints: [
-      'Apple Silicon Erase & Restore installs a complete bootable macOS — target proceeds directly to Setup Assistant.',
+      'Error 4047/10 at 0x6A6 (install_splat) indicates host macOS / Apple Configurator is older than the target UniversalMac IPSW.',
+      'Ensure gs.apple.com is reachable for all 6 Apple Silicon TSS personalization rounds.',
+    ],
+  },
+  {
+    id: 'recoveryos_attest',
+    key: 'recoveryos',
+    label: 'RecoveryOS & L6 Attest',
+    subtitle: 'Paired RecoveryOS, SFR & L6 DFU Attestation',
+    thresholdPct: 90,
+    checkpointIds: ['0x69E', '0x699'],
+    hardwareComponents: ['Paired RecoveryOS', 'SFR', 'L6 Attestation'],
+    failureHints: [
+      'Verify BuildManifest.plist includes RecoveryOS and matches the target BoardID / ChipID.',
+      'Do not interrupt USB or power during Level 6 DFU cryptographic attestation.',
+    ],
+  },
+  {
+    id: 'seal_setup',
+    key: 'seal',
+    label: 'Seal & Setup Assistant',
+    subtitle: 'SSV cryptographic seal verified — boot macOS',
+    thresholdPct: 100,
+    checkpointIds: ['0x699'],
+    hardwareComponents: ['APFS SSV Seal', 'macOS Setup Assistant'],
+    failureHints: [
+      'Apple Silicon Erase & Restore (~11–14 min) installs a complete bootable macOS — target boots directly into Setup Assistant.',
     ],
   },
 ];
@@ -1322,9 +1571,17 @@ export function buildFallbackWorkflowProfile(
       profileId: 'intel_t2',
       displayName: 'Intel Mac with Apple T2 Security Chip',
       shortBadge: 'Intel T2 · iBridgeOS',
-      firmwareClassLabel: 'iBridgeOS IPSW (~650 MB)',
+      firmwareClassLabel: 'iBridgeOS IPSW (~700 MB)',
       requiredFirmwareKind: 'ibridge',
       hostIsAppleSilicon,
+      estimatedReviveLabel: '~1 min (61s avg)',
+      estimatedRestoreLabel: '~1.5 min (96s avg) + Cmd+R',
+      requiredHostDiskGb: 4,
+      tssRequestCount: 2,
+      supportsAttestation: false,
+      payloadSummary: '~700 MB iBridgeOS · 179 MB ASR + MacEFI + Stockholm SE',
+      reviveCheckpoints: ['0x1318', '0x131A', '0x60E', '0x666', '0x667', '0x670'],
+      restoreCheckpoints: ['0x1318', '0x131A', '0x60E', '0x666', '0x603', '0x667', '0x670'],
       reviveEffect:
         'Updates T2 BridgeOS firmware & Secure Enclave without erasing the internal macOS APFS volume or user data.',
       restoreEffect:
@@ -1387,6 +1644,14 @@ export function buildFallbackWorkflowProfile(
       firmwareClassLabel: 'UniversalMac IPSW (~15 GB)',
       requiredFirmwareKind: 'universal_mac',
       hostIsAppleSilicon,
+      estimatedReviveLabel: '~3–5 min',
+      estimatedRestoreLabel: '~11–14 min (687s avg)',
+      requiredHostDiskGb: 35,
+      tssRequestCount: 6,
+      supportsAttestation: true,
+      payloadSummary: '~15 GB UniversalMac · 11.3 GB ASR + Cryptex1 + RecoveryOS',
+      reviveCheckpoints: ['0x1318', '0x131A', '0x60E', '0x666', '0x6A5', '0x69E', '0x699'],
+      restoreCheckpoints: ['0x1318', '0x131A', '0x60E', '0x666', '0x603', '0x6A6', '0x6A5', '0x69E', '0x699'],
       reviveEffect:
         'Reflashes iBoot, LLB, SEPOS, and RecoveryOS firmware in place without erasing the APFS Data volume or user files.',
       restoreEffect:
@@ -1524,6 +1789,8 @@ export function createPreviewData(nowMs: number = Date.now()): {
       modelName: 'MacBook Pro 16" (M4 Max, 2024)',
       chipId: '0x6041',
       boardId: '0x0A',
+      boardConfig: 'j616cap',
+      boardModelLabel: 'J616cAP · MacBook Pro 16" (M4 Max)',
       architecture: 'apple_silicon',
       chipFamily: 'Apple M4 Max (T6041)',
       requiredFirmwareKind: 'universal_mac',
@@ -1606,6 +1873,8 @@ export function createPreviewData(nowMs: number = Date.now()): {
       modelName: 'Apple T2 Security Chip (MacBook Pro 16" 2019)',
       chipId: '0x8012',
       boardId: '0x08',
+      boardConfig: 'j140aap',
+      boardModelLabel: 'J140aAP · Apple T2 Security Chip',
       architecture: 'ibridge_t2',
       chipFamily: 'Apple T2 Security Chip (iBridgeOS)',
       requiredFirmwareKind: 'ibridge',

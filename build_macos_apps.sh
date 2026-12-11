@@ -316,6 +316,12 @@ if [[ "${BUILD_XCODE}" -eq 1 ]]; then
   rm -rf "${RES_DIR}/dist"
   cp -R "${ROOT_DIR}/dist" "${RES_DIR}/dist"
   cp "${ROOT_DIR}/backend/server.py" "${RES_DIR}/backend/server.py"
+  if [[ -d "${ROOT_DIR}/backend/core" ]]; then
+    rm -rf "${RES_DIR}/backend/core"
+    cp -R "${ROOT_DIR}/backend/core" "${RES_DIR}/backend/core"
+    find "${RES_DIR}/backend/core" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+    find "${RES_DIR}/backend/core" -type f -name "*.pyc" -delete 2>/dev/null || true
+  fi
   if [[ -f "${ROOT_DIR}/backend/requirements.txt" ]]; then
     cp "${ROOT_DIR}/backend/requirements.txt" "${RES_DIR}/backend/requirements.txt"
   fi

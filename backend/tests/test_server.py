@@ -641,9 +641,18 @@ def test_build_device_workflow_profile_intel_t2(server_mod, monkeypatch):
     assert "uart1v2Serial" in reasons
     assert "idevicesyslog" in reasons
 
+    stage_ids = [s["id"] for s in prof["stages"]]
     stage_keys = [s["key"] for s in prof["stages"]]
-    assert stage_keys == ["securerom", "ibss", "sep", "filesystem", "seal"]
-    assert [s["thresholdPct"] for s in prof["stages"]] == [5, 25, 50, 72, 92]
+    assert stage_ids == ["dfu_tss", "recovery_iboot", "nand_sep_macefi", "bridgeos_asr", "se_macefi_fw", "seal_ready"]
+    assert stage_keys == ["ibss", "ibec", "sep", "filesystem", "sep", "seal"]
+    assert prof["requiredHostDiskGb"] == 4
+    assert prof["tssRequestCount"] == 2
+    assert prof["supportsAttestation"] is False
+    assert "61s" in prof["estimatedReviveLabel"]
+    assert "96s" in prof["estimatedRestoreLabel"]
+    assert "179 MB" in prof["payloadSummary"]
+    assert len(prof["reviveCheckpoints"]) >= 5
+    assert len(prof["restoreCheckpoints"]) >= 6
 
 
 def test_build_device_workflow_profile_apple_silicon_arm64_and_x86_hosts(server_mod, monkeypatch):
@@ -665,7 +674,31 @@ def test_build_device_workflow_profile_apple_silicon_arm64_and_x86_hosts(server_
     assert prof_arm["supportedCommands"]["enterRecovery"] is False
     assert prof_arm["supportedCommands"]["idevicesyslog"] is False
     assert "FRONT left-side" in prof_arm["dfuPortHint"]
-    assert [s["key"] for s in prof_arm["stages"]] == ["securerom", "ibss", "ibec", "sep", "filesystem", "seal"]
+    assert [s["id"] for s in prof_arm["stages"]] == [
+        "dfu_dual_tss",
+        "mboot_ibec_chain",
+        "nand_sep_coproc",
+        "macos_apfs_asr",
+        "cryptex_localpolicy",
+        "recoveryos_attest",
+        "seal_setup",
+    ]
+    assert [s["key"] for s in prof_arm["stages"]] == [
+        "ibss",
+        "ibec",
+        "sep",
+        "filesystem",
+        "cryptex",
+        "recoveryos",
+        "seal",
+    ]
+    assert prof_arm["requiredHostDiskGb"] == 35
+    assert prof_arm["tssRequestCount"] == 6
+    assert prof_arm["supportsAttestation"] is True
+    assert "687s" in prof_arm["estimatedRestoreLabel"]
+    assert "11.3 GB" in prof_arm["payloadSummary"]
+    assert len(prof_arm["reviveCheckpoints"]) >= 6
+    assert len(prof_arm["restoreCheckpoints"]) >= 8
 
     # Base M4 14" MacBook Pro (Mac16,1) must also warn about FRONT left-side port
     base_m4_mbp = dict(m4_air, productType="Mac16,1", modelName='MacBook Pro 14" (M4, 2024)')
@@ -962,3 +995,399 @@ def test_pull_device_info_live_skips_ios_and_uart_for_t2_dfu(server_mod, client,
     assert stages["serial_uart"]["status"] == "skipped"
     assert "Intel T2 does not expose 1.2V SBU UART" in stages["serial_uart"]["summary"]
     assert not any("ideviceinfo" in c[0] or "idevice_id" in c[0] for c in cmd_calls)
+
+
+# ------------------------------------------------------------------------------
+# 9. Apple-Grade Board Catalog, BuildManifest Verifier, AMP Parser & New Endpoints
+# ------------------------------------------------------------------------------
+def _make_manifest_ipsw(
+    path: Path,
+    *,
+    product_version: str = "15.2",
+    build_id: str = "24C101",
+    supported_types: list[str] | None = None,
+    identities: list[dict[str, Any]] | None = None,
+) -> Path:
+    manifest: dict[str, Any] = {
+        "ProductVersion": product_version,
+        "ProductBuildVersion": build_id,
+        "SupportedProductTypes": supported_types or ["MacBookAir10,1"],
+    }
+    if identities is not None:
+        manifest["BuildIdentities"] = identities
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("BuildManifest.plist", plistlib.dumps(manifest))
+    return path
+
+
+def test_board_catalog_lookup_and_normalization(server_mod):
+    # Real user boards + hex normalization variants
+    mba_t2 = server_mod.lookup_apple_board("0x00008012", "0x37")
+    assert mba_t2 is not None
+    assert mba_t2["boardConfig"] == "j140aap"
+    assert mba_t2["productType"] == "iBridge2,8"
+    assert mba_t2["modelName"] == 'MacBook Air 13" Retina (2018–2019, T2)'
+    assert "Front-left" in mba_t2["dfuPortHint"]
+
+    # Non-prefixed hex & uppercase BoardID
+    assert server_mod.lookup_apple_board("8012", "37")["boardConfig"] == "j140aap"
+
+    mbp_t2_2020 = server_mod.lookup_apple_board("0x8012", "0x3F")
+    assert mbp_t2_2020 is not None
+    assert mbp_t2_2020["boardConfig"] == "j230kap"
+    assert mbp_t2_2020["productType"] == "iBridge2,16"
+    assert mbp_t2_2020["modelName"] == 'MacBook Pro 13" (2020, 2-TB3, T2)'
+
+    mba_m1 = server_mod.lookup_apple_board(0x8103, 0x26)
+    assert mba_m1 is not None
+    assert mba_m1["boardConfig"] == "j313ap"
+    assert mba_m1["productType"] == "MacBookAir10,1"
+    assert mba_m1["modelName"] == 'MacBook Air 13" (M1, 2020)'
+    assert "Rear-left" in mba_m1["dfuPortHint"]
+
+    # Major M-series & T2 catalog coverage
+    assert server_mod.lookup_apple_board("0x8012", "0x26")["boardConfig"] == "j152fap"
+    assert server_mod.lookup_apple_board("0x6000", "0x08")["boardConfig"] == "j314sap"
+    assert server_mod.lookup_apple_board("0x8112", "0x28")["boardConfig"] == "j413ap"
+    assert server_mod.lookup_apple_board("0x8132", "0x28")["boardConfig"] == "j713ap"
+    assert server_mod.lookup_apple_board("0x6041", "0x0A")["boardConfig"] == "j616cap"
+    assert server_mod.lookup_apple_board("0x8142", "0x24")["boardConfig"] == "j704ap"
+    assert server_mod.lookup_apple_board("0x9999", "0xFF") is None
+
+    # _enrich_device_with_firmware_match populates exact boardConfig/modelName/productType/port hint
+    raw_dfu = {
+        "ecid": "0x001C88407F2A0918",
+        "chipId": "0x8012",
+        "boardId": "0x37",
+        "productType": "Unknown",
+        "modelName": "Apple Mobile Device (DFU Mode)",
+        "mode": "DFU",
+    }
+    enriched = server_mod._enrich_device_with_firmware_match(raw_dfu, [])
+    assert enriched["boardConfig"] == "j140aap"
+    assert enriched["boardModelLabel"] == 'MacBook Air 13" Retina (2018–2019, T2)'
+    assert enriched["productType"] == "iBridge2,8"
+    assert enriched["modelName"] == 'MacBook Air 13" Retina (2018–2019, T2)'
+    assert "Front-left" in enriched["workflowProfile"]["dfuPortHint"]
+
+
+def test_manifest_verifier_chip_board_variant_and_recoveryos(server_mod, tmp_path):
+    ipsw_path = _make_manifest_ipsw(
+        tmp_path / "UniversalMac_15.2_24C101_Restore.ipsw",
+        product_version="15.2",
+        build_id="24C101",
+        supported_types=["MacBookAir10,1"],
+        identities=[
+            {
+                "ApChipID": "0x8103",
+                "ApBoardID": "0x26",
+                "ApSecurityDomain": "0x01",
+                "Info": {
+                    "DeviceClass": "j313ap",
+                    "RestoreBehavior": "Update",
+                    "Variant": "Customer Upgrade Install (IPSW)",
+                },
+            },
+            {
+                "ApChipID": "0x8103",
+                "ApBoardID": "0x26",
+                "ApSecurityDomain": "0x01",
+                "Info": {
+                    "DeviceClass": "j313ap",
+                    "RestoreBehavior": "Erase",
+                    "Variant": "macOS Customer",
+                },
+            },
+        ],
+    )
+
+    # Exact match for Revive (Update)
+    res_ok = server_mod.inspect_ipsw_build_manifest(ipsw_path, chip_id="0x8103", board_id="0x26", mode="revive")
+    assert res_ok["identityCount"] == 2
+    assert res_ok["hasUpdateVariant"] is True
+    assert res_ok["hasEraseVariant"] is True
+    assert res_ok["recoveryOsPresent"] is True
+    assert "0x8103" in res_ok["chipIds"]
+    assert "j313ap" in res_ok["boardConfigs"]
+    assert res_ok["verification"]["matched"] is True
+    assert res_ok["verification"]["chipIdMatched"] is True
+    assert res_ok["verification"]["boardIdMatched"] is True
+    assert res_ok["verification"]["variantMatched"] is True
+    assert res_ok["verification"]["boardConfig"] == "j313ap"
+    assert res_ok["verification"]["recoveryOsPresent"] is True
+
+    # ChipID mismatch (Intel T2 0x8012 against M1 IPSW)
+    res_bad_chip = server_mod.inspect_ipsw_build_manifest(ipsw_path, chip_id="0x8012", board_id="0x37", mode="restore")
+    assert res_bad_chip["verification"]["matched"] is False
+    assert res_bad_chip["verification"]["chipIdMatched"] is False
+
+    # BoardID mismatch (same ChipID 0x8103, wrong BoardID 0x99)
+    res_bad_board = server_mod.inspect_ipsw_build_manifest(ipsw_path, chip_id="0x8103", board_id="0x99", mode="restore")
+    assert res_bad_board["verification"]["matched"] is False
+    assert res_bad_board["verification"]["chipIdMatched"] is True
+    assert res_bad_board["verification"]["boardIdMatched"] is False
+
+    # Variant mismatch (Update-only manifest checked with mode="restore")
+    update_only_ipsw = _make_manifest_ipsw(
+        tmp_path / "iBridge2,8_8.5_21P5072_UpdateOnly.ipsw",
+        product_version="8.5",
+        build_id="21P5072",
+        supported_types=["iBridge2,8"],
+        identities=[
+            {
+                "ApChipID": "0x8012",
+                "ApBoardID": "0x37",
+                "Info": {
+                    "DeviceClass": "j140aap",
+                    "RestoreBehavior": "Update",
+                    "Variant": "Customer Upgrade Install (IPSW)",
+                },
+            }
+        ],
+    )
+    res_bad_var = server_mod.inspect_ipsw_build_manifest(update_only_ipsw, chip_id="0x8012", board_id="0x37", mode="restore")
+    assert res_bad_var["verification"]["matched"] is False
+    assert res_bad_var["verification"]["chipIdMatched"] is True
+    assert res_bad_var["verification"]["boardIdMatched"] is True
+    assert res_bad_var["verification"]["variantMatched"] is False
+
+    # validate_ipsw_file_for_device strictly rejects mismatched BoardID with HTTP 400
+    with pytest.raises(server_mod.HTTPException) as exc_info:
+        server_mod.validate_ipsw_file_for_device(
+            ipsw_path,
+            {"architecture": "apple_silicon", "chipId": "0x8103", "boardId": "0x99", "productType": "MacBookAir10,1"},
+            mode="restore",
+        )
+    assert exc_info.value.status_code == 400
+    assert "0x99" in str(exc_info.value.detail)
+
+
+def test_amp_benign_patterns_never_false_fail_passing_restore(server_mod):
+    real_passing_amp_lines = [
+        "AMPDevicesAgent: command device request for 'getenv anid' failed: 2008",
+        "AMPDevicesAgent: command device request for 'getenv epochs' failed: 2008",
+        "AMPDevicesAgent: command device request for 'getenv ota-uuid' failed: 2008",
+        "AMPDevicesAgent: command device request for 'set_spin_on_panic default' failed: 2008",
+        "AMPDevicesAgent: Failed to copy env variable, error:21",
+        "AMPDevicesAgent: error setting interface's alternate setting: 2001 (expected, not fatal)",
+        "AMPDevicesAgent: AMRUSBDevice error (-536854449)",
+        "AMPDevicesAgent: AMRUSBDevice error (-536870195)",
+        "AMPDevicesAgent: DeviceRequest failed: 0xe000404f",
+        "AMPDevicesAgent: DeviceRequest failed: 0xe00002cd",
+        "AMPDevicesAgent: failed to parse version property: 1952607603, error:1",
+        "AMPDevicesAgent: could not get tbms property, status:23",
+        "AMPDevicesAgent: could not get tbmr property, status:23",
+        "AMPDevicesAgent: AMRestorableDeviceCopyPSDProbe: Failure to locate probe",
+        "AMPDevicesAgent: unable to open device_map.txt",
+        "AMPDevicesAgent: _CFDictionaryGetBoolean: dict is NULL",
+        "AMPDevicesAgent: no override trust object found",
+        "AMPDevicesAgent: Failed to get URL for key: RestoreLogo",
+        "AMPDevicesAgent: device did not return saved USB log",
+        "AMPDevicesAgent: _copyDeviceProperty() failed for restore bootargs",
+        "AMPDevicesAgent: Failed to create recovery OS variant",
+        "AMPDevicesAgent: source boot object doesn't exist, skipping",
+    ]
+    for ln in real_passing_amp_lines:
+        assert server_mod.is_amp_benign_line(ln) is True, f"Expected benign: {ln}"
+
+    passed, verdict, reason = server_mod.evaluate_attempt_verdict("revive", 0, real_passing_amp_lines)
+    assert passed is True
+    assert verdict == "passed"
+    assert reason is None
+
+    # diagnose_dfu_failure must also ignore all benign AMP lines (no false Error 21 / Error 1!)
+    assert server_mod.diagnose_dfu_failure("\n".join(real_passing_amp_lines)) is None
+
+
+def test_parse_amp_log_line_t2_and_apple_silicon_checkpoints_and_transitions(server_mod):
+    # Intel T2 checkpoints & boardConfig
+    p_efi = server_mod.parse_amp_log_line("Started checkpoint id: 0x666 (boot_mac_efi)", profile_id="intel_t2")
+    assert p_efi["checkpointId"] == "0x666"
+    assert p_efi["checkpointName"] == "boot_mac_efi"
+    assert p_efi["stageKey"] == "sep"
+    assert "MacEFI" in p_efi["checkpointHardware"]
+
+    p_se = server_mod.parse_amp_log_line("Completed checkpoint id: 0x132F (await_update_se)", profile_id="intel_t2")
+    assert p_se["checkpointId"] == "0x132F"
+    assert p_se["stageKey"] == "sep"
+    assert "Stockholm" in p_se["checkpointHardware"]
+
+    p_bc = server_mod.parse_amp_log_line("found device map entry for chip=0x8012 boardConfig=j140aap", profile_id="intel_t2")
+    assert p_bc["boardConfig"] == "j140aap"
+
+    p_noatt = server_mod.parse_amp_log_line("Attested restore unsupported for this device", profile_id="intel_t2")
+    assert p_noatt["attestationLevel"] == "Not attestable (T2)"
+
+    # Apple Silicon M1 checkpoints, transitions, operation progress & Level 6 attestation
+    p_splat = server_mod.parse_amp_log_line("Started checkpoint id: 0x6A6 (install_splat)", profile_id="apple_silicon")
+    assert p_splat["checkpointId"] == "0x6A6"
+    assert p_splat["stageKey"] == "cryptex"
+    assert "Cryptex1" in p_splat["checkpointHardware"]
+
+    p_rt = server_mod.parse_amp_log_line("Started checkpoint id: 0x1318 (update_usbcretimer)", profile_id="apple_silicon")
+    assert p_rt["checkpointId"] == "0x1318"
+    assert p_rt["stageKey"] == "sep"
+    assert "Retimer" in p_rt["checkpointHardware"]
+
+    p_att_cp = server_mod.parse_amp_log_line("Started checkpoint id: 0x6BF (attest_restore)", profile_id="apple_silicon")
+    assert p_att_cp["checkpointId"] == "0x6BF"
+    assert p_att_cp["stageKey"] == "recoveryos"
+    assert "Level 6" in p_att_cp["checkpointHardware"]
+
+    p_att_ok = server_mod.parse_amp_log_line("Successfully restored (Level 6 attested)", profile_id="apple_silicon")
+    assert p_att_ok["attestationLevel"] == "Level 6 attested"
+    assert p_att_ok["stageKey"] == "seal"
+
+    p_tr1 = server_mod.parse_amp_log_line("Finished DFU Restore Phase: Successful")
+    assert p_tr1["transitionState"] == "Transitioning: DFU → Recovery"
+
+    p_tr2 = server_mod.parse_amp_log_line("bootstrapping restore with iBEC")
+    assert p_tr2["transitionState"] == "Transitioning: Recovery #1 → Recovery #2 (iBEC)"
+
+    p_tr3 = server_mod.parse_amp_log_line("Creating timer to wait for USB debounce")
+    assert p_tr3["transitionState"] == "RestoreOS (2s USB Debounce)"
+
+    p_op13 = server_mod.parse_amp_log_line("<Restore Device 0x7f>: operation 13 progress 50", profile_id="apple_silicon")
+    assert p_op13["stageKey"] == "filesystem"
+    assert p_op13["progress"] is not None and 60 <= p_op13["progress"] <= 75
+
+    # Checkpoint-enriched failure diagnosis
+    diag = server_mod.diagnose_dfu_failure(
+        "AMRestoreErrorDomain error 4013",
+        last_checkpoint={"id": "0x1318", "name": "update_usbcretimer", "hardware": "USB-C / Thunderbolt Retimer (rt13m0)"},
+    )
+    assert diag is not None
+    assert diag["code"] == "4013"
+    assert diag["checkpointId"] == "0x1318"
+    assert "Retimer" in diag["checkpointHardware"]
+    assert "0x1318" in diag["likelyCause"]
+
+
+def test_ipsw_inspect_endpoint_and_service_report_endpoint(server_mod, client):
+    ipsw_path = _make_manifest_ipsw(
+        server_mod.IPSW_CACHE_DIR / "iBridge2,8_8.5_21P5072_Restore.ipsw",
+        product_version="8.5",
+        build_id="21P5072",
+        supported_types=["iBridge2,8"],
+        identities=[
+            {
+                "ApChipID": "0x8012",
+                "ApBoardID": "0x37",
+                "Info": {
+                    "DeviceClass": "j140aap",
+                    "RestoreBehavior": "Erase",
+                    "Variant": "Customer Erase Install (IPSW)",
+                },
+            }
+        ],
+    )
+
+    resp = client.post(
+        "/api/ipsw/inspect",
+        json={"filename": ipsw_path.name, "chipId": "0x8012", "boardId": "0x37", "mode": "restore"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["productVersion"] == "8.5"
+    assert body["buildId"] == "21P5072"
+    assert body["verification"]["matched"] is True
+    assert body["verification"]["boardConfig"] == "j140aap"
+
+    # Missing IPSW returns 404
+    resp_404 = client.post("/api/ipsw/inspect", json={"filename": "DoesNotExist_1.0_1A1_Restore.ipsw"})
+    assert resp_404.status_code == 404
+
+    # Seed ECID record and fetch standalone HTML Service Bench Report
+    ecid = "0x001C88407F2A0918"
+    client.put(f"/api/device-db/{ecid}", json={"repairNotes": "Checked <script>alert(1)</script> PP2V5_NAND rail."})
+    r_hist = client.post(
+        f"/api/device-db/{ecid}/history",
+        json={"action": "revive", "status": "success", "summary": "T2 bridgeOS Revive completed in 61s"},
+    )
+    assert r_hist.status_code == 200
+    rep = client.get(f"/api/devices/{ecid}/service-report")
+    assert rep.status_code == 200
+    assert "text/html" in rep.headers["content-type"]
+    html_body = rep.text
+    assert "Apple Service Bench Report" in html_body
+    assert "@media print" in html_body
+    assert ecid in html_body
+    assert "Technician Sign-Off" in html_body
+    assert "T2 bridgeOS Revive completed in 61s" in html_body
+    # XSS must be escaped
+    assert "<script>alert(1)</script>" not in html_body
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_body
+
+    # Unknown ECID returns 404
+    assert client.get("/api/devices/0x0000000000009999/service-report").status_code == 404
+
+
+def test_preflight_architecture_specific_disk_thresholds_and_usb_pd_metrics(server_mod, client, monkeypatch):
+    from collections import namedtuple
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    # Simulate 10 GB free: PASS for Intel T2 (needs 4 GB), FAIL for Apple Silicon (needs 35 GB, warn 17.5 GB)
+    ten_gb = int(10 * (1024**3))
+    monkeypatch.setattr(server_mod.shutil, "disk_usage", lambda _path: DiskUsage(100 * (1024**3), 90 * (1024**3), ten_gb))
+
+    # Intel T2 demo target
+    r_t2 = client.get("/api/device/preflight", params={"ecid": "0x001C88407F2A0918"})
+    assert r_t2.status_code == 200
+    d_t2 = r_t2.json()
+    assert d_t2["requiredHostDiskGb"] == 4
+    disk_check_t2 = next(c for c in d_t2["checks"] if c["id"] == "disk_space")
+    assert disk_check_t2["status"] == "pass"
+
+    # Apple Silicon M4 Max demo target
+    r_as = client.get("/api/device/preflight", params={"ecid": "0x000F9210A47B1104"})
+    assert r_as.status_code == 200
+    d_as = r_as.json()
+    assert d_as["requiredHostDiskGb"] == 35
+    disk_check_as = next(c for c in d_as["checks"] if c["id"] == "disk_space")
+    assert disk_check_as["status"] == "fail"
+    # Structured USB-PD fields + usbPdInfo remains a string
+    assert isinstance(d_as["usbPdInfo"], str)
+    assert d_as["usbPdVoltage"] == 20.0
+    assert d_as["usbPdCurrent"] == 3.25
+    assert d_as["usbPdWatts"] == 65.0
+    assert d_as["usbLocationId"]
+
+
+def test_sleep_assertion_and_active_restore_usb_poll_freeze(server_mod, client):
+    # Sleep assertion reference counting & /api/health reporting
+    assert client.get("/api/health").json()["sleepAssertionActive"] is False
+    tok1 = server_mod._acquire_sleep_assertion("test_restore")
+    tok2 = server_mod._acquire_sleep_assertion("test_download")
+    assert client.get("/api/health").json()["sleepAssertionActive"] is True
+    server_mod._release_sleep_assertion(tok1)
+    assert client.get("/api/health").json()["sleepAssertionActive"] is True
+    server_mod._release_sleep_assertion(tok2)
+    assert client.get("/api/health").json()["sleepAssertionActive"] is False
+
+    # Active-restore USB polling freeze preserves sticky target with transitioning=True
+    server_mod.state["demo_mode"] = False
+    server_mod.state["devices"] = [
+        {
+            "ecid": "0x000F9210A47B1104",
+            "productType": "MacBookAir10,1",
+            "modelName": 'MacBook Air 13" (M1, 2020)',
+            "chipId": "0x8103",
+            "boardId": "0x26",
+            "mode": "DFU",
+        }
+    ]
+    server_mod.state["active_job"] = {
+        "jobId": "restore-sticky",
+        "ecid": "0x000F9210A47B1104",
+        "mode": "restore",
+        "status": "running",
+        "stage": "RestoreOS Handoff",
+        "transitionState": "RestoreOS (2s USB Debounce)",
+        "progressPercent": 36,
+        "logs": [],
+    }
+    polled = asyncio.run(server_mod.poll_native_devices(server_mod.device_db))
+    assert len(polled) == 1
+    assert polled[0]["ecid"] == "0x000F9210A47B1104"
+    assert polled[0]["transitioning"] is True
+    assert polled[0]["transitionState"] == "RestoreOS (2s USB Debounce)"

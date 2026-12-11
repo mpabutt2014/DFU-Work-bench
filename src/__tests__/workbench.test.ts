@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  APPLE_CHECKPOINT_CATALOG,
   DFU_PORT_SPECS,
   buildFallbackWorkflowProfile,
   compareSemver,
   createPreviewData,
+  decodeCheckpointLocally,
   decodeDfuErrorLocally,
   getUsbPidLabel,
   inferFirmwareKind,
@@ -146,14 +148,28 @@ describe('buildFallbackWorkflowProfile (Intel T2 vs Apple Silicon vs iOS)', () =
     expect(profile.blockedCommandReasons.uart1v2Serial).toBeTruthy();
     expect(profile.blockedCommandReasons.idevicesyslog).toBeTruthy();
     expect(profile.stages).toHaveLength(6);
+    expect(profile.stages.map((s) => s.id)).toEqual([
+      'dfu_tss',
+      'recovery_iboot',
+      'nand_sep_macefi',
+      'bridgeos_asr',
+      'se_macefi_fw',
+      'seal_ready',
+    ]);
     expect(profile.stages.map((s) => s.key)).toEqual([
       'securerom',
-      'ibss',
       'ibec',
       'sep',
       'filesystem',
+      'ibss',
       'seal',
     ]);
+    expect(profile.requiredHostDiskGb).toBe(4);
+    expect(profile.tssRequestCount).toBe(2);
+    expect(profile.supportsAttestation).toBe(false);
+    expect(profile.estimatedReviveLabel).toBeTruthy();
+    expect(profile.estimatedRestoreLabel).toBeTruthy();
+    expect(profile.payloadSummary?.toLowerCase()).toContain('bridgeos');
   });
 
   it('configures Apple Silicon to require universal_mac, block Recovery/syslog, and gate VDM/UART on host architecture', () => {
@@ -182,6 +198,31 @@ describe('buildFallbackWorkflowProfile (Intel T2 vs Apple Silicon vs iOS)', () =
     expect(onAppleSiliconHost.blockedCommandReasons.idevicesyslog).toBeTruthy();
     expect(onAppleSiliconHost.blockedCommandReasons.enterDfuVdm).toBeUndefined();
     expect(onAppleSiliconHost.blockedCommandReasons.uart1v2Serial).toBeUndefined();
+    expect(onAppleSiliconHost.stages).toHaveLength(7);
+    expect(onAppleSiliconHost.stages.map((s) => s.id)).toEqual([
+      'dfu_dual_tss',
+      'mboot_ibec_chain',
+      'nand_sep_coproc',
+      'macos_apfs_asr',
+      'cryptex_localpolicy',
+      'recoveryos_attest',
+      'seal_setup',
+    ]);
+    expect(onAppleSiliconHost.stages.map((s) => s.key)).toEqual([
+      'securerom',
+      'ibec',
+      'sep',
+      'filesystem',
+      'cryptex',
+      'recoveryos',
+      'seal',
+    ]);
+    expect(onAppleSiliconHost.requiredHostDiskGb).toBe(35);
+    expect(onAppleSiliconHost.tssRequestCount).toBe(6);
+    expect(onAppleSiliconHost.supportsAttestation).toBe(true);
+    expect(onAppleSiliconHost.estimatedReviveLabel).toBeTruthy();
+    expect(onAppleSiliconHost.estimatedRestoreLabel).toBeTruthy();
+    expect(onAppleSiliconHost.payloadSummary?.toLowerCase()).toContain('universalmac');
 
     const onIntelHost = buildFallbackWorkflowProfile(asDevice, false);
     expect(onIntelHost.profileId).toBe('apple_silicon');
@@ -203,12 +244,18 @@ describe('buildFallbackWorkflowProfile (Intel T2 vs Apple Silicon vs iOS)', () =
     const preview = createPreviewData(1_700_000_000_000);
     expect(preview.devices).toHaveLength(2);
     expect(preview.devices[0].productType).toBe('Mac16,5');
+    expect(preview.devices[0].boardConfig).toBe('j616cap');
+    expect(preview.devices[0].boardModelLabel).toBeTruthy();
     expect(preview.devices[0].workflowProfile?.profileId).toBe('apple_silicon');
     expect(preview.devices[0].workflowProfile?.requiredFirmwareKind).toBe('universal_mac');
+    expect(preview.devices[0].workflowProfile?.stages).toHaveLength(7);
 
     expect(preview.devices[1].productType).toBe('iBridge2,14');
+    expect(preview.devices[1].boardConfig).toBe('j140aap');
+    expect(preview.devices[1].boardModelLabel).toBeTruthy();
     expect(preview.devices[1].workflowProfile?.profileId).toBe('intel_t2');
     expect(preview.devices[1].workflowProfile?.requiredFirmwareKind).toBe('ibridge');
+    expect(preview.devices[1].workflowProfile?.stages).toHaveLength(6);
   });
 });
 
@@ -290,6 +337,31 @@ describe('compareSemver', () => {
     expect(compareSemver('2.1.0', '2.1.0-rc.1')).toBeGreaterThan(0);
     expect(compareSemver('2.1.0-alpha.1', '2.1.0-beta.1')).toBeLessThan(0);
     expect(compareSemver('v2.8.0', '2.8.0')).toBe(0);
+  });
+});
+
+describe('decodeCheckpointLocally (AMPDevicesAgent checkpoints)', () => {
+  it('decodes key Apple restore checkpoints case-insensitively and returns hardware mapping', () => {
+    expect(APPLE_CHECKPOINT_CATALOG.length).toBeGreaterThanOrEqual(10);
+
+    const nand = decodeCheckpointLocally('0x60e');
+    expect(nand).not.toBeNull();
+    expect(nand?.id).toBe('0x60E');
+    expect(nand?.hardwareComponent.toLowerCase()).toContain('nand');
+
+    const fs = decodeCheckpointLocally('checkpoint 0x666 failed during ASR');
+    expect(fs).not.toBeNull();
+    expect(fs?.id).toBe('0x666');
+
+    const ibss = decodeCheckpointLocally('0x1318');
+    expect(ibss).not.toBeNull();
+    expect(ibss?.id).toBe('0x1318');
+
+    const cryptex = decodeCheckpointLocally('0x6A6');
+    expect(cryptex).not.toBeNull();
+    expect(cryptex?.id).toBe('0x6A6');
+
+    expect(decodeCheckpointLocally('no checkpoint here')).toBeNull();
   });
 });
 

@@ -4,10 +4,16 @@ import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
+  Cpu,
   Download,
+  FileText,
+  Lock,
   Menu,
   RefreshCw,
+  Search,
   Square,
+  Upload,
+  Usb,
   X,
 } from './components/Icons';
 import type {
@@ -22,6 +28,7 @@ import type {
   InfoPullProbeKey,
   InfoPullStageResult,
   IpswStatusResponse,
+  PanicAnalysisReport,
   PermissionDiagnosticReport,
   RestoreJobState,
   SavedSerialLogFile,
@@ -49,6 +56,8 @@ import { DfuPortGuideView } from './components/DfuPortGuideView';
 import { EraseConfirmModal } from './components/EraseConfirmModal';
 import { APP_VERSION, AppUpdateModal } from './components/AppUpdateModal';
 import { PermissionGateModal } from './components/PermissionGateModal';
+import { CommandPalette } from './components/CommandPalette';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { AppGlassLogo, GlassWorkbenchIcon, type GlassIconName } from './components/GlassIcons';
 
 const CONFIGURED_BRIDGE_URL = (import.meta.env.VITE_BRIDGE_URL as string | undefined)?.trim();
@@ -110,6 +119,49 @@ const VALID_PAGES: readonly WorkbenchPage[] = [
   'ecid-sessions',
   'dfu-guide',
 ];
+
+const NAV_EVENT_MAP: Record<string, WorkbenchPage> = {
+  usb: 'active-target',
+  info: 'info-puller',
+  dfu: 'dfu-restore',
+  ipsw: 'ipsw-manager',
+  serial: 'serial-console',
+  logbook: 'ecid-sessions',
+  guide: 'dfu-guide',
+  'active-target': 'active-target',
+  'info-puller': 'info-puller',
+  'dfu-restore': 'dfu-restore',
+  'ipsw-manager': 'ipsw-manager',
+  'serial-console': 'serial-console',
+  'ecid-sessions': 'ecid-sessions',
+  'dfu-guide': 'dfu-guide',
+};
+
+function invokeTauriCommand(cmd: string, args?: Record<string, unknown>): void {
+  try {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__?: {
+          invoke?: (command: string, payload?: Record<string, unknown>) => Promise<unknown>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    if (internals?.invoke) {
+      void internals.invoke(cmd, args).catch(() => {});
+    }
+  } catch {
+    // Non-Tauri browser runtime
+  }
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function parsePageFromHash(): WorkbenchPage {
   if (typeof window === 'undefined') return 'active-target';
@@ -199,6 +251,12 @@ export function App() {
   const [activePage, setActivePage] = useState<WorkbenchPage>(() => parsePageFromHash());
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [abortConfirmOpen, setAbortConfirmOpen] = useState(false);
+  const [preflightNonce, setPreflightNonce] = useState(0);
+  const [dragOverlayActive, setDragOverlayActive] = useState(false);
+  const [dragFileHint, setDragFileHint] = useState<'ipsw' | 'panic' | 'mixed'>('mixed');
+  const dragDepthRef = useRef(0);
 
   // Sync URL hash <-> activePage
   useEffect(() => {
@@ -377,6 +435,97 @@ export function App() {
   const effectiveFirmwareAuto = firmwareAuto ?? ipswStatus?.firmwareAuto ?? null;
   const isJobRunning = activeJob?.status === 'running';
   const isBgDownloading = effectiveFirmwareAuto?.phase === 'downloading';
+  const hostSleepLockActive = Boolean(
+    health?.sleepAssertionActive || activeJob?.sleepAssertionActive
+  );
+
+  // Sticky Active-Restore Target Lock: keeps target visible & locked during DFU -> Recovery -> RestoreOS USB drops
+  const activeJobRef = useRef<RestoreJobState | null>(activeJob);
+  const stickyRestoreDeviceRef = useRef<ConnectedDevice | null>(null);
+
+  useEffect(() => {
+    activeJobRef.current = activeJob;
+    const isActiveRestore =
+      activeJob?.status === 'running' &&
+      (activeJob.mode === 'revive' || activeJob.mode === 'restore');
+    if (isActiveRestore) {
+      const target =
+        enrichedDevices.find((d) => d.ecid === activeJob.ecid) ??
+        activeDevice ??
+        stickyRestoreDeviceRef.current;
+      if (target) {
+        stickyRestoreDeviceRef.current = target;
+      }
+    } else {
+      stickyRestoreDeviceRef.current = null;
+    }
+  }, [activeJob, activeDevice, enrichedDevices]);
+
+  const mergeWithStickyRestoreDevice = useCallback((incoming: ConnectedDevice[]): ConnectedDevice[] => {
+    const job = activeJobRef.current;
+    const isActiveRestore =
+      job?.status === 'running' && (job.mode === 'revive' || job.mode === 'restore');
+    if (!isActiveRestore) {
+      stickyRestoreDeviceRef.current = null;
+      return incoming;
+    }
+    const locked = stickyRestoreDeviceRef.current;
+    if (!locked) return incoming;
+    const idx = incoming.findIndex((d) => d.ecid === locked.ecid);
+    if (idx >= 0) {
+      const mergedTarget: ConnectedDevice = {
+        ...incoming[idx],
+        transitioning: Boolean(job.transitionState),
+        transitionState: job.transitionState ?? incoming[idx].transitionState ?? null,
+      };
+      stickyRestoreDeviceRef.current = mergedTarget;
+      const next = [...incoming];
+      next[idx] = mergedTarget;
+      return next;
+    }
+    const preservedTarget: ConnectedDevice = {
+      ...locked,
+      transitioning: true,
+      transitionState:
+        job.transitionState ??
+        locked.transitionState ??
+        'DFU → Recovery → RestoreOS (Re-enumerating USB)',
+    };
+    return [preservedTarget, ...incoming];
+  }, []);
+
+  // Sync live status into macOS Tauri Menu Bar Tray
+  useEffect(() => {
+    if (!IS_DESKTOP_APP) return;
+    if (isJobRunning && activeJob) {
+      const opLabel = activeJob.mode === 'restore' ? 'Restore' : 'Revive';
+      invokeTauriCommand('update_tray_status', {
+        title: `${opLabel} ${activeJob.progressPercent}%`,
+        tooltip: `${activeDevice?.modelName ?? activeJob.ecid} · ${activeJob.stage} (${activeJob.progressPercent}%)`,
+      });
+    } else if (enrichedDevices.length > 0) {
+      const countLabel =
+        enrichedDevices.length === 1
+          ? `${activeDevice?.mode ?? 'USB'}`
+          : `${enrichedDevices.length} Targets`;
+      invokeTauriCommand('update_tray_status', {
+        title: countLabel,
+        tooltip: `AppleDFU Workbench · ${activeDevice?.modelName ?? 'Connected'} (${activeDevice?.ecid ?? ''})`,
+      });
+    } else {
+      invokeTauriCommand('update_tray_status', {
+        title: 'Idle',
+        tooltip: 'AppleDFU & Serial Workbench · Waiting for DFU target',
+      });
+    }
+  }, [
+    isJobRunning,
+    activeJob,
+    enrichedDevices.length,
+    activeDevice?.mode,
+    activeDevice?.modelName,
+    activeDevice?.ecid,
+  ]);
 
   useEffect(() => {
     if (isBgDownloading) {
@@ -540,7 +689,7 @@ export function App() {
     });
     if (!res || !res.ok) return;
     const data = (await res.json()) as { devices: ConnectedDevice[] };
-    const list = data.devices ?? [];
+    const list = mergeWithStickyRestoreDevice(data.devices ?? []);
     setDevices(list);
     if (list.length === 0) {
       setSelectedEcid(null);
@@ -549,7 +698,7 @@ export function App() {
         prev && list.some((d) => d.ecid === prev) ? prev : list[0].ecid
       );
     }
-  }, [previewMode, bridgeOnline, safeBridgeFetch]);
+  }, [previewMode, bridgeOnline, safeBridgeFetch, mergeWithStickyRestoreDevice]);
 
   const fetchDbRecords = useCallback(async () => {
     if (previewMode && !bridgeOnline) return;
@@ -1000,10 +1149,14 @@ export function App() {
         return;
       }
       if (msg.type === 'telemetry_snapshot' || msg.type === 'telemetry_update') {
-        const list = (msg.devices as ConnectedDevice[]) ?? [];
+        const list = mergeWithStickyRestoreDevice((msg.devices as ConnectedDevice[]) ?? []);
         setDevices(list);
         if (msg.firmwareAuto) {
           setFirmwareAuto(msg.firmwareAuto as FirmwareAutoState);
+        }
+        if (typeof msg.sleepAssertionActive === 'boolean') {
+          const sleepFlag = msg.sleepAssertionActive;
+          setHealth((prev) => (prev ? { ...prev, sleepAssertionActive: sleepFlag } : prev));
         }
         if (typeof msg.serialActive === 'boolean') setSerialActive(msg.serialActive);
         if ('serialPort' in msg) setSerialPort((msg.serialPort as string | null) ?? null);
@@ -1026,6 +1179,12 @@ export function App() {
       mode?: RestoreJobState['mode'];
       stage?: string;
       stageKey?: RestoreJobState['stageKey'];
+      checkpointId?: string | null;
+      checkpointName?: string | null;
+      checkpointHardware?: string | null;
+      transitionState?: string | null;
+      attestationLevel?: string | null;
+      sleepAssertionActive?: boolean;
       progressPercent?: number;
       toolUsed?: string;
       status: RestoreJobState['status'];
@@ -1062,6 +1221,42 @@ export function App() {
               : sameJob
                 ? (prev?.stageKey ?? null)
                 : null,
+          checkpointId:
+            batch.checkpointId !== undefined
+              ? batch.checkpointId
+              : sameJob
+                ? (prev?.checkpointId ?? null)
+                : null,
+          checkpointName:
+            batch.checkpointName !== undefined
+              ? batch.checkpointName
+              : sameJob
+                ? (prev?.checkpointName ?? null)
+                : null,
+          checkpointHardware:
+            batch.checkpointHardware !== undefined
+              ? batch.checkpointHardware
+              : sameJob
+                ? (prev?.checkpointHardware ?? null)
+                : null,
+          transitionState:
+            batch.transitionState !== undefined
+              ? batch.transitionState
+              : sameJob
+                ? (prev?.transitionState ?? null)
+                : null,
+          attestationLevel:
+            batch.attestationLevel !== undefined
+              ? batch.attestationLevel
+              : sameJob
+                ? (prev?.attestationLevel ?? null)
+                : null,
+          sleepAssertionActive:
+            batch.sleepAssertionActive !== undefined
+              ? batch.sleepAssertionActive
+              : sameJob
+                ? prev?.sleepAssertionActive
+                : undefined,
           progressPercent: safePct,
           toolUsed: batch.toolUsed ?? prev?.toolUsed ?? 'cfgutil',
           status: batch.status,
@@ -1123,6 +1318,15 @@ export function App() {
           mode: (rawJob.mode as RestoreJobState['mode']) ?? 'revive',
           stage: String(rawJob.stage ?? 'Running'),
           stageKey: (rawJob.stageKey as RestoreJobState['stageKey']) ?? null,
+          checkpointId: rawJob.checkpointId ?? null,
+          checkpointName: rawJob.checkpointName ?? null,
+          checkpointHardware: rawJob.checkpointHardware ?? null,
+          transitionState: rawJob.transitionState ?? null,
+          attestationLevel: rawJob.attestationLevel ?? null,
+          sleepAssertionActive:
+            typeof rawJob.sleepAssertionActive === 'boolean'
+              ? rawJob.sleepAssertionActive
+              : undefined,
           progressPercent: Number.isFinite(rawPct) ? Math.min(100, Math.max(0, Math.round(rawPct))) : 0,
           toolUsed: String(rawJob.toolUsed ?? 'cfgutil'),
           status: (rawJob.status as RestoreJobState['status']) ?? 'running',
@@ -1146,6 +1350,28 @@ export function App() {
           typeof msg.stageKey === 'string'
             ? (msg.stageKey as RestoreJobState['stageKey'])
             : undefined;
+        const checkpointId =
+          typeof msg.checkpointId === 'string' || msg.checkpointId === null
+            ? (msg.checkpointId as string | null)
+            : undefined;
+        const checkpointName =
+          typeof msg.checkpointName === 'string' || msg.checkpointName === null
+            ? (msg.checkpointName as string | null)
+            : undefined;
+        const checkpointHardware =
+          typeof msg.checkpointHardware === 'string' || msg.checkpointHardware === null
+            ? (msg.checkpointHardware as string | null)
+            : undefined;
+        const transitionState =
+          typeof msg.transitionState === 'string' || msg.transitionState === null
+            ? (msg.transitionState as string | null)
+            : undefined;
+        const attestationLevel =
+          typeof msg.attestationLevel === 'string' || msg.attestationLevel === null
+            ? (msg.attestationLevel as string | null)
+            : undefined;
+        const sleepAssertionActive =
+          typeof msg.sleepAssertionActive === 'boolean' ? msg.sleepAssertionActive : undefined;
         const startedAt = typeof msg.startedAt === 'string' ? msg.startedAt : undefined;
         const attemptLogFile =
           typeof msg.attemptLogFile === 'string' ? msg.attemptLogFile : undefined;
@@ -1160,6 +1386,12 @@ export function App() {
             mode: (msg.mode as RestoreJobState['mode']) ?? undefined,
             stage: msg.stage ? String(msg.stage) : undefined,
             stageKey,
+            checkpointId,
+            checkpointName,
+            checkpointHardware,
+            transitionState,
+            attestationLevel,
+            sleepAssertionActive,
             progressPercent: msg.progressPercent !== undefined ? Number(msg.progressPercent) : undefined,
             toolUsed: msg.toolUsed ? String(msg.toolUsed) : undefined,
             status,
@@ -1176,6 +1408,12 @@ export function App() {
           if (msg.mode) pendingJobUpdate.mode = msg.mode as RestoreJobState['mode'];
           if (msg.stage) pendingJobUpdate.stage = String(msg.stage);
           if (stageKey !== undefined) pendingJobUpdate.stageKey = stageKey;
+          if (checkpointId !== undefined) pendingJobUpdate.checkpointId = checkpointId;
+          if (checkpointName !== undefined) pendingJobUpdate.checkpointName = checkpointName;
+          if (checkpointHardware !== undefined) pendingJobUpdate.checkpointHardware = checkpointHardware;
+          if (transitionState !== undefined) pendingJobUpdate.transitionState = transitionState;
+          if (attestationLevel !== undefined) pendingJobUpdate.attestationLevel = attestationLevel;
+          if (sleepAssertionActive !== undefined) pendingJobUpdate.sleepAssertionActive = sleepAssertionActive;
           if (startedAt !== undefined) pendingJobUpdate.startedAt = startedAt;
           if (msg.progressPercent !== undefined) pendingJobUpdate.progressPercent = Number(msg.progressPercent);
           if (msg.toolUsed) pendingJobUpdate.toolUsed = String(msg.toolUsed);
@@ -1199,16 +1437,25 @@ export function App() {
           void fetchDbRecordsRef.current();
           void fetchDevicesRef.current();
           void fetchIpswStatusRef.current(undefined, false);
+          const targetEcidLabel = msg.ecid ? String(msg.ecid) : 'Target Mac';
           if (verdict === 'passed') {
             showToastRef.current(
               'success',
               `VERDICT: PASSED — ${String(msg.message ?? 'Operation succeeded.')}`
             );
+            invokeTauriCommand('send_native_notification', {
+              title: 'DFU Restore Passed',
+              body: `${targetEcidLabel} — ${String(msg.message ?? 'Operation completed cleanly.')}`,
+            });
           } else if (verdict === 'failed') {
             showToastRef.current(
               'error',
               `VERDICT: FAILED — ${failureReason || String(msg.message ?? 'Operation failed.')}`
             );
+            invokeTauriCommand('send_native_notification', {
+              title: 'DFU Restore Failed',
+              body: `${targetEcidLabel} — ${failureReason || String(msg.message ?? 'Operation failed.')}`,
+            });
           }
         } else if (jobFlushTimer === null) {
           jobFlushTimer = window.setTimeout(flushPendingJobUpdate, 100);
@@ -1992,51 +2239,138 @@ export function App() {
       const targetEcid = activeDevice.ecid;
       const chipLabel = activeDevice.chipFamily ?? activeDevice.chipId;
       const startedAt = new Date().toISOString();
+      const isT2Target =
+        activeDevice.workflowProfile?.profileId === 'intel_t2' ||
+        activeDevice.requiredFirmwareKind === 'ibridge';
       const steps: Array<{
         stage: string;
         stageKey: RestoreJobState['stageKey'];
         pct: number;
+        checkpointId: string;
+        checkpointName: string;
+        checkpointHardware: string;
+        transitionState: string | null;
+        attestationLevel?: string | null;
         line: string;
-      }> = [
-        {
-          stage: 'Sending iBSS',
-          stageKey: 'ibss',
-          pct: 22,
-          line: `[device-uart] [iBSS] Uploaded signed iBSS stage 1 to SecureROM (100%) — DRAM calibrated`,
-        },
-        {
-          stage: 'Sending iBEC',
-          stageKey: 'ibec',
-          pct: 46,
-          line: `[device-uart] [iBEC] Verified Apple TSS APTicket & booted signed iBEC into RestoreOS (100%)`,
-        },
-        {
-          stage: 'Flashing SEP',
-          stageKey: 'sep',
-          pct: 70,
-          line: `[device-uart] [SEP] Flashed SEPOS enclave, LLB, and SPI NOR for ${chipLabel} (100%)`,
-        },
-        {
-          stage: 'Restoring Filesystem',
-          stageKey: 'filesystem',
-          pct: 92,
-          line: `[device-uart] [APFS] Restoring filesystem system volume (${label}) & verifying APFS seal (94%)`,
-        },
-      ];
+      }> = isT2Target
+        ? [
+            {
+              stage: 'Recovery iBoot & Ramdisk',
+              stageKey: 'ibec',
+              pct: 24,
+              checkpointId: '0x131A',
+              checkpointName: 'SEND_IBEC',
+              checkpointHardware: 'T2 USB / DRAM',
+              transitionState: 'DFU (0x1227) → Recovery (0x1281)',
+              line: `[AMPDevicesAgent] [0x131A] Uploaded signed iBEC & RestoreRamDisk to T2 SecureROM`,
+            },
+            {
+              stage: 'NAND, SEP & MacEFI Prep',
+              stageKey: 'sep',
+              pct: 48,
+              checkpointId: '0x60E',
+              checkpointName: 'UPDATE_NAND_FIRMWARE',
+              checkpointHardware: 'NAND / NVMe / PMU',
+              transitionState: 'Recovery (0x1281) → RestoreOS',
+              line: `[AMPDevicesAgent] [0x60E] Verified T2 NVMe NAND namespace & SEPOS enclave (${chipLabel})`,
+            },
+            {
+              stage: 'bridgeOS System Volume',
+              stageKey: 'filesystem',
+              pct: 72,
+              checkpointId: '0x666',
+              checkpointName: 'FLASH_FILESYSTEM',
+              checkpointHardware: 'NAND / APFS',
+              transitionState: null,
+              line: `[AMPDevicesAgent] [0x666] Streaming bridgeOS APFS image (${label}) to T2 system volume (100%)`,
+            },
+            {
+              stage: 'Secure Enclave & MacEFI FW',
+              stageKey: 'ibss',
+              pct: 88,
+              checkpointId: '0x603',
+              checkpointName: 'FLASH_SE_FIRMWARE',
+              checkpointHardware: 'SEP / MacEFI SPI',
+              transitionState: null,
+              line: `[AMPDevicesAgent] [0x603] Flashed Secure Enclave & x86 MacEFI SPI NOR firmware`,
+            },
+          ]
+        : [
+            {
+              stage: 'mBoot & iBEC Chain',
+              stageKey: 'ibec',
+              pct: 20,
+              checkpointId: '0x131A',
+              checkpointName: 'SEND_IBEC',
+              checkpointHardware: 'SoC / LPDDR5 / USB-PD',
+              transitionState: 'DFU (0x1227) → Recovery (0x1281)',
+              line: `[AMPDevicesAgent] [0x131A] Booted signed iBEC + RestoreRamDisk for ${chipLabel}`,
+            },
+            {
+              stage: 'NAND, SEP & Coprocessors',
+              stageKey: 'sep',
+              pct: 40,
+              checkpointId: '0x60E',
+              checkpointName: 'UPDATE_NAND_FIRMWARE',
+              checkpointHardware: 'NAND / SEP / ANS2 / PMU',
+              transitionState: 'Recovery (0x1281) → RestoreOS',
+              line: `[AMPDevicesAgent] [0x60E] Flashed ANS2 NAND, SEPOS, DCP, and USB-C PD Ace controllers`,
+            },
+            {
+              stage: 'macOS APFS Volume (ASR)',
+              stageKey: 'filesystem',
+              pct: 64,
+              checkpointId: '0x666',
+              checkpointName: 'FLASH_FILESYSTEM',
+              checkpointHardware: 'NVMe NAND / APFS',
+              transitionState: null,
+              line: `[AMPDevicesAgent] [0x666] Restoring macOS APFS system volume (${label}) via ASR stream`,
+            },
+            {
+              stage: 'Cryptex & LocalPolicy',
+              stageKey: 'cryptex',
+              pct: 80,
+              checkpointId: '0x6A6',
+              checkpointName: 'INSTALL_CRYPTEX',
+              checkpointHardware: 'APFS / SEP LocalPolicy',
+              transitionState: null,
+              line: `[AMPDevicesAgent] [0x6A6] Personalized Cryptex OS/App images & signed LocalPolicy`,
+            },
+            {
+              stage: 'RecoveryOS & Attestation',
+              stageKey: 'recoveryos',
+              pct: 92,
+              checkpointId: '0x6A5',
+              checkpointName: 'SEAL_RECOVERYOS',
+              checkpointHardware: 'Paired RecoveryOS / BootPolicy',
+              transitionState: null,
+              attestationLevel: 'Level 6 DFU Attestation Verified',
+              line: `[AMPDevicesAgent] [0x6A5] Sealed Paired RecoveryOS & verified Level 6 DFU Attestation`,
+            },
+          ];
 
       setEraseModalOpen(false);
       setActiveJob({
         jobId,
         ecid: targetEcid,
         mode,
-        stage: 'Loading IPSW',
-        stageKey: 'ibss',
+        stage: isT2Target ? 'DFU Handshake & TSS' : 'DFU & Dual-TSS Signing',
+        stageKey: 'securerom',
+        checkpointId: '0x1318',
+        checkpointName: 'SEND_IBSS',
+        checkpointHardware: isT2Target ? 'T2 SecureROM / USB-C' : 'SoC SecureROM / USB-C',
+        transitionState: 'USB Bus Locked · DFU Handshake',
+        attestationLevel: null,
+        sleepAssertionActive: true,
         progressPercent: 10,
         toolUsed: 'cfgutil -v (Preview)',
         status: 'running',
         verdict: null,
         attemptLogFile: logFile,
-        logs: [`[${startedAt}] [cfgutil] Auto-matched & loaded ./ipsw_cache/${previewIpsw}`],
+        logs: [
+          `[${startedAt}] [caffeinate] Acquired macOS PreventUserIdleSystemSleep assertion`,
+          `[${startedAt}] [cfgutil] Auto-matched & loaded ./ipsw_cache/${previewIpsw}`,
+        ],
         startedAt,
         updatedAt: startedAt,
       });
@@ -2049,12 +2383,18 @@ export function App() {
               ...prev,
               stage: step.stage,
               stageKey: step.stageKey,
+              checkpointId: step.checkpointId,
+              checkpointName: step.checkpointName,
+              checkpointHardware: step.checkpointHardware,
+              transitionState: step.transitionState,
+              attestationLevel: step.attestationLevel ?? prev.attestationLevel ?? null,
+              sleepAssertionActive: true,
               progressPercent: step.pct,
               logs: [...prev.logs, `[${new Date().toISOString()}] ${step.line}`],
               updatedAt: new Date().toISOString(),
             };
           });
-        }, (idx + 1) * 700);
+        }, (idx + 1) * 750);
         previewRestoreTimersRef.current.push(tid);
       });
 
@@ -2063,24 +2403,38 @@ export function App() {
           if (!prev || prev.jobId !== jobId || prev.status === 'failed') return prev;
           return {
             ...prev,
-            stage: 'Complete',
+            stage: isT2Target ? 'bridgeOS Sealed & Ready' : 'Sealed & Setup Assistant',
             stageKey: 'seal',
+            checkpointId: '0x699',
+            checkpointName: 'FINALIZE_SEAL',
+            checkpointHardware: 'BootROM / APFS Seal',
+            transitionState: null,
+            attestationLevel: isT2Target ? null : 'Level 6 DFU Attestation Verified',
+            sleepAssertionActive: false,
             progressPercent: 100,
             status: 'completed',
             verdict: 'passed',
             logs: [
               ...prev.logs,
-              `[${new Date().toISOString()}] [APFS] Verified APFS seal and BootROM secure boot chain (0 errors)`,
+              `[${new Date().toISOString()}] [0x699] Verified APFS seal and BootROM secure boot chain (0 errors)`,
               `[${new Date().toISOString()}] VERDICT: PASSED — ${label} completed cleanly.`,
             ],
             updatedAt: new Date().toISOString(),
           };
         });
         setDevices((prev) =>
-          prev.map((d) => (d.ecid === targetEcid ? { ...d, mode: 'Normal' } : d))
+          prev.map((d) =>
+            d.ecid === targetEcid
+              ? { ...d, mode: 'Normal', transitioning: false, transitionState: null }
+              : d
+          )
         );
         showToast('success', `${label} completed cleanly (Lab Preview).`);
-      }, (steps.length + 1) * 700);
+        invokeTauriCommand('send_native_notification', {
+          title: 'DFU Restore Passed (Preview)',
+          body: `${activeDevice.modelName} (${targetEcid}) — ${label} completed cleanly.`,
+        });
+      }, (steps.length + 1) * 750);
       previewRestoreTimersRef.current.push(doneTid);
       return;
     }
@@ -2717,6 +3071,298 @@ export function App() {
   const showSetupOverlay = !bridgeOnline && !overlayDismissed && !previewMode;
   const authToken = getAuthToken();
 
+  const handleOpenServiceReport = useCallback(
+    async (ecid: string) => {
+      if (!ecid) return;
+      if (previewMode && !bridgeOnline) {
+        const dev =
+          enrichedDevices.find((d) => d.ecid === ecid) ??
+          activeDevice;
+        const rec = dbRecords.find((r) => r.ecid === ecid);
+        const title = escapeHtml(dev?.modelName ?? rec?.modelName ?? 'Apple Mac Target');
+        const safeEcid = escapeHtml(ecid);
+        const safeSerial = escapeHtml(dev?.serialNumber ?? rec?.serialNumber ?? 'Unavailable');
+        const safeChip = escapeHtml(dev?.chipFamily ?? dev?.chipId ?? rec?.chipId ?? 'Unknown');
+        const safeBoard = escapeHtml(dev?.boardConfig ?? dev?.boardId ?? 'Unknown');
+        const safeNotes = escapeHtml(dev?.repairNotes ?? rec?.repairNotes ?? 'No technician notes recorded.');
+        const html = `<!doctype html><html><head><meta charset="utf-8"><title>Bench Service Report — ${safeEcid}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:780px;margin:32px auto;padding:0 20px;color:#0f172a}h1{font-size:20px;margin:0 0 4px}p.sub{color:#475569;font-size:12px;margin:0 0 20px}table{width:100%;border-collapse:collapse;margin-bottom:20px;font-size:13px}td{padding:8px 10px;border-bottom:1px solid #e2e8f0}td.k{font-weight:600;color:#334155;width:190px}pre{background:#f8fafc;border:1px solid #e2e8f0;padding:12px;border-radius:6px;white-space:pre-wrap;font-size:12px}@media print{button{display:none}}</style></head><body><button onclick="window.print()" style="float:right;padding:6px 12px;border-radius:6px;border:1px solid #cbd5e1;background:#fff;cursor:pointer">Print / Save PDF</button><h1>AppleDFU Workbench — Service Report (Lab Preview)</h1><p class="sub">Generated ${escapeHtml(new Date().toLocaleString())}</p><table><tr><td class="k">Model</td><td>${title}</td></tr><tr><td class="k">ECID</td><td><code>${safeEcid}</code></td></tr><tr><td class="k">Serial Number</td><td><code>${safeSerial}</code></td></tr><tr><td class="k">Silicon / Chip</td><td>${safeChip}</td></tr><tr><td class="k">Board Config</td><td><code>${safeBoard}</code></td></tr><tr><td class="k">Last Restore Verdict</td><td>${escapeHtml(activeJob?.verdict ?? rec?.lastSessionStatus ?? 'Preview Ready')}</td></tr></table><h3>Technician Notes</h3><pre>${safeNotes}</pre></body></html>`;
+        const win = window.open('', '_blank', 'noopener,noreferrer');
+        if (win) {
+          win.document.open();
+          win.document.write(html);
+          win.document.close();
+        } else {
+          showToast('error', 'Pop-up blocked — allow new windows to print the Service Report.');
+        }
+        return;
+      }
+
+      const res = await safeBridgeFetch(
+        `/api/devices/${encodeURIComponent(ecid)}/service-report`,
+        undefined,
+        { actionLabel: 'Service report' }
+      );
+      if (!res || !res.ok) {
+        showToast('error', `Unable to generate service report for ${ecid}.`);
+        return;
+      }
+      const html = await res.text();
+      const win = window.open('', '_blank', 'noopener,noreferrer');
+      if (win) {
+        win.document.open();
+        win.document.write(html);
+        win.document.close();
+      } else {
+        showToast('error', 'Pop-up blocked — allow new windows to print the Service Report.');
+      }
+    },
+    [previewMode, bridgeOnline, enrichedDevices, activeDevice, dbRecords, activeJob?.verdict, safeBridgeFetch, showToast]
+  );
+
+  const handleAnalyzeDroppedPanic = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        setActivePage('info-puller');
+        if (previewMode && !bridgeOnline) {
+          const decoded = decodeDfuErrorLocally(text);
+          if (decoded) {
+            showToast(
+              'info',
+              `${file.name}: Matched ${decoded.code} (${decoded.title}) — ${decoded.rootCause}`
+            );
+          } else {
+            showToast(
+              'info',
+              `Loaded ${file.name} in Lab Preview — connect local macOS bridge for full kernel panic signature analysis.`
+            );
+          }
+          return;
+        }
+        const res = await safeBridgeFetch(
+          '/api/diagnostics/panic-analyze',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text }),
+          },
+          { actionLabel: 'Panic log analysis' }
+        );
+        if (!res || !res.ok) {
+          showToast('error', `Failed to analyze panic log ${file.name}.`);
+          return;
+        }
+        const report = (await res.json()) as PanicAnalysisReport;
+        if (report.matched && report.findings.length > 0) {
+          const top = report.findings[0];
+          showToast(
+            top.severity === 'critical' || top.severity === 'high' ? 'error' : 'info',
+            `Panic Analyzer (${file.name}): [${top.subsystem}] ${top.title} — ${top.likelyCause}`
+          );
+        } else {
+          showToast(
+            'info',
+            report.summary || `Analyzed ${file.name} — no known Apple hardware panic signature matched.`
+          );
+        }
+      } catch {
+        showToast('error', `Could not read dropped file ${file.name}.`);
+      }
+    },
+    [previewMode, bridgeOnline, safeBridgeFetch, showToast]
+  );
+
+  // Global macOS Keyboard Shortcuts (⌘K, ⌘1-7, ⌘R, ⌘.) + Tauri Native Menu Events
+  const fetchDevicesActionRef = useRef(fetchDevices);
+  useEffect(() => {
+    fetchDevicesActionRef.current = fetchDevices;
+  }, [fetchDevices]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const key = e.key.toLowerCase();
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+
+      // ⌘K — Always toggle Spotlight Command Palette
+      if (key === 'k' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+        return;
+      }
+
+      // ⌘. — Always open Abort Confirm Dialog when a restore job is running
+      if (e.key === '.' && !e.shiftKey && !e.altKey) {
+        if (activeJobRef.current?.status === 'running') {
+          e.preventDefault();
+          setAbortConfirmOpen(true);
+        }
+        return;
+      }
+
+      if (isEditable) return;
+
+      // ⌘1 .. ⌘7 — Switch Workbench tabs
+      if (!e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '7') {
+        const idx = Number(e.key) - 1;
+        if (VALID_PAGES[idx]) {
+          e.preventDefault();
+          setActivePage(VALID_PAGES[idx]);
+        }
+        return;
+      }
+
+      // ⌘R — Rescan USB targets (guarded during active restore)
+      if (key === 'r' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        if (activeJobRef.current?.status === 'running') {
+          showToastRef.current(
+            'info',
+            'USB Bus Locked — polling paused while active DFU restore is running.'
+          );
+        } else {
+          void fetchDevicesActionRef.current();
+          showToastRef.current('info', 'Rescanning Apple USB DFU targets...');
+        }
+      }
+    };
+
+    const onMenuPalette = () => setCommandPaletteOpen((open) => !open);
+    const onMenuRefresh = () => {
+      if (activeJobRef.current?.status === 'running') {
+        showToastRef.current(
+          'info',
+          'USB Bus Locked — polling paused while active DFU restore is running.'
+        );
+      } else {
+        void fetchDevicesActionRef.current();
+        showToastRef.current('info', 'Rescanning Apple USB DFU targets...');
+      }
+    };
+    const onMenuAbort = () => {
+      if (activeJobRef.current?.status === 'running') {
+        setAbortConfirmOpen(true);
+      }
+    };
+    const onMenuNavigate = (ev: Event) => {
+      const detail = String((ev as CustomEvent<string>).detail ?? '').trim();
+      const mapped = NAV_EVENT_MAP[detail];
+      if (mapped) {
+        setActivePage(mapped);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('appledfu:command-palette', onMenuPalette);
+    window.addEventListener('appledfu:refresh-usb', onMenuRefresh);
+    window.addEventListener('appledfu:abort-job', onMenuAbort);
+    window.addEventListener('appledfu:navigate', onMenuNavigate);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('appledfu:command-palette', onMenuPalette);
+      window.removeEventListener('appledfu:refresh-usb', onMenuRefresh);
+      window.removeEventListener('appledfu:abort-job', onMenuAbort);
+      window.removeEventListener('appledfu:navigate', onMenuNavigate);
+    };
+  }, []);
+
+  // Global Drag-and-Drop for .ipsw archives and .ips / .panic / .log kernel panic files
+  const handleUploadIpswRef = useRef(handleUploadIpsw);
+  useEffect(() => {
+    handleUploadIpswRef.current = handleUploadIpsw;
+  });
+
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types ?? []).includes('Files');
+
+    const detectHint = (e: DragEvent): 'ipsw' | 'panic' | 'mixed' => {
+      const items = Array.from(e.dataTransfer?.items ?? []);
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      const names = files.map((f) => f.name.toLowerCase());
+      if (names.length > 0) {
+        const hasIpsw = names.some((n) => n.endsWith('.ipsw'));
+        const hasPanic = names.some((n) => /\.(ips|panic|log|txt)$/.test(n));
+        if (hasIpsw && !hasPanic) return 'ipsw';
+        if (hasPanic && !hasIpsw) return 'panic';
+      } else if (items.length > 0) {
+        return 'mixed';
+      }
+      return 'mixed';
+    };
+
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDragFileHint(detectHint(e));
+      setDragOverlayActive(true);
+    };
+
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    };
+
+    const onDragLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setDragOverlayActive(false);
+      }
+    };
+
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setDragOverlayActive(false);
+      const droppedFiles = Array.from(e.dataTransfer?.files ?? []);
+      if (droppedFiles.length === 0) return;
+
+      let handledAny = false;
+      for (const file of droppedFiles) {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith('.ipsw')) {
+          handledAny = true;
+          setActivePage('ipsw-manager');
+          void handleUploadIpswRef.current(file);
+        } else if (/\.(ips|panic|log|txt)$/.test(lower)) {
+          handledAny = true;
+          void handleAnalyzeDroppedPanic(file);
+        }
+      }
+      if (!handledAny) {
+        showToastRef.current(
+          'info',
+          'Drop a .ipsw firmware archive to import, or a .ips / .panic / .log file to run the Panic Analyzer.'
+        );
+      }
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [handleAnalyzeDroppedPanic]);
+
   const showActiveJobBanner = isJobRunning && activePage !== 'dfu-restore';
   const showDownloadBanner = !showActiveJobBanner && isBgDownloading && activePage !== 'ipsw-manager';
 
@@ -3098,7 +3744,28 @@ export function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            {hostSleepLockActive && (
+              <span
+                title="macOS caffeinate sleep assertion active — host idle sleep prevented during DFU restore"
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/12 px-2.5 py-1 font-mono text-[11px] font-medium text-emerald-300"
+              >
+                <Lock className="h-3 w-3 text-emerald-400" />
+                <span>Sleep Lock</span>
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              title="Open Command Palette, DFU Error & Checkpoint Decoder (⌘K)"
+              className="inline-flex items-center gap-2 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1 text-xs text-[var(--wb-text-secondary)] hover:border-white/25 hover:bg-white/[0.08] hover:text-slate-100 transition-colors"
+            >
+              <Search className="h-3.5 w-3.5 text-slate-400" />
+              <span className="hidden sm:inline">Search / Decode</span>
+              <kbd className="rounded border border-white/15 bg-black/35 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                ⌘K
+              </kbd>
+            </button>
             {previewMode && !bridgeOnline && (
               <button
                 type="button"
@@ -3115,12 +3782,80 @@ export function App() {
               </button>
             )}
             {bridgeOnline && health && (
-              <span className="hidden md:inline font-mono text-xs text-[var(--wb-text-muted)]">
+              <span className="hidden xl:inline font-mono text-xs text-[var(--wb-text-muted)]">
                 {health.platform} ({health.arch}) · {health.demoMode ? 'Simulated Bridge' : 'Native USB'}
               </span>
             )}
           </div>
         </header>
+
+        {/* Multi-Target Bench Strip (when 2+ Macs are connected simultaneously) */}
+        {enrichedDevices.length >= 2 && (
+          <div className="border-b border-white/10 bg-[#070b16]/85 backdrop-blur-md px-4 sm:px-6 py-2">
+            <div className="mx-auto max-w-6xl flex items-center gap-2 overflow-x-auto no-scrollbar">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-400 shrink-0 pr-1">
+                <Usb className="h-3.5 w-3.5 text-sky-400" />
+                <span>Bench ({enrichedDevices.length})</span>
+              </span>
+              {enrichedDevices.map((dev) => {
+                const isSelected = activeDevice?.ecid === dev.ecid;
+                const isT2 = dev.workflowProfile?.profileId === 'intel_t2';
+                const isDeviceRestoring = isJobRunning && activeJob?.ecid === dev.ecid;
+                const shortEcid =
+                  dev.ecid.length > 10
+                    ? `${dev.ecid.slice(0, 4)}…${dev.ecid.slice(-4)}`
+                    : dev.ecid;
+                const chipTag = isT2
+                  ? 'T2'
+                  : dev.chipFamily?.replace(/^Apple\s+/i, '') || 'Silicon';
+                return (
+                  <button
+                    key={dev.ecid}
+                    type="button"
+                    onClick={() => setSelectedEcid(dev.ecid)}
+                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs transition-all shrink-0 ${
+                      isSelected
+                        ? isT2
+                          ? 'border-amber-400/50 bg-amber-500/15 text-amber-100 shadow-[0_0_16px_rgba(245,158,11,0.16)]'
+                          : 'border-sky-400/50 bg-sky-500/15 text-sky-100 shadow-[0_0_16px_rgba(56,189,248,0.16)]'
+                        : 'border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/25 hover:bg-white/[0.07]'
+                    }`}
+                  >
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        isDeviceRestoring
+                          ? 'bg-emerald-400 animate-pulse'
+                          : isT2
+                            ? 'bg-amber-400'
+                            : 'bg-sky-400'
+                      }`}
+                    />
+                    <span className="font-semibold">{chipTag}</span>
+                    <span className="text-slate-500">·</span>
+                    <span
+                      className={`font-mono text-[11px] font-medium ${
+                        dev.mode === 'DFU'
+                          ? 'text-amber-300'
+                          : dev.mode === 'Recovery' || dev.transitioning
+                            ? 'text-sky-300'
+                            : 'text-emerald-300'
+                      }`}
+                    >
+                      {dev.transitioning ? 'Transitioning' : dev.mode}
+                    </span>
+                    <span className="text-slate-500">·</span>
+                    <span className="font-mono text-[11px] text-slate-400">{shortEcid}</span>
+                    {isDeviceRestoring && activeJob && (
+                      <span className="rounded-full bg-emerald-500/20 border border-emerald-400/35 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-emerald-300 tabular-nums">
+                        {activeJob.progressPercent}%
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Persistent Global Active-Job / Background-Download Mini-Banner */}
         {showActiveJobBanner && activeJob && (
@@ -3160,7 +3895,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void handleAbortJob()}
+                  onClick={() => setAbortConfirmOpen(true)}
                   className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/12 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20"
                 >
                   <Square className="h-2.5 w-2.5 fill-current" />
@@ -3315,6 +4050,8 @@ export function App() {
                 authToken={authToken}
                 previewMode={previewMode}
                 onNavigate={setActivePage}
+                preflightNonce={preflightNonce}
+                onOpenServiceReport={handleOpenServiceReport}
               />
             )}
 
@@ -3447,6 +4184,104 @@ export function App() {
           setPermModalOpen(false);
         }}
       />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        devices={enrichedDevices}
+        dbRecords={dbRecords}
+        activeDevice={activeDevice}
+        isJobRunning={isJobRunning}
+        onSelectDevice={(ecid) => {
+          setSelectedEcid(ecid);
+          setActivePage('dfu-restore');
+        }}
+        onNavigate={(page) => setActivePage(page)}
+        onRefreshUsb={() => {
+          if (isJobRunning) {
+            showToast('info', 'USB Bus Locked — polling paused while active DFU restore is running.');
+          } else {
+            void fetchDevices();
+            showToast('info', 'Rescanning Apple USB DFU targets...');
+          }
+        }}
+        onRunPreflight={() => {
+          setActivePage('dfu-restore');
+          setPreflightNonce((n) => n + 1);
+        }}
+        onOpenServiceReport={(ecid) => void handleOpenServiceReport(ecid)}
+        onOpenUpdates={() => setUpdateModalOpen(true)}
+        onOpenPermissions={
+          bridgeOnline
+            ? () => {
+                setPermBlocking(false);
+                setPermModalOpen(true);
+                void fetchPermissions(false);
+              }
+            : undefined
+        }
+        onRequestAbortJob={() => {
+          if (isJobRunning) {
+            setAbortConfirmOpen(true);
+          }
+        }}
+        onSelectPortSpec={(spec) => {
+          setActivePage('dfu-guide');
+          showToast(
+            'info',
+            `${spec.family}: DFU Port → ${spec.dfuPortLocation}${spec.warningNote ? ` (${spec.warningNote})` : ''}`
+          );
+        }}
+      />
+
+      <ConfirmDialog
+        open={abortConfirmOpen}
+        tone="danger"
+        title="Abort Active DFU Restore?"
+        description="Interrupting an active DFU Revive or Erase & Restore mid-stream can leave NAND, SEP, or bridgeOS firmware in an incomplete state and require a fresh DFU Erase & Restore. Are you sure you want to send SIGTERM to the restore process?"
+        confirmLabel="Abort Restore"
+        cancelLabel="Keep Running"
+        onCancel={() => setAbortConfirmOpen(false)}
+        onConfirm={async () => {
+          setAbortConfirmOpen(false);
+          await handleAbortJob();
+        }}
+      />
+
+      {/* Global Drag-and-Drop Overlay (.ipsw Firmware Import / .ips & .panic Analyzer) */}
+      {dragOverlayActive && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#050810]/85 backdrop-blur-xl p-6 pointer-events-none"
+          aria-live="assertive"
+        >
+          <div className="max-w-lg w-full rounded-2xl border-2 border-dashed border-sky-400/60 bg-white/[0.04] p-8 text-center shadow-[0_24px_80px_rgba(0,0,0,0.65)] space-y-4">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-sky-400/40 bg-sky-500/15 text-sky-300">
+              {dragFileHint === 'panic' ? (
+                <FileText className="h-7 w-7" />
+              ) : dragFileHint === 'ipsw' ? (
+                <Upload className="h-7 w-7" />
+              ) : (
+                <Cpu className="h-7 w-7" />
+              )}
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-semibold tracking-tight text-slate-100">
+                {dragFileHint === 'ipsw'
+                  ? 'Drop IPSW Archive to Import'
+                  : dragFileHint === 'panic'
+                    ? 'Drop macOS Kernel Panic Log to Analyze'
+                    : 'Drop .ipsw Firmware or .ips / .panic Log'}
+              </h2>
+              <p className="text-xs leading-relaxed text-slate-300">
+                <span className="font-mono text-sky-300">.ipsw</span> files import directly into{' '}
+                <span className="font-mono">./ipsw_cache</span> with SHA-1 verification.{' '}
+                <span className="font-mono text-amber-300">.ips / .panic / .log</span> files run through
+                the Apple Silicon &amp; Intel T2 Hardware Panic Analyzer.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

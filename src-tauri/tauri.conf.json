@@ -20,6 +20,9 @@
         "minHeight": 680,
         "resizable": true,
         "fullscreen": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "backgroundColor": "#050810",
         "create": false
       }
     ],
@@ -42,6 +45,7 @@
     "createUpdaterArtifacts": false,
     "resources": [
       "../backend/server.py",
+      "../backend/core/*.py",
       "../backend/requirements.txt",
       "../backend/bootstrap_runtime.sh",
       "../version.json"

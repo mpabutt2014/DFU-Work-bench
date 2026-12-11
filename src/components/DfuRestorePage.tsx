@@ -12,6 +12,7 @@ import {
   ClipboardList,
   Cpu,
   Download,
+  FileText,
   HardDrive,
   Lock,
   OctagonX,
@@ -29,6 +30,7 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  Usb,
   Wrench,
   X,
   XCircle,
@@ -88,6 +90,8 @@ interface DfuRestorePageProps {
   authToken?: string | null;
   previewMode?: boolean;
   onNavigate: (page: WorkbenchPage) => void;
+  preflightNonce?: number;
+  onOpenServiceReport?: (ecid: string) => void;
 }
 
 type MetronomeProfileId = 'apple_silicon' | 'intel_t2' | 'mac_desktop';
@@ -261,13 +265,45 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
   authToken,
   previewMode = false,
   onNavigate,
+  preflightNonce = 0,
+  onOpenServiceReport,
 }) => {
+  // Ignore background IPSW download jobs for flash pipeline & live console states
+  const restoreJob = useMemo(() => {
+    if (!activeJob) return null;
+    if (activeJob.mode === 'download') return null;
+    return activeJob;
+  }, [activeJob]);
+
+  const isJobRunning =
+    restoreJob !== null &&
+    restoreJob.status === 'running' &&
+    (restoreJob.mode === 'dfu' || restoreJob.mode === 'revive' || restoreJob.mode === 'restore');
+
+  // Sticky target lock: keep the active restore target pinned across DFU -> Recovery -> RestoreOS re-enumerations
+  const stickyTargetRef = useRef<ConnectedDevice | null>(null);
+  if (activeDevice) {
+    stickyTargetRef.current = activeDevice;
+  } else if (!isJobRunning) {
+    stickyTargetRef.current = null;
+  }
+  const displayDevice: ConnectedDevice | null =
+    activeDevice ??
+    (isJobRunning && stickyTargetRef.current
+      ? {
+          ...stickyTargetRef.current,
+          transitioning: true,
+          transitionState:
+            restoreJob?.transitionState ?? 'DFU → Recovery → RestoreOS',
+        }
+      : null);
+
   const hostIsAppleSilicon = health ? health.arch === 'arm64' : undefined;
   const workflow = useMemo(
     () =>
-      activeDevice?.workflowProfile ??
-      buildFallbackWorkflowProfile(activeDevice, hostIsAppleSilicon),
-    [activeDevice, hostIsAppleSilicon]
+      displayDevice?.workflowProfile ??
+      buildFallbackWorkflowProfile(displayDevice, hostIsAppleSilicon),
+    [displayDevice, hostIsAppleSilicon]
   );
 
   const isT2Profile = workflow.profileId === 'intel_t2';
@@ -469,33 +505,59 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
 
   const safeSelectorValue = selectedCompatibleEntry ? selectedCompatibleEntry.filename : '';
 
+  const isJobRunningRef = useRef(isJobRunning);
+  isJobRunningRef.current = isJobRunning;
+
   const fetchPreflight = useCallback(async () => {
+    // FIX FLAW #2: Never issue preflight / USB polling requests while a restore/revive job is active
+    if (isJobRunningRef.current) return;
     preflightAbortRef.current?.abort();
+    const requiredGb = workflow.requiredHostDiskGb ?? (isT2Profile ? 4 : 35);
     if (previewMode) {
       setPreflightError(null);
       setPreflightReport({
-        ready: Boolean(activeDevice),
-        ecid: activeDevice?.ecid ?? null,
-        usbSpeed: activeDevice ? 'USB 2.0 High-Speed (480 Mbps DFU)' : null,
+        ready: Boolean(displayDevice),
+        ecid: displayDevice?.ecid ?? null,
+        usbSpeed: displayDevice ? 'USB 2.0 High-Speed (480 Mbps DFU)' : null,
         hubDetected: false,
-        usbPdInfo: 'Direct USB-C Port · 5V / 0.5A DFU',
+        usbPdInfo: 'Direct Root USB-C Port · 20.0V / 0.15A (3.0W DFU)',
+        usbPdVoltage: 20.0,
+        usbPdCurrent: 0.15,
+        usbPdWatts: 3.0,
+        usbLocationId: displayDevice?.usbLocation ?? '0x02100000',
         freeDiskBytes: 84 * 1024 * 1024 * 1024,
         freeDiskGb: 84.0,
+        requiredDiskGb: requiredGb,
+        sleepAssertionAvailable: true,
+        manifestVerification: displayDevice
+          ? {
+              matched: compatibleFiles.length > 0,
+              chipIdMatched: true,
+              boardIdMatched: true,
+              variantMatched: true,
+              matchedVariant: isT2Profile ? 'macOS iBridgeOS Erase/Revive' : 'macOS UniversalMac Restore',
+              boardConfig: displayDevice.boardConfig ?? (isT2Profile ? 'j140aap' : 'j616cap'),
+              recoveryOsPresent: !isT2Profile,
+              detail: isT2Profile
+                ? `BuildManifest.plist verified CPID ${displayDevice.chipId} & BDID ${displayDevice.boardId} (${displayDevice.boardConfig ?? 'j140aap'})`
+                : `BuildManifest.plist verified CPID ${displayDevice.chipId}, BDID ${displayDevice.boardId} (${displayDevice.boardConfig ?? 'j616cap'}) + Paired RecoveryOS`,
+            }
+          : null,
         timestamp: new Date().toISOString(),
         checks: [
           {
             id: 'usb',
             label: 'USB Direct Topology',
-            status: activeDevice ? 'pass' : 'warn',
-            detail: activeDevice
-              ? `Direct connection detected (${activeDevice.mode} Mode)`
+            status: displayDevice ? 'pass' : 'warn',
+            detail: displayDevice
+              ? `Direct root port (${displayDevice.mode} Mode · 0 hub hops)`
               : 'Connect target Mac to verified DFU USB-C port',
           },
           {
             id: 'disk',
             label: 'Host Scratch Space',
             status: 'pass',
-            detail: '84.0 GB free on host volume (>= 30 GB recommended)',
+            detail: `84.0 GB free (>= ${requiredGb} GB required for ${isT2Profile ? 'iBridgeOS' : 'UniversalMac'})`,
           },
           {
             id: 'tools',
@@ -505,7 +567,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
           },
           {
             id: 'ipsw',
-            label: 'IPSW Architecture Match',
+            label: 'BuildManifest Match',
             status: compatibleFiles.length > 0 ? 'pass' : 'warn',
             detail:
               selectedCompatibleEntry?.filename ||
@@ -517,7 +579,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             id: 'tss',
             label: 'Apple TSS Reachability',
             status: 'pass',
-            detail: 'gs.apple.com personalization ready (Lab Preview)',
+            detail: `gs.apple.com ready (${workflow.tssRequestCount ?? (isT2Profile ? 2 : 6)} TSS calls)`,
           },
         ],
       });
@@ -530,10 +592,13 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
     setPreflightError(null);
     try {
       const qs = new URLSearchParams();
-      if (activeDevice?.ecid) qs.set('ecid', activeDevice.ecid);
+      if (displayDevice?.ecid) qs.set('ecid', displayDevice.ecid);
       if (safeSelectorValue) qs.set('ipsw', safeSelectorValue);
       const headers: Record<string, string> = {};
-      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+        headers['X-Workbench-Token'] = authToken;
+      }
       const res = await fetch(`${apiBaseUrl}/api/device/preflight?${qs.toString()}`, {
         headers,
         signal: controller.signal,
@@ -553,7 +618,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
       }
     }
   }, [
-    activeDevice,
+    displayDevice,
     apiBaseUrl,
     authToken,
     previewMode,
@@ -561,23 +626,19 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
     compatibleFiles.length,
     selectedCompatibleEntry?.filename,
     requiredKind,
+    workflow.requiredHostDiskGb,
+    workflow.tssRequestCount,
+    isT2Profile,
   ]);
 
   useEffect(() => {
+    if (isJobRunning) {
+      preflightAbortRef.current?.abort();
+      setPreflightLoading(false);
+      return;
+    }
     void fetchPreflight();
-  }, [fetchPreflight]);
-
-  // Ignore background IPSW download jobs for flash pipeline & live console states
-  const restoreJob = useMemo(() => {
-    if (!activeJob) return null;
-    if (activeJob.mode === 'download') return null;
-    return activeJob;
-  }, [activeJob]);
-
-  const isJobRunning =
-    restoreJob !== null &&
-    restoreJob.status === 'running' &&
-    (restoreJob.mode === 'dfu' || restoreJob.mode === 'revive' || restoreJob.mode === 'restore');
+  }, [fetchPreflight, isJobRunning, preflightNonce]);
 
   // Auto-scroll live restore console (container-local)
   const lastRestoreLogLine =
@@ -918,11 +979,64 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
   }, [activeDevice, isT2Profile, requiredKind, regs, workflow]);
 
   const handleCopyFullSpec = async () => {
-    if (!activeDevice) return;
+    if (!displayDevice) return;
     const text = telemetryRows
       .map((r) => `${r.label}: ${r.value}${r.secondary ? ` (${r.secondary})` : ''}`)
       .join('\n');
     await copyText('full-spec', text);
+  };
+
+  const [openingReport, setOpeningReport] = useState(false);
+
+  const handlePrintServiceReport = async () => {
+    const dev = displayDevice;
+    if (!dev || openingReport) return;
+    if (onOpenServiceReport) {
+      onOpenServiceReport(dev.ecid);
+      return;
+    }
+    setOpeningReport(true);
+    try {
+      let htmlContent = '';
+      if (!previewMode) {
+        const headers: Record<string, string> = {};
+        if (authToken) {
+          headers.Authorization = `Bearer ${authToken}`;
+          headers['X-Workbench-Token'] = authToken;
+        }
+        const res = await fetch(
+          `${apiBaseUrl}/api/devices/${encodeURIComponent(dev.ecid)}/service-report`,
+          { headers }
+        );
+        if (res.ok) {
+          htmlContent = await res.text();
+        }
+      }
+      if (!htmlContent) {
+        const esc = (s: string) =>
+          String(s ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+        htmlContent = `<!doctype html><html><head><meta charset="utf-8"/><title>AppleDFU Service Report - ${esc(dev.ecid)}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:32px;color:#0f172a;max-width:860px;margin:0 auto;}h1{font-size:20px;margin:0 0 8px;}.box{background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:14px;font-family:ui-monospace,monospace;font-size:12px;line-height:1.6;}</style></head><body><h1>AppleDFU Workbench — Service Bench Report</h1><div class="box"><div><strong>Model:</strong> ${esc(dev.modelName)} (${esc(dev.productType)})</div><div><strong>Board Config:</strong> ${esc(dev.boardConfig ?? '—')} (${esc(dev.boardModelLabel ?? dev.boardId)})</div><div><strong>ECID:</strong> ${esc(dev.ecid)}</div><div><strong>Serial:</strong> ${esc(dev.serialNumber || 'Uncached')}</div><div><strong>Chipset:</strong> ${esc(dev.chipFamily ?? dev.chipId)} (${esc(dev.chipId)})</div><div><strong>Workflow:</strong> ${esc(workflow.displayName)}</div><div><strong>Generated:</strong> ${esc(new Date().toISOString())}</div></div></body></html>`;
+      }
+      const win = window.open('', '_blank', 'width=940,height=760');
+      if (win) {
+        win.document.open();
+        win.document.write(htmlContent);
+        win.document.close();
+        win.focus();
+        window.setTimeout(() => {
+          try {
+            win.print();
+          } catch {
+            // Print cancelled
+          }
+        }, 250);
+      }
+    } finally {
+      setOpeningReport(false);
+    }
   };
 
   const preflightSummaryStatus = useMemo(() => {
@@ -1041,6 +1155,18 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             </div>
           )}
 
+          {displayDevice && (
+            <button
+              type="button"
+              disabled={openingReport}
+              onClick={() => void handlePrintServiceReport()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+              title="Open printable Apple Service Bench Certificate (Save as PDF)"
+            >
+              <FileText className="h-3.5 w-3.5 text-emerald-400" />
+              <span>{openingReport ? 'Opening...' : 'Print / PDF Service Report'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onNavigate('ipsw-manager')}
@@ -1052,7 +1178,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
         </div>
       </div>
 
-      {/* TOP HERO CARD: Adaptive Architecture Workflow Banner */}
+      {/* TOP HERO CARD: Adaptive Silicon Engine Mode Workspace Banner */}
       <section
         className={`relative rounded-2xl border p-5 overflow-hidden transition-colors ${heroContainerClass}`}
       >
@@ -1062,9 +1188,31 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
         />
 
         <div className="space-y-4">
+          {/* Sticky Active-Restore Session Lock Banner (FIX FLAW #2) */}
+          {isJobRunning && displayDevice && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-400/40 bg-cyan-500/12 px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-cyan-200">
+                <Lock className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+                <span className="font-semibold">
+                  USB Bus Locked for Active Restore · Polling Paused
+                </span>
+                <span className="text-white/25">·</span>
+                <span className="font-mono text-[11px] text-slate-200">
+                  Target Locked: {displayDevice.modelName} ({displayDevice.ecid})
+                </span>
+              </div>
+              {displayDevice.transitioning && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+                  <Usb className="h-3 w-3 animate-pulse" />
+                  <span>{displayDevice.transitionState || 'DFU → Recovery → RestoreOS'}</span>
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Hero Top Row */}
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1.5 min-w-0">
+            <div className="space-y-2 min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold tracking-wider uppercase ${heroAccentBadgeClass}`}
@@ -1072,18 +1220,54 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                   <Cpu className="h-3 w-3" />
                   <span>{heroHeaderLabel}</span>
                 </span>
+                {displayDevice?.boardConfig && (
+                  <span
+                    className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                      isT2Profile
+                        ? 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                        : 'border-cyan-400/35 bg-cyan-500/15 text-cyan-200'
+                    }`}
+                  >
+                    Board: {displayDevice.boardConfig}
+                  </span>
+                )}
                 <span className="rounded-md border border-white/12 bg-black/25 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-200">
-                  {workflow.shortBadge}
+                  {displayDevice?.chipId ? `CPID ${displayDevice.chipId}` : workflow.shortBadge}
                 </span>
-                <span className="font-mono text-[11px] text-[var(--wb-text-muted)]">
-                  Firmware Lock: <strong className="text-slate-200">{workflow.firmwareClassLabel}</strong>
-                </span>
+                {workflow.supportsAttestation && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-emerald-400/35 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>Level 6 Attestation</span>
+                  </span>
+                )}
               </div>
+
               <h2 className="text-base font-semibold text-slate-100">
-                {activeDevice
-                  ? `${workflow.displayName} — ${activeDevice.modelName} (${activeDevice.productType})`
+                {displayDevice
+                  ? `${displayDevice.boardModelLabel ?? displayDevice.modelName} (${displayDevice.productType})`
                   : workflow.displayName}
               </h2>
+
+              {/* Silicon Architecture Spec Pills */}
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                <span className="rounded-md border border-white/10 bg-black/30 px-2 py-0.5 text-slate-200">
+                  {workflow.payloadSummary || workflow.firmwareClassLabel}
+                </span>
+                {workflow.tssRequestCount !== undefined && (
+                  <span className="rounded-md border border-white/10 bg-black/30 px-2 py-0.5 text-[var(--wb-text-secondary)]">
+                    {workflow.tssRequestCount} TSS calls
+                  </span>
+                )}
+                {workflow.requiredHostDiskGb !== undefined && (
+                  <span className="rounded-md border border-white/10 bg-black/30 px-2 py-0.5 text-[var(--wb-text-secondary)]">
+                    ≥{workflow.requiredHostDiskGb} GB scratch
+                  </span>
+                )}
+                <span className="rounded-md border border-white/10 bg-black/30 px-2 py-0.5 text-[var(--wb-text-secondary)]">
+                  {workflow.stages.length}-Stage Pipeline
+                </span>
+              </div>
+
               <p className="text-xs text-[var(--wb-text-secondary)] leading-relaxed">
                 {workflow.hostCompatibilityNote}
               </p>
@@ -1104,32 +1288,100 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 whitespace-nowrap"
               >
                 <Timer className="h-3.5 w-3.5 text-amber-300" />
-                <span>Key-Combo Metronome</span>
+                <span>
+                  {isT2Profile ? 'T2 Metronome (3s)' : 'M-Series Metronome (10s)'}
+                </span>
               </button>
             </div>
           </div>
 
-          {/* Revive vs Erase & Restore Effect + DFU Port & Key Combo Grid */}
+          {/* Side-by-Side Architecture-Tailored Action Cards: Revive vs Erase & Restore + DFU Port Hint */}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-            <div className="rounded-xl border border-white/10 bg-black/25 p-3.5 space-y-1">
-              <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span>Revive Effect (Non-Destructive)</span>
+            <div
+              className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
+                isT2Profile
+                  ? 'border-amber-400/35 bg-amber-500/10'
+                  : 'border-cyan-400/35 bg-cyan-500/10'
+              }`}
+            >
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div
+                    className={`flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider ${
+                      isT2Profile ? 'text-amber-300' : 'text-cyan-300'
+                    }`}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>
+                      {isT2Profile
+                        ? 'T2 Revive · Preserves macOS & Data'
+                        : 'M-Series Revive · Repairs Firmware'}
+                    </span>
+                  </div>
+                  <span className="rounded bg-black/35 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+                    {workflow.estimatedReviveLabel ?? (isT2Profile ? '~1 min (61s avg)' : '~3–5 min')}
+                  </span>
+                </div>
+                <p className="text-xs leading-relaxed text-slate-200">
+                  {isT2Profile
+                    ? 'Reflashes T2 bridgeOS, SEPOS & MacEFI (~179 MB ASR) while preserving the internal macOS APFS volume and user files.'
+                    : 'Repairs iBoot, SEP, TCON, USB-C Retimer & RecoveryOS in place without erasing APFS Data or user files.'}
+                </p>
               </div>
-              <p className="text-xs leading-relaxed text-slate-200">{workflow.reviveEffect}</p>
+              <button
+                type="button"
+                disabled={!canRevive || startingRevive}
+                onClick={() => void handleReviveClick()}
+                className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40 transition-colors ${
+                  isT2Profile
+                    ? 'bg-amber-600/90 hover:bg-amber-500 border border-amber-400/35'
+                    : 'bg-cyan-600/90 hover:bg-cyan-500 border border-cyan-400/35'
+                }`}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>
+                  {startingRevive
+                    ? 'Starting Revive...'
+                    : isT2Profile
+                      ? 'Run T2 Revive (~60s)'
+                      : 'Run M-Series Revive (~3–5m)'}
+                </span>
+              </button>
             </div>
 
-            <div className="rounded-xl border border-white/10 bg-black/25 p-3.5 space-y-1">
-              <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-red-300">
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>Erase &amp; Restore Effect</span>
-              </div>
-              <p className="text-xs leading-relaxed text-slate-200">{workflow.restoreEffect}</p>
-              {isT2Profile && workflow.postRestoreNote && (
-                <p className="pt-1 text-[11px] font-medium text-amber-300 leading-snug">
-                  {workflow.postRestoreNote}
+            <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3.5 flex flex-col justify-between gap-2.5">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-red-300">
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>
+                      {isT2Profile
+                        ? 'T2 Erase & Restore · Wipes Keys'
+                        : 'M-Series Erase & Restore · Full OS'}
+                    </span>
+                  </div>
+                  <span className="rounded bg-black/35 px-1.5 py-0.5 font-mono text-[10px] text-red-200">
+                    {workflow.estimatedRestoreLabel ??
+                      (isT2Profile ? '~1.5 min (96s avg) + Cmd+R' : '~11–14 min (687s avg)')}
+                  </span>
+                </div>
+                <p className="text-xs leading-relaxed text-slate-200">
+                  {isT2Profile
+                    ? 'Wipes T2 Keybag & internal SSD encryption keys — follow immediately with ⌘R / ⌘⌥R Internet Recovery to reinstall macOS.'
+                    : 'Full 11.3 GB macOS APFS ASR + Cryptex1 + Paired RecoveryOS + Level 6 Attestation → boots directly to Setup Assistant.'}
                 </p>
-              )}
+              </div>
+              <button
+                type="button"
+                disabled={!canEraseRestore || startingRevive || requestingErase}
+                onClick={handleEraseClick}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-500/50 bg-red-600/25 px-3 py-1.5 text-xs font-semibold text-red-100 hover:bg-red-600/40 disabled:opacity-40 transition-colors"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>
+                  {isT2Profile ? 'Erase & Restore T2 (~95s)' : 'Erase & Restore macOS (~12m)'}
+                </span>
+              </button>
             </div>
 
             <div className="rounded-xl border border-white/10 bg-black/25 p-3.5 space-y-1.5">
@@ -1226,15 +1478,41 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             )}
           </button>
 
-          <button
-            type="button"
-            disabled={preflightLoading}
-            onClick={() => void fetchPreflight()}
-            className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text-secondary)] hover:bg-white/8 hover:text-slate-100 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3 w-3 ${preflightLoading ? 'animate-spin' : ''}`} />
-            <span>Re-Check</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {(health?.sleepAssertionActive ||
+              restoreJob?.sleepAssertionActive ||
+              preflightReport?.sleepAssertionAvailable) && (
+              <span
+                className={`hidden sm:inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                  health?.sleepAssertionActive || restoreJob?.sleepAssertionActive
+                    ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-white/12 bg-white/6 text-slate-300'
+                }`}
+              >
+                <Lock className="h-2.5 w-2.5" />
+                <span>
+                  {health?.sleepAssertionActive || restoreJob?.sleepAssertionActive
+                    ? 'Sleep Lock Active (caffeinate)'
+                    : 'Sleep Lock Ready (caffeinate)'}
+                </span>
+              </span>
+            )}
+            {isJobRunning && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-cyan-400/35 bg-cyan-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                <Lock className="h-2.5 w-2.5" />
+                <span>Polling Paused</span>
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={preflightLoading || isJobRunning}
+              onClick={() => void fetchPreflight()}
+              className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-[var(--wb-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--wb-text-secondary)] hover:bg-white/8 hover:text-slate-100 disabled:opacity-45"
+            >
+              <RefreshCw className={`h-3 w-3 ${preflightLoading ? 'animate-spin' : ''}`} />
+              <span>{isJobRunning ? 'Locked' : 'Re-Check'}</span>
+            </button>
+          </div>
         </div>
 
         {preflightOpen && (
@@ -1285,29 +1563,129 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
                     </div>
                   ))}
                 </div>
-                {preflightReport.usbPdInfo && (
-                  <div className="font-mono text-[11px] text-[var(--wb-text-muted)]">
-                    USB-PD / Port Info:{' '}
-                    {typeof preflightReport.usbPdInfo === 'string'
-                      ? preflightReport.usbPdInfo
-                      : (() => {
-                          const raw = preflightReport.usbPdInfo as Record<string, unknown>;
-                          const v =
-                            typeof raw.voltageMv === 'number'
-                              ? `${(raw.voltageMv / 1000).toFixed(1)}V`
-                              : '';
-                          const c =
-                            typeof raw.currentMa === 'number'
-                              ? `${(raw.currentMa / 1000).toFixed(2)}A`
-                              : '';
-                          const role = typeof raw.role === 'string' ? raw.role : '';
-                          const power = [v, c].filter(Boolean).join(' / ');
-                          if (power && role) return `AppleHPM USB-PD · ${power} (${role})`;
-                          if (power) return `AppleHPM USB-PD · ${power}`;
-                          return 'AppleHPM USB-PD Controller Active';
-                        })()}
+                {/* BuildManifest.plist Silicon Match Badge & Live USB-PD Power / Hub-Hop Telemetry */}
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                  {/* BuildManifest.plist Verification Card */}
+                  {preflightReport.manifestVerification && (
+                    <div
+                      className={`rounded-lg border px-3 py-2.5 text-xs space-y-1.5 ${
+                        preflightReport.manifestVerification.matched
+                          ? 'border-emerald-500/35 bg-emerald-500/10'
+                          : 'border-amber-500/40 bg-amber-500/10'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
+                          {preflightReport.manifestVerification.matched ? (
+                            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <ShieldAlert className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                          )}
+                          <span>BuildManifest.plist Silicon Match</span>
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
+                            preflightReport.manifestVerification.matched
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-amber-500/20 text-amber-300'
+                          }`}
+                        >
+                          {preflightReport.manifestVerification.matched ? 'VERIFIED' : 'CHECK'}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                        <span
+                          className={
+                            preflightReport.manifestVerification.chipIdMatched
+                              ? 'text-emerald-300'
+                              : 'text-amber-300'
+                          }
+                        >
+                          ChipID {preflightReport.manifestVerification.chipIdMatched ? '✓' : '✕'}
+                        </span>
+                        <span className="text-white/25">·</span>
+                        <span
+                          className={
+                            preflightReport.manifestVerification.boardIdMatched
+                              ? 'text-emerald-300'
+                              : 'text-amber-300'
+                          }
+                        >
+                          BoardID {preflightReport.manifestVerification.boardIdMatched ? '✓' : '✕'}
+                        </span>
+                        <span className="text-white/25">·</span>
+                        <span
+                          className={
+                            preflightReport.manifestVerification.variantMatched
+                              ? 'text-emerald-300'
+                              : 'text-amber-300'
+                          }
+                        >
+                          Variant {preflightReport.manifestVerification.variantMatched ? '✓' : '✕'}
+                        </span>
+                        {preflightReport.manifestVerification.boardConfig && (
+                          <>
+                            <span className="text-white/25">·</span>
+                            <span className="text-cyan-300">
+                              {preflightReport.manifestVerification.boardConfig}
+                            </span>
+                          </>
+                        )}
+                        {preflightReport.manifestVerification.recoveryOsPresent && (
+                          <>
+                            <span className="text-white/25">·</span>
+                            <span className="text-emerald-300">RecoveryOS ✓</span>
+                          </>
+                        )}
+                      </div>
+                      <p className="font-mono text-[10px] text-[var(--wb-text-secondary)] leading-snug">
+                        {preflightReport.manifestVerification.detail}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Live USB-PD Voltage / Wattage / Hub-Hop Card */}
+                  <div className="rounded-lg border border-white/10 bg-[var(--wb-surface-alt)] px-3 py-2.5 text-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
+                        <Zap className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+                        <span>Live USB-PD &amp; Bus Topology</span>
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          preflightReport.hubDetected
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-emerald-500/18 text-emerald-300'
+                        }`}
+                      >
+                        {preflightReport.hubDetected ? 'HUB HOP DETECTED' : 'DIRECT ROOT PORT'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-200 tabular-nums">
+                      {typeof preflightReport.usbPdVoltage === 'number' && (
+                        <span>{preflightReport.usbPdVoltage.toFixed(1)}V</span>
+                      )}
+                      {typeof preflightReport.usbPdCurrent === 'number' && (
+                        <span>{preflightReport.usbPdCurrent.toFixed(2)}A</span>
+                      )}
+                      {typeof preflightReport.usbPdWatts === 'number' && (
+                        <span className="text-cyan-300 font-semibold">
+                          {preflightReport.usbPdWatts.toFixed(1)}W
+                        </span>
+                      )}
+                      {preflightReport.usbLocationId && (
+                        <span className="text-[var(--wb-text-muted)]">
+                          Loc: {preflightReport.usbLocationId}
+                        </span>
+                      )}
+                    </div>
+                    <div className="font-mono text-[10px] text-[var(--wb-text-muted)] truncate">
+                      {typeof preflightReport.usbPdInfo === 'string'
+                        ? preflightReport.usbPdInfo
+                        : preflightReport.usbSpeed || 'AppleHPM USB-C Port Ready'}
+                    </div>
                   </div>
-                )}
+                </div>
               </>
             )}
           </div>
@@ -1345,163 +1723,212 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
               Hardware signals are filtered by <span className="font-mono text-slate-100">{workflow.shortBadge}</span>. Unsupported VDM or iOS Recovery commands are automatically locked out.
             </p>
 
-            {/* 3 Primary Boot-State Action Buttons */}
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              {/* Enter DFU (VDM) */}
-              <button
-                type="button"
-                onClick={() => void handleControl('dfu')}
-                disabled={enterDfuBlocked || pendingControl !== null || isJobRunning}
-                title={
-                  enterDfuBlocked
-                    ? enterDfuBlockedReason
-                    : 'Send AppleHPM USB-PD VDM packet to enter SecureROM DFU (0x1227)'
-                }
-                className={`relative flex flex-col items-center justify-center gap-1.5 rounded-xl border px-3 py-3 text-center transition-colors ${
-                  enterDfuBlocked
-                    ? 'border-amber-500/30 bg-amber-500/6 text-amber-300/70 cursor-not-allowed opacity-75'
-                    : 'border-amber-500/55 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-40'
-                }`}
-              >
-                {enterDfuBlocked ? (
-                  <Lock className="h-4 w-4 text-amber-400/80" />
-                ) : (
-                  <Zap className="h-4 w-4 text-amber-400" />
-                )}
-                <span className="text-xs font-semibold text-amber-200 whitespace-nowrap">
-                  {pendingControl === 'dfu'
-                    ? 'Triggering...'
-                    : enterDfuBlocked
-                      ? 'VDM DFU Locked'
-                      : 'Enter DFU (VDM)'}
-                </span>
-                <span className="font-mono text-[10px] text-amber-300/80">
-                  {enterDfuBlocked ? 'Use Key Combo' : 'VDM · 0x1227'}
-                </span>
-              </button>
+            {/* Architecture-Adaptive Boot-State Controls */}
+            {isT2Profile ? (
+              <div className="space-y-3">
+                <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-3 space-y-1.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+                    <ShieldCheck className="h-4 w-4 text-amber-400 shrink-0" />
+                    <span>Intel T2 Hardware Key-Combo Mode</span>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-amber-100/85">
+                    Intel T2 uses 3-second hardware key combo — unsupported VDM/UART signals disabled.
+                  </p>
+                </div>
 
-              {/* Enter Recovery */}
-              <button
-                type="button"
-                onClick={() => void handleControl('recovery')}
-                disabled={
-                  !activeDevice || enterRecoveryBlocked || pendingControl !== null || isJobRunning
-                }
-                title={
-                  enterRecoveryBlocked
-                    ? enterRecoveryBlockedReason
-                    : !activeDevice
-                      ? 'Connect a target device first'
-                      : 'Switch connected device into Recovery Mode (0x1281)'
-                }
-                className={`relative flex flex-col items-center justify-center gap-1.5 rounded-xl border px-3 py-3 text-center transition-colors ${
-                  enterRecoveryBlocked
-                    ? 'border-white/10 bg-white/5 text-slate-400 cursor-not-allowed opacity-65'
-                    : 'border-cyan-500/50 bg-cyan-500/12 hover:bg-cyan-500/22 disabled:opacity-40'
-                }`}
-              >
-                {enterRecoveryBlocked ? (
-                  <Lock className="h-4 w-4 text-slate-400" />
-                ) : (
-                  <Wrench className="h-4 w-4 text-cyan-400" />
-                )}
-                <span
-                  className={`text-xs font-semibold whitespace-nowrap ${
-                    enterRecoveryBlocked ? 'text-slate-300' : 'text-cyan-200'
-                  }`}
-                >
-                  {pendingControl === 'recovery'
-                    ? 'Switching...'
-                    : enterRecoveryBlocked
-                      ? 'Recovery Locked'
-                      : 'Enter Recovery'}
-                </span>
-                <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
-                  {enterRecoveryBlocked ? 'iOS Only' : 'iBoot · 0x1281'}
-                </span>
-              </button>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => setMetronomeOpen(true)}
+                    className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-amber-500/15 px-3 py-3 text-center transition-colors hover:bg-amber-500/25"
+                  >
+                    <Timer className="h-4 w-4 text-amber-400" />
+                    <span className="text-xs font-semibold text-amber-200 whitespace-nowrap">
+                      T2 3-Sec DFU Metronome
+                    </span>
+                    <span className="font-mono text-[10px] text-amber-300/80">
+                      Hold 4 Keys · 3s
+                    </span>
+                  </button>
 
-              {/* Restart (adapts label cleanly per architecture) */}
-              <button
-                type="button"
-                onClick={() => void handleControl('restart')}
-                disabled={
-                  !activeDevice || restartBlocked || pendingControl !== null || isJobRunning
-                }
-                title={
-                  !activeDevice
-                    ? 'Connect a target device first'
-                    : isT2Profile
-                      ? 'Send clean hardware restart via cfgutil / irecovery'
-                      : 'Send clean hardware restart to target'
-                }
-                className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-[var(--wb-surface-alt)] px-3 py-3 text-center transition-colors hover:bg-white/10 disabled:opacity-40"
-              >
-                <RotateCcw className="h-4 w-4 text-emerald-400" />
-                <span className="text-xs font-semibold text-slate-100 whitespace-nowrap">
-                  {pendingControl === 'restart'
-                    ? 'Restarting...'
-                    : isT2Profile
-                      ? 'Restart via cfgutil'
-                      : 'Restart Target'}
-                </span>
-                <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
-                  {isT2Profile ? 'T2 Reset · Reboot' : 'Reset · Reboot'}
-                </span>
-              </button>
-            </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleControl('restart')}
+                    disabled={!displayDevice || restartBlocked || pendingControl !== null || isJobRunning}
+                    title={
+                      !displayDevice
+                        ? 'Connect a target device first'
+                        : 'Send clean hardware restart via cfgutil / irecovery'
+                    }
+                    className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-[var(--wb-surface-alt)] px-3 py-3 text-center transition-colors hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <RotateCcw className="h-4 w-4 text-emerald-400" />
+                    <span className="text-xs font-semibold text-slate-100 whitespace-nowrap">
+                      {pendingControl === 'restart' ? 'Restarting...' : 'Restart via cfgutil'}
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
+                      T2 Reset · Reboot
+                    </span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  {/* Enter DFU (VDM) */}
+                  <button
+                    type="button"
+                    onClick={() => void handleControl('dfu')}
+                    disabled={enterDfuBlocked || pendingControl !== null || isJobRunning}
+                    title={
+                      enterDfuBlocked
+                        ? enterDfuBlockedReason
+                        : 'Send AppleHPM USB-PD VDM packet to enter SecureROM DFU (0x1227)'
+                    }
+                    className={`relative flex flex-col items-center justify-center gap-1.5 rounded-xl border px-3 py-3 text-center transition-colors ${
+                      enterDfuBlocked
+                        ? 'border-amber-500/30 bg-amber-500/6 text-amber-300/70 cursor-not-allowed opacity-75'
+                        : 'border-cyan-500/55 bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-40'
+                    }`}
+                  >
+                    {enterDfuBlocked ? (
+                      <Lock className="h-4 w-4 text-amber-400/80" />
+                    ) : (
+                      <Zap className="h-4 w-4 text-cyan-400" />
+                    )}
+                    <span
+                      className={`text-xs font-semibold whitespace-nowrap ${
+                        enterDfuBlocked ? 'text-amber-200' : 'text-cyan-200'
+                      }`}
+                    >
+                      {pendingControl === 'dfu'
+                        ? 'Triggering...'
+                        : enterDfuBlocked
+                          ? 'VDM DFU Locked'
+                          : '1-Click VDM DFU'}
+                    </span>
+                    <span className="font-mono text-[10px] text-cyan-300/80">
+                      {enterDfuBlocked ? 'Apple Silicon Host' : 'AppleHPM · 0x1227'}
+                    </span>
+                  </button>
 
-            {/* Inline Command-Guard Explanation Banner when VDM or Recovery is blocked */}
-            {(enterDfuBlocked || enterRecoveryBlocked) && (
-              <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 space-y-1.5 text-[11px] text-amber-200">
-                {enterDfuBlocked && (
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-1.5 min-w-0">
-                      <Lock className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
-                      <span>
-                        <strong className="text-amber-300">VDM DFU Blocked:</strong>{' '}
-                        {enterDfuBlockedReason}
-                      </span>
-                    </div>
-                    {!metronomeOpen && (
-                      <button
-                        type="button"
-                        onClick={() => setMetronomeOpen(true)}
-                        className="rounded border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200 hover:bg-amber-500/30 whitespace-nowrap shrink-0"
-                      >
-                        Open Metronome
-                      </button>
+                  {/* Enter Recovery (iOS only, cleanly locked on Macs) */}
+                  <button
+                    type="button"
+                    onClick={() => void handleControl('recovery')}
+                    disabled={
+                      !displayDevice || enterRecoveryBlocked || pendingControl !== null || isJobRunning
+                    }
+                    title={
+                      enterRecoveryBlocked
+                        ? enterRecoveryBlockedReason
+                        : !displayDevice
+                          ? 'Connect a target device first'
+                          : 'Switch connected device into Recovery Mode (0x1281)'
+                    }
+                    className={`relative flex flex-col items-center justify-center gap-1.5 rounded-xl border px-3 py-3 text-center transition-colors ${
+                      enterRecoveryBlocked
+                        ? 'border-white/10 bg-white/5 text-slate-400 cursor-not-allowed opacity-65'
+                        : 'border-cyan-500/50 bg-cyan-500/12 hover:bg-cyan-500/22 disabled:opacity-40'
+                    }`}
+                  >
+                    {enterRecoveryBlocked ? (
+                      <Lock className="h-4 w-4 text-slate-400" />
+                    ) : (
+                      <Wrench className="h-4 w-4 text-cyan-400" />
+                    )}
+                    <span
+                      className={`text-xs font-semibold whitespace-nowrap ${
+                        enterRecoveryBlocked ? 'text-slate-300' : 'text-cyan-200'
+                      }`}
+                    >
+                      {pendingControl === 'recovery'
+                        ? 'Switching...'
+                        : enterRecoveryBlocked
+                          ? 'Recovery Locked'
+                          : 'Enter Recovery'}
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
+                      {enterRecoveryBlocked ? 'iOS Only' : 'iBoot · 0x1281'}
+                    </span>
+                  </button>
+
+                  {/* Restart */}
+                  <button
+                    type="button"
+                    onClick={() => void handleControl('restart')}
+                    disabled={
+                      !displayDevice || restartBlocked || pendingControl !== null || isJobRunning
+                    }
+                    title={
+                      !displayDevice
+                        ? 'Connect a target device first'
+                        : 'Send clean hardware restart to target'
+                    }
+                    className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-[var(--wb-surface-alt)] px-3 py-3 text-center transition-colors hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <RotateCcw className="h-4 w-4 text-emerald-400" />
+                    <span className="text-xs font-semibold text-slate-100 whitespace-nowrap">
+                      {pendingControl === 'restart' ? 'Restarting...' : 'Restart Target'}
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
+                      Reset · Reboot
+                    </span>
+                  </button>
+                </div>
+
+                {(enterDfuBlocked || enterRecoveryBlocked) && (
+                  <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 space-y-1.5 text-[11px] text-amber-200">
+                    {enterDfuBlocked && (
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-1.5 min-w-0">
+                          <Lock className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                          <span>
+                            <strong className="text-amber-300">VDM DFU Blocked:</strong>{' '}
+                            {enterDfuBlockedReason}
+                          </span>
+                        </div>
+                        {!metronomeOpen && (
+                          <button
+                            type="button"
+                            onClick={() => setMetronomeOpen(true)}
+                            className="rounded border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200 hover:bg-amber-500/30 whitespace-nowrap shrink-0"
+                          >
+                            Open Metronome
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {enterRecoveryBlocked && (
+                      <div className="flex items-start gap-1.5 text-slate-300">
+                        <Lock className="h-3.5 w-3.5 text-slate-400 shrink-0 mt-0.5" />
+                        <span>
+                          <strong className="text-slate-200">Enter Recovery Blocked:</strong>{' '}
+                          {enterRecoveryBlockedReason}
+                        </span>
+                      </div>
                     )}
                   </div>
                 )}
-                {enterRecoveryBlocked && (
-                  <div className="flex items-start gap-1.5 text-slate-300">
-                    <Lock className="h-3.5 w-3.5 text-slate-400 shrink-0 mt-0.5" />
-                    <span>
-                      <strong className="text-slate-200">Enter Recovery Blocked:</strong>{' '}
-                      {enterRecoveryBlockedReason}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
 
-            <label className="flex items-start gap-2.5 rounded-lg border border-white/10 bg-[var(--wb-surface-alt)] p-3 text-xs cursor-pointer">
-              <input
-                type="checkbox"
-                checked={useElevation}
-                onChange={(e) => onToggleElevation(e.target.checked)}
-                className="mt-0.5 rounded border-white/20 bg-[var(--wb-canvas)] text-cyan-500"
-              />
-              <div>
-                <div className="font-medium text-slate-100">
-                  macOS Admin Elevation (AppleHPM VDM)
-                </div>
-                <div className="mt-0.5 text-[11px] text-[var(--wb-text-muted)]">
-                  Authorizes <span className="font-mono">macvdmtool</span> USB-PD controller writes on Apple Silicon hosts.
-                </div>
-              </div>
-            </label>
+                <label className="flex items-start gap-2.5 rounded-lg border border-white/10 bg-[var(--wb-surface-alt)] p-3 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useElevation}
+                    onChange={(e) => onToggleElevation(e.target.checked)}
+                    className="mt-0.5 rounded border-white/20 bg-[var(--wb-canvas)] text-cyan-500"
+                  />
+                  <div>
+                    <div className="font-medium text-slate-100">
+                      macOS Admin Elevation (AppleHPM VDM)
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--wb-text-muted)]">
+                      Authorizes <span className="font-mono">macvdmtool</span> USB-PD controller writes on Apple Silicon hosts.
+                    </div>
+                  </div>
+                </label>
+              </>
+            )}
 
             {/* Interactive DFU Key-Combo Metronome (Collapsible) */}
             <div className="rounded-xl border border-white/10 bg-[var(--wb-surface-alt)] overflow-hidden">
@@ -1908,9 +2335,11 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
         </section>
       </div>
 
-      {/* Visual Stage-by-Stage Restore Progress Bar (iBSS -> iBEC -> SEP -> Filesystem) */}
+      {/* Architecture-Adaptive Stage-by-Stage Restore Progress Bar (6-Stage T2 vs 7-Stage M-Series) */}
       <RestoreStageProgressBar
         activeJob={restoreJob}
+        workflowProfile={workflow}
+        sleepAssertionActive={Boolean(health?.sleepAssertionActive || restoreJob?.sleepAssertionActive)}
         apiBaseUrl={apiBaseUrl}
         previewMode={previewMode}
       />
@@ -1952,7 +2381,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
             )}
             <button
               type="button"
-              disabled={refreshingTelemetry}
+              disabled={refreshingTelemetry || isJobRunning}
               onClick={() => void handleRefreshTelemetry()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[var(--wb-surface-alt)] px-3 py-1.5 text-xs font-medium text-[var(--wb-text-secondary)] hover:bg-white/8 hover:text-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
             >
@@ -2274,7 +2703,8 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
         </section>
       )}
 
-      {/* Collapsible Mini Live UART Drawer */}
+      {/* Collapsible Mini Live UART Drawer (Apple Silicon only — disabled on Intel T2) */}
+      {!isT2Profile && (
       <section className="rounded-xl border border-white/10 bg-[var(--wb-surface)] overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[var(--wb-surface-alt)]/60">
           <button
@@ -2337,6 +2767,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
           </div>
         )}
       </section>
+      )}
 
       {/* ADAPTIVE SECURE BOOT CHAIN PIPELINE (5-Stage T2 BridgeOS vs 6-Stage Apple Silicon) */}
       <section className="rounded-xl border border-white/10 bg-[var(--wb-surface)] overflow-hidden">
@@ -2372,7 +2803,11 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
         <div className="p-5 space-y-4">
           <div
             className={`grid grid-cols-2 gap-2.5 sm:grid-cols-3 ${
-              workflow.stages.length === 5 ? 'lg:grid-cols-5' : 'lg:grid-cols-6'
+              workflow.stages.length >= 7
+                ? 'lg:grid-cols-7'
+                : workflow.stages.length === 5
+                  ? 'lg:grid-cols-5'
+                  : 'lg:grid-cols-6'
             }`}
           >
             {workflow.stages.map((st, idx) => {

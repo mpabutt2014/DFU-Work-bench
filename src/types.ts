@@ -30,11 +30,21 @@ export interface BootromRegisters {
 
 export interface WorkflowBootStage {
   id: string;
-  key: 'securerom' | 'ibss' | 'ibec' | 'sep' | 'filesystem' | 'seal';
+  key:
+    | 'securerom'
+    | 'ibss'
+    | 'ibec'
+    | 'sep'
+    | 'filesystem'
+    | 'cryptex'
+    | 'recoveryos'
+    | 'seal';
   label: string;
   subtitle: string;
   thresholdPct: number;
   failureHints: string[];
+  checkpointIds?: string[];
+  hardwareComponents?: string[];
 }
 
 export interface DeviceWorkflowProfile {
@@ -62,6 +72,14 @@ export interface DeviceWorkflowProfile {
   };
   blockedCommandReasons: Record<string, string>;
   stages: WorkflowBootStage[];
+  estimatedReviveLabel?: string;
+  estimatedRestoreLabel?: string;
+  requiredHostDiskGb?: number;
+  tssRequestCount?: number;
+  supportsAttestation?: boolean;
+  payloadSummary?: string;
+  reviveCheckpoints?: string[];
+  restoreCheckpoints?: string[];
 }
 
 
@@ -109,6 +127,10 @@ export interface ConnectedDevice {
   modelName: string;
   chipId: string;
   boardId: string;
+  boardConfig?: string | null;
+  boardModelLabel?: string | null;
+  transitioning?: boolean;
+  transitionState?: string | null;
   architecture?: HardwareArchitecture;
   chipFamily?: string;
   requiredFirmwareKind?: FirmwareKind;
@@ -280,7 +302,22 @@ export interface RestoreJobState {
   ecid: string;
   mode: 'dfu' | 'revive' | 'restore' | 'download';
   stage: string;
-  stageKey?: 'ibss' | 'ibec' | 'sep' | 'filesystem' | 'seal' | null;
+  stageKey?:
+    | 'securerom'
+    | 'ibss'
+    | 'ibec'
+    | 'sep'
+    | 'filesystem'
+    | 'cryptex'
+    | 'recoveryos'
+    | 'seal'
+    | null;
+  checkpointId?: string | null;
+  checkpointName?: string | null;
+  checkpointHardware?: string | null;
+  transitionState?: string | null;
+  attestationLevel?: string | null;
+  sleepAssertionActive?: boolean;
   progressPercent: number;
   toolUsed: string;
   status: JobStatus;
@@ -344,6 +381,7 @@ export interface BridgeHealth {
   settings?: WorkbenchSettings;
   serialActive: boolean;
   serialPort: string | null;
+  sleepAssertionActive?: boolean;
   timestamp: string;
 }
 
@@ -428,14 +466,32 @@ export interface PreflightCheckItem {
   detail: string;
 }
 
+export interface PreflightManifestVerification {
+  matched: boolean;
+  chipIdMatched: boolean;
+  boardIdMatched: boolean;
+  variantMatched: boolean;
+  matchedVariant?: string | null;
+  boardConfig?: string | null;
+  recoveryOsPresent?: boolean;
+  detail: string;
+}
+
 export interface PreflightReport {
   ready: boolean;
   ecid: string | null;
   usbSpeed: string | null;
   hubDetected: boolean;
   usbPdInfo: string | null;
+  usbPdVoltage?: number | null;
+  usbPdCurrent?: number | null;
+  usbPdWatts?: number | null;
+  usbLocationId?: string | null;
   freeDiskBytes: number;
   freeDiskGb: number;
+  requiredDiskGb?: number;
+  sleepAssertionAvailable?: boolean;
+  manifestVerification?: PreflightManifestVerification | null;
   checks: PreflightCheckItem[];
   workflowProfile?: DeviceWorkflowProfile;
   timestamp: string;
