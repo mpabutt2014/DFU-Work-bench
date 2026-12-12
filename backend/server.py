@@ -9633,6 +9633,322 @@ async def send_serial_command(req: SerialSendRequest) -> dict[str, Any]:
     return {"ok": True, "bytesWritten": int(written or 0)}
 
 
+class SerialUsbProbeRequest(BaseModel):
+    probe: Literal[
+        "ioreg_usb_tree",
+        "usb_pd_power",
+        "cfgutil_identity",
+        "irecovery_bootrom",
+        "vdm_serial_enable",
+        "vdm_dfu_trigger",
+        "vdm_reboot",
+        "ncm_restore_stats",
+        "ibridge_logs_tail",
+        "idevice_diagnostics",
+    ]
+    ecid: Optional[str] = None
+
+
+_PASSIVE_USB_PROBES = {"ioreg_usb_tree", "usb_pd_power", "ncm_restore_stats", "ibridge_logs_tail"}
+_VDM_USB_PROBES = {"vdm_serial_enable", "vdm_dfu_trigger", "vdm_reboot"}
+
+
+def _is_restore_job_running() -> bool:
+    aj = state.get("active_job")
+    return bool(
+        isinstance(aj, dict)
+        and aj.get("status") == "running"
+        and aj.get("mode") in ("revive", "restore")
+    )
+
+
+@app.post("/api/serial/usb-probe")
+async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
+    """
+    Execute an allow-listed hardware diagnostic command over the MacBook USB-C DFU port
+    and stream the extracted output directly into the Serial Console terminal.
+    Active USB control probes are strictly blocked while a restore/revive job is running.
+    """
+    probe_id = req.probe
+    is_passive = probe_id in _PASSIVE_USB_PROBES
+
+    if not is_passive and _is_restore_job_running():
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Blocked '{probe_id}' while a DFU restore/revive is actively running. "
+                "Only passive read-only probes (ioreg, USB-PD, anri0 NCM, iBridge log) are allowed during flashing."
+            ),
+        )
+
+    # Resolve target workflow profile to enforce Intel T2 vs Apple Silicon VDM hardware guard
+    target_dev: Optional[dict[str, Any]] = None
+    live_list = state.get("demo_devices", []) if state.get("demo_mode") else state.get("devices", [])
+    if req.ecid:
+        want = normalize_ecid(req.ecid)
+        target_dev = next((d for d in live_list if normalize_ecid(d.get("ecid")) == want), None)
+    if target_dev is None and live_list:
+        target_dev = live_list[0]
+    wf = build_device_workflow_profile(target_dev)
+
+    if probe_id in _VDM_USB_PROBES and target_dev is not None and not wf.get("supportedCommands", {}).get("enterDfuVdm", False):
+        reason = wf.get("blockedCommandReasons", {}).get("enterDfuVdm") or (
+            "USB-C PD VDM commands (macvdmtool) require an Apple Silicon target and an Apple Silicon host Mac."
+        )
+        raise HTTPException(status_code=400, detail=reason)
+
+    lines_out: list[str] = []
+    cmd_label = probe_id
+    title = probe_id
+
+    if state.get("demo_mode") or not IS_MACOS:
+        demo_map: dict[str, tuple[str, str, list[str]]] = {
+            "ioreg_usb_tree": (
+                "USB-C DFU Enumeration Tree (ioreg)",
+                "/usr/sbin/ioreg -p IOUSB -w0 -l (filtered 0x05AC)",
+                [
+                    "Apple USB Device @0x02100000: Apple Mobile Device (DFU Mode) | VID=0x05AC PID=0x1227 (BootROM DFU)",
+                    "  bcdDevice=0x0802 | USB Speed=480 Mbps (High-Speed DFU) | Passive Read-Only OK",
+                ],
+            ),
+            "usb_pd_power": (
+                "USB-C Power Delivery & Link Telemetry",
+                "ioreg + system_profiler SPPowerDataType / SPUSBDataType",
+                [
+                    "USB-C Port PD Contract: 20.0V / 3.25A (65.0W) — Healthy 20V PD negotiation",
+                    "DFU Link Speed: High-Speed 480 Mbps direct host port (no hub detected)",
+                ],
+            ),
+            "cfgutil_identity": (
+                "Apple Target Identity (cfgutil)",
+                "cfgutil list && cfgutil get ECID UDID locationID deviceType boardID chipID serialNumber",
+                [
+                    f"ECID: {(target_dev or {}).get('ecid', '0x001E008C26D30026')} | Type: {(target_dev or {}).get('productType', 'Mac15,6')}",
+                    f"ChipID: {(target_dev or {}).get('chipId', '0x8122')} | BoardID: {(target_dev or {}).get('boardId', '0x0A')} | Mode: {(target_dev or {}).get('mode', 'DFU')}",
+                ],
+            ),
+            "irecovery_bootrom": (
+                "BootROM / SecureROM Registers (irecovery -q)",
+                "irecovery -q",
+                [
+                    f"CPID: {(target_dev or {}).get('chipId', '0x8122')}  BDID: {(target_dev or {}).get('boardId', '0x0A')}  ECID: {(target_dev or {}).get('ecid', '0x001E008C26D30026')}",
+                    "CPFM: 0x03 (Production)  SCEP: 0x01  SDOM: 0x01  PROD: true  MODE: DFU",
+                    "SRTG: iBoot-11881.41.5  NONC: 4A8F1C09E2... (APNonce live)",
+                ],
+            ),
+            "vdm_serial_enable": (
+                "Enable 1.2V Serial UART over USB-C (macvdmtool)",
+                "macvdmtool serial",
+                [
+                    "[macvdmtool] Apple Silicon HPM VDM sent -> target USB-C DFU port switched to 1.2V SBU1/SBU2 UART mode.",
+                    "[macvdmtool] Attach /dev/cu.debug-console at 115200 8N1 to stream iBoot/XNU logs.",
+                ],
+            ),
+            "vdm_dfu_trigger": (
+                "Force BootROM DFU via USB-C VDM (macvdmtool)",
+                "macvdmtool dfu",
+                [
+                    "[macvdmtool] Sent Apple VDM DFU enter sequence over USB-C CC pins -> target entering DFU (0x1227).",
+                ],
+            ),
+            "vdm_reboot": (
+                "Warm SoC Reboot via USB-C VDM (macvdmtool)",
+                "macvdmtool reboot",
+                [
+                    "[macvdmtool] Sent Apple VDM reboot command over USB-C CC pins -> target SoC resetting cleanly.",
+                ],
+            ),
+            "ncm_restore_stats": (
+                "RestoreOS USB-NCM Transfer Counters (anri0)",
+                "/usr/sbin/netstat -ibn (anri*/RestoreOS interfaces)",
+                [
+                    "anri0 (RestoreOS USB-NCM): Obytes=251,658,240 (240.0 MB TX) | Ibytes=4,194,304 (4.0 MB RX) | Oerrs=0",
+                ],
+            ),
+            "ibridge_logs_tail": (
+                "macOS iBridgeUpdater / AMP Failure Log Tail",
+                "tail ~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log",
+                [
+                    "[Demo] No live macOS iBridgeUpdater log on host — in live macOS mode this pulls the latest ~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log tail.",
+                ],
+            ),
+            "idevice_diagnostics": (
+                "Apple MobileDevice Lockdownd Info (ideviceinfo)",
+                "ideviceinfo",
+                [
+                    f"DeviceName: {(target_dev or {}).get('modelName', 'Apple Device')} | ProductType: {(target_dev or {}).get('productType', 'iPhone16,2')}",
+                    "HardwareModel: D84AP | ActivationState: Activated",
+                ],
+            ),
+        }
+        title, cmd_label, lines_out = demo_map[probe_id]
+        await emit_serial_frame("system", f"[USB-C Probe] {title} ({cmd_label})")
+        for ln in lines_out:
+            await emit_serial_frame("usb-probe", ln)
+        return {
+            "ok": True,
+            "probeId": probe_id,
+            "title": title,
+            "commandRun": cmd_label,
+            "passive": is_passive,
+            "demoMode": True,
+            "lines": lines_out,
+            "output": "\n".join(lines_out),
+        }
+
+    # --- Live macOS execution ---
+    if probe_id == "ioreg_usb_tree":
+        title = "USB-C DFU Enumeration Tree (ioreg)"
+        cmd_label = "/usr/sbin/ioreg -p IOUSB -w0 -l"
+        rc, out, err = await run_cmd(["/usr/sbin/ioreg", "-p", "IOUSB", "-w0", "-l"], timeout=4.0)
+        if rc != 0:
+            lines_out = [f"ioreg returned rc={rc}: {err.strip() or 'no output'}"]
+        else:
+            blocks = re.split(r"\n\s*\+-o\s+", out or "")
+            pid_labels = {
+                0x1227: "BootROM DFU (0x1227)",
+                0x1281: "Recovery Mode (0x1281)",
+                0x1881: "RestoreOS (0x1881)",
+                0x1901: "Apple Silicon Normal/BootedOS (0x1901)",
+                0x1905: "Apple Bridge Normal/BootedOS (0x1905)",
+            }
+            for blk in blocks:
+                m_vid = re.search(r'"idVendor"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+                if not m_vid:
+                    continue
+                vid = int(m_vid.group(1), 0)
+                if vid != 0x05AC:
+                    continue
+                first_line = blk.splitlines()[0].strip() if blk.splitlines() else "Apple USB Device"
+                m_pid = re.search(r'"idProduct"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+                m_loc = re.search(r'"locationID"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+                m_ser = re.search(r'"USB Serial Number"\s*=\s*"([^"]+)"', blk)
+                m_spd = re.search(r'"Device Speed"\s*=\s*(\d+)', blk)
+                pid = int(m_pid.group(1), 0) if m_pid else 0
+                loc_hex = f"0x{int(m_loc.group(1), 0):08X}" if m_loc else "Unknown"
+                mode_lbl = pid_labels.get(pid, f"PID 0x{pid:04X}")
+                spd_map = {"0": "1.5 Mbps", "1": "12 Mbps", "2": "480 Mbps (High-Speed)", "3": "5 Gbps (SuperSpeed)", "4": "10 Gbps (SuperSpeed+)"}
+                spd_lbl = spd_map.get(m_spd.group(1), "Unknown") if m_spd else "Unknown"
+                lines_out.append(f"• {first_line.split('<')[0].strip()} | {mode_lbl} | Location={loc_hex} | Speed={spd_lbl}")
+                if m_ser:
+                    lines_out.append(f"  USB Serial / BootROM String: {m_ser.group(1)}")
+            if not lines_out:
+                lines_out = ["No Apple (VID 0x05AC) USB targets currently enumerated in IOUSB."]
+
+    elif probe_id == "usb_pd_power":
+        title = "USB-C Power Delivery & Link Telemetry"
+        cmd_label = "system_profiler SPUSBDataType + SPPowerDataType"
+        rc_u, out_u, _ = await run_cmd(["/usr/sbin/system_profiler", "SPUSBDataType"], timeout=6.0)
+        if rc_u == 0 and out_u:
+            for ln in out_u.splitlines():
+                low_ln = ln.lower()
+                if any(k in low_ln for k in ("apple mobile", "dfu", "recovery", "restore", "speed:", "location id:", "current required", "product id:", "serial number:")):
+                    lines_out.append(ln.strip())
+        rc_p, out_p, _ = await run_cmd(["/usr/sbin/system_profiler", "SPPowerDataType"], timeout=6.0)
+        if rc_p == 0 and out_p:
+            for ln in out_p.splitlines():
+                low_ln = ln.lower()
+                if any(k in low_ln for k in ("wattage", "charging", "connected:", "ac charger", "voltage", "amperage")):
+                    lines_out.append(f"[Host Power] {ln.strip()}")
+        if not lines_out:
+            lines_out = ["No USB-C power/link telemetry lines returned by system_profiler."]
+
+    elif probe_id == "ncm_restore_stats":
+        title = "RestoreOS USB-NCM Byte Transfer Counters (anri0)"
+        cmd_label = "/usr/sbin/netstat -ibn"
+        rc, out, err = await run_cmd(["/usr/sbin/netstat", "-ibn"], timeout=3.0)
+        if rc == 0 and out:
+            for ln in out.splitlines():
+                if ln.startswith(("Name", "anri", "en")):
+                    if ln.startswith("Name") or "Link#" in ln:
+                        lines_out.append(ln)
+        if not lines_out:
+            lines_out = [err.strip() or "No active USB-NCM (anri*) RestoreOS interfaces right now."]
+
+    elif probe_id == "ibridge_logs_tail":
+        title = "Latest macOS iBridgeUpdater / AMP Failure Log"
+        cmd_label = "tail ~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log"
+        raw_ib = await asyncio.to_thread(_read_latest_ibridge_updater_log, 6000)
+        if raw_ib.strip():
+            lines_out = [ln for ln in raw_ib.splitlines()[-60:] if ln.strip()]
+        else:
+            lines_out = ["No ~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log files found on this Mac yet."]
+
+    elif probe_id == "cfgutil_identity":
+        title = "Apple Target Identity (cfgutil)"
+        cfg_bin = resolve_tool_binary("cfgutil")
+        if not cfg_bin:
+            raise HTTPException(status_code=400, detail="cfgutil is not installed. Install Apple Configurator CLI via Helper Tools Manager.")
+        cmd_label = f"{cfg_bin} list && cfgutil get ..."
+        rc1, out1, err1 = await run_cmd([cfg_bin, "list"], timeout=6.0)
+        if out1.strip():
+            lines_out.extend(out1.strip().splitlines())
+        elif err1.strip():
+            lines_out.append(err1.strip())
+        rc2, out2, _ = await run_cmd(
+            [cfg_bin, "get", "ECID", "UDID", "locationID", "deviceType", "boardID", "chipID", "serialNumber", "bootedState"],
+            timeout=6.0,
+        )
+        if rc2 == 0 and out2.strip():
+            lines_out.extend(out2.strip().splitlines())
+        if not lines_out:
+            lines_out = ["cfgutil returned no connected Apple devices."]
+
+    elif probe_id == "irecovery_bootrom":
+        title = "BootROM / SecureROM Registers (irecovery -q)"
+        irec_bin = resolve_tool_binary("irecovery")
+        if not irec_bin:
+            raise HTTPException(status_code=400, detail="irecovery is not installed. Install libirecovery via Helper Tools Manager.")
+        cmd_label = f"{irec_bin} -q"
+        rc, out, err = await run_cmd([irec_bin, "-q"], timeout=6.0)
+        combined = (out or "") + ("\n" + err if err else "")
+        lines_out = [ln.strip() for ln in combined.splitlines() if ln.strip()] or [f"irecovery -q exited with rc={rc} (no DFU/Recovery device responded)."]
+
+    elif probe_id in _VDM_USB_PROBES:
+        vdm_bin = resolve_tool_binary("macvdmtool")
+        if not vdm_bin:
+            raise HTTPException(status_code=400, detail="macvdmtool is not installed. Install it in Helper Tools Manager (Apple Silicon host required).")
+        subcmd = {"vdm_serial_enable": "serial", "vdm_dfu_trigger": "dfu", "vdm_reboot": "reboot"}[probe_id]
+        title = {
+            "vdm_serial_enable": "Enable 1.2V Serial UART Over USB-C (macvdmtool serial)",
+            "vdm_dfu_trigger": "Force DFU Mode via USB-C VDM (macvdmtool dfu)",
+            "vdm_reboot": "Warm SoC Reboot via USB-C VDM (macvdmtool reboot)",
+        }[probe_id]
+        cmd_label = f"{vdm_bin} {subcmd}"
+        rc, out, err = await run_cmd([vdm_bin, subcmd], timeout=8.0)
+        combined = (out or "") + ("\n" + err if err else "")
+        lines_out = [ln.strip() for ln in combined.splitlines() if ln.strip()] or [f"macvdmtool {subcmd} finished (rc={rc})."]
+
+    elif probe_id == "idevice_diagnostics":
+        title = "Apple MobileDevice Lockdownd Info (ideviceinfo)"
+        id_bin = resolve_tool_binary("ideviceinfo")
+        if not id_bin:
+            raise HTTPException(status_code=400, detail="ideviceinfo is not installed or disabled (libimobiledevice).")
+        cmd_label = f"{id_bin}"
+        rc, out, err = await run_cmd([id_bin], timeout=6.0)
+        if rc == 0 and out.strip():
+            keep_keys = ("DeviceName", "ProductType", "ProductVersion", "BuildVersion", "HardwareModel", "SerialNumber", "UniqueChipID", "CPUArchitecture", "ActivationState")
+            lines_out = [ln.strip() for ln in out.splitlines() if any(ln.startswith(k + ":") for k in keep_keys)] or out.strip().splitlines()[:30]
+        else:
+            lines_out = [err.strip() or f"ideviceinfo returned rc={rc} (requires Normal/iOS device with Trust accepted)."]
+
+    lines_out = lines_out[:80]
+    await emit_serial_frame("system", f"[USB-C Probe] {title} ({cmd_label})")
+    for ln in lines_out:
+        await emit_serial_frame("usb-probe", ln)
+
+    return {
+        "ok": True,
+        "probeId": probe_id,
+        "title": title,
+        "commandRun": cmd_label,
+        "passive": is_passive,
+        "demoMode": False,
+        "lines": lines_out,
+        "output": "\n".join(lines_out),
+    }
+
+
 @app.post("/api/serial/stop")
 async def stop_serial_stream() -> dict[str, Any]:
     last_log = state.get("serial_log_file")

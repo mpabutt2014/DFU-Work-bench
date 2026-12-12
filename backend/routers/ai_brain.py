@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import inspect
 import mimetypes
+import platform
 import re
+import subprocess
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 from urllib.parse import unquote
@@ -141,6 +143,10 @@ class SchematicFolderRequest(BaseModel):
     path: Optional[str] = None
 
 
+class ActiveSchematicRequest(BaseModel):
+    filename: Optional[str] = None
+
+
 class AnalyzeDeviceRequest(BaseModel):
     ecid: Optional[str] = None
     logText: Optional[str] = None
@@ -154,6 +160,8 @@ class AnalyzeDeviceRequest(BaseModel):
     checkpoints: Optional[list[Any]] = Field(default=None)
     usbPdMetrics: Optional[dict[str, Any]] = Field(default=None)
     useLocalOllama: bool = False
+    selectedSchematic: Optional[str] = None
+    strictSchematicOnly: bool = True
 
 
 # ------------------------------------------------------------------------------
@@ -177,6 +185,8 @@ async def get_ai_status() -> dict[str, Any]:
         "supportedBoardsCount": len(LOGIC_BOARD_MAP),
         "supportedBoardCount": len(LOGIC_BOARD_MAP),
         "supportedExtensions": sorted(SUPPORTED_SCHEMATIC_EXTENSIONS),
+        "activeSchematic": lib.get_active_schematic(),
+        "vaultStorageMode": "application_support_persistent",
         "localOllama": ollama,
         "localOllamaAvailable": bool(ollama.get("available")),
     }
@@ -337,6 +347,68 @@ async def manage_schematic_folders(req: SchematicFolderRequest) -> dict[str, Any
     }
 
 
+@router.post("/schematics/active")
+async def set_active_schematic(req: ActiveSchematicRequest) -> dict[str, Any]:
+    lib = _get_library()
+    if req.filename is None or not req.filename.strip():
+        lib.set_active_schematic(None)
+        return {"ok": True, "activeSchematic": None, "details": None}
+    clean_name = _validate_safe_schematic_filename(req.filename)
+    try:
+        saved = lib.set_active_schematic(clean_name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    details = lib.get_schematic_details(clean_name)
+    return {
+        "ok": True,
+        "activeSchematic": saved,
+        "details": details,
+    }
+
+
+@router.get("/schematics/preview/{filename:path}")
+async def preview_schematic(filename: str) -> dict[str, Any]:
+    clean_name = _validate_safe_schematic_filename(filename)
+    lib = _get_library()
+    details = lib.get_schematic_details(clean_name)
+    if details is None:
+        raise HTTPException(status_code=404, detail=f"Schematic '{clean_name}' not found.")
+    return details
+
+
+@router.get("/schematics/search")
+async def search_schematic_nets(
+    filename: str = Query(..., min_length=1, max_length=240),
+    q: str = Query(..., min_length=1, max_length=120),
+    limit: int = Query(default=20, ge=1, le=50),
+) -> dict[str, Any]:
+    clean_name = _validate_safe_schematic_filename(filename)
+    lib = _get_library()
+    try:
+        return lib.search_schematic(clean_name, q, limit=limit)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/schematics/reveal")
+async def reveal_schematic_vault() -> dict[str, Any]:
+    """Open the persistent Application Support schematic vault folder in macOS Finder."""
+    lib = _get_library()
+    lib.vault_dir.mkdir(parents=True, exist_ok=True)
+    opened = False
+    if platform.system() == "Darwin" and not (_router_ctx.get("state_ref") or {}).get("demo_mode"):
+        try:
+            subprocess.Popen(["/usr/bin/open", str(lib.vault_dir)])
+            opened = True
+        except Exception:
+            opened = False
+    return {
+        "ok": True,
+        "vaultDir": str(lib.vault_dir),
+        "openedInFinder": opened,
+    }
+
+
 @router.get("/schematics/file/{filename:path}")
 async def serve_schematic_file(filename: str) -> FileResponse:
     clean_name = _validate_safe_schematic_filename(filename)
@@ -452,6 +524,10 @@ async def analyze_device(req: AnalyzeDeviceRequest) -> dict[str, Any]:
     combined_log = "\n".join(p for p in (req.logText or "", *pulled_log_chunks) if p and p.strip())
     final_ibridge = req.ibridgeLogText if req.ibridgeLogText is not None else pulled_ibridge_text
 
+    selected_sch: Optional[str] = None
+    if req.selectedSchematic and req.selectedSchematic.strip():
+        selected_sch = _validate_safe_schematic_filename(req.selectedSchematic)
+
     return analyze_failed_device_offline(
         log_text=combined_log,
         device=device_info,
@@ -462,4 +538,6 @@ async def analyze_device(req: AnalyzeDeviceRequest) -> dict[str, Any]:
         data_dir=_get_data_dir(),
         enable_local_ollama=bool(req.useLocalOllama),
         schematic_library=lib,
+        selected_schematic=selected_sch,
+        strict_schematic_only=bool(req.strictSchematicOnly),
     )

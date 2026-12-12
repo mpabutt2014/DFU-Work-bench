@@ -527,3 +527,116 @@ def test_offline_ai_t2_bridgeos_tss_and_kernel_panic_domains(tmp_path: Path):
     assert panic_rep["primaryFault"]["subsystem"] == "kernel_panic_uart"
     assert panic_rep["severity"] == "critical"
     assert "820-02098" in panic_rep["deviceSummary"]["boardNumbers"]
+
+
+def test_strict_single_schematic_lock_persistence_preview_and_search(ai_client):
+    """Clicking a schematic persists it in Application Support prefs, previews rails/ICs, searches nets, and locks AI analysis strictly to that file."""
+    client, tmp_path = ai_client
+    pdf_bytes = _sample_820_01521_pdf()
+
+    # Upload 2 distinct board schematics into persistent vault
+    r1 = client.post(
+        "/api/ai/schematics/upload",
+        files={"file": ("820-01521_J140A_A1932.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        "/api/ai/schematics/upload",
+        files={"file": ("820-02016_A2337_J313.brd", _sample_820_02016_brd().encode("utf-8"), "text/plain")},
+    )
+    assert r2.status_code == 200
+
+    # Lock active schematic via POST /api/ai/schematics/active
+    r_act = client.post("/api/ai/schematics/active", json={"filename": "820-01521_J140A_A1932.pdf"})
+    assert r_act.status_code == 200
+    act_body = r_act.json()
+    assert act_body["ok"] is True
+    assert act_body["activeSchematic"] == "820-01521_J140A_A1932.pdf"
+    assert "PP3V3_S4_TPAD" in act_body["details"]["powerRails"]
+    assert "J6700" in act_body["details"]["keyComponents"]
+
+    # Verify persistence in GET /api/ai/status & prefs file
+    r_st = client.get("/api/ai/status")
+    assert r_st.status_code == 200
+    st = r_st.json()
+    assert st["activeSchematic"] == "820-01521_J140A_A1932.pdf"
+    assert st["vaultStorageMode"] == "application_support_persistent"
+    assert (tmp_path / "ai_brain_prefs.json").is_file()
+
+    # Verify preview endpoint
+    r_prev = client.get("/api/ai/schematics/preview/820-01521_J140A_A1932.pdf")
+    assert r_prev.status_code == 200
+    assert r_prev.json()["pageCount"] == 4
+    assert len(r_prev.json()["keyPages"]) >= 1
+
+    # Verify live net/IC search inside the locked schematic
+    r_search = client.get(
+        "/api/ai/schematics/search",
+        params={"filename": "820-01521_J140A_A1932.pdf", "q": "PP3V3_S4_TPAD"},
+    )
+    assert r_search.status_code == 200
+    s_body = r_search.json()
+    assert s_body["totalHits"] >= 1
+    assert any(p["page"] == 3 for p in s_body["pages"])
+
+    # Run strict single-schematic diagnosis — even with a generic log & no boardConfig, AI locks exclusively to 820-01521!
+    r_ana = client.post(
+        "/api/ai/analyze",
+        json={
+            "logText": "Started checkpoint id: 0x130C (update_aht)\nAMRestoreErrorDomain error 4010",
+            "selectedSchematic": "820-01521_J140A_A1932.pdf",
+            "strictSchematicOnly": True,
+        },
+    )
+    assert r_ana.status_code == 200
+    diag = r_ana.json()
+    assert diag["lockedSchematic"] is not None
+    assert diag["lockedSchematic"]["filename"] == "820-01521_J140A_A1932.pdf"
+    assert diag["lockedSchematic"]["strictMode"] is True
+    assert len(diag["schematicMatches"]) == 1
+    assert diag["schematicMatches"][0]["filename"] == "820-01521_J140A_A1932.pdf"
+    assert any(r.get("foundInSchematic") and 3 in (r.get("schematicPages") or []) for r in diag["railMeasurements"])
+
+    # Verify reveal vault endpoint
+    r_rev = client.post("/api/ai/schematics/reveal")
+    assert r_rev.status_code == 200
+    assert r_rev.json()["ok"] is True
+
+    # Unlock active schematic
+    r_unlock = client.post("/api/ai/schematics/active", json={"filename": None})
+    assert r_unlock.status_code == 200
+    assert r_unlock.json()["activeSchematic"] is None
+
+
+def test_offline_ai_new_hardware_fault_domains_v217(tmp_path: Path):
+    # Display / eDP / Touch ID / Backlight-only hang
+    disp = analyze_failed_device_offline(
+        log_text="Started checkpoint id: 0x1304 (update_tcon)\nbacklight only black screen eDP HPD timeout",
+        device={"boardConfig": "j140aap"},
+        data_dir=tmp_path,
+    )
+    assert disp["primaryFault"]["subsystem"] == "display_touchid_backlight"
+
+    # Battery / BMU / Charger SMBUS pull-down
+    bmu = analyze_failed_device_offline(
+        log_text="Started checkpoint id: 0x130A (update_bmu)\nI2C_PWR_SCL battery gas gauge NACK",
+        device={"boardConfig": "j313ap"},
+        data_dir=tmp_path,
+    )
+    assert bmu["primaryFault"]["subsystem"] == "battery_charger_smbus"
+
+    # LPDDR / DRAM training failure
+    dram = analyze_failed_device_offline(
+        log_text="LPDDR5 training failed on channel 1 — DRAM ECC uncorrectable error during iBoot",
+        device={"boardConfig": "j314sap"},
+        data_dir=tmp_path,
+    )
+    assert dram["primaryFault"]["subsystem"] == "dram_lpddr_training"
+
+    # Wi-Fi / Bluetooth / PCIe enumeration failure
+    wlan = analyze_failed_device_offline(
+        log_text="Started checkpoint id: 0x1311 (update_wifi)\nAppleBCMWLANCore PCIe link down timeout",
+        device={"boardConfig": "j313ap"},
+        data_dir=tmp_path,
+    )
+    assert wlan["primaryFault"]["subsystem"] == "wlan_bt_pcie"

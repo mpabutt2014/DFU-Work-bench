@@ -986,9 +986,146 @@ class SchematicLibrary:
         self.vault_dir = self.data_dir / "schematics"
         self.folders_file = self.data_dir / "schematic_folders.json"
         self.index_file = self.data_dir / "schematic_index.json"
+        self.prefs_file = self.data_dir / "ai_brain_prefs.json"
         self.vault_dir.mkdir(parents=True, exist_ok=True)
         self._cache: dict[str, dict[str, Any]] = {}
         self._load_index_cache()
+
+    def get_active_schematic(self) -> Optional[str]:
+        """Return persisted active/locked schematic basename if it still exists in the library."""
+        if not self.prefs_file.is_file():
+            return None
+        try:
+            data = json.loads(self.prefs_file.read_text(encoding="utf-8"))
+            fname = data.get("activeSchematic") if isinstance(data, dict) else None
+            if isinstance(fname, str) and fname.strip():
+                if self.resolve_file_path(fname.strip()) is not None:
+                    return fname.strip()
+        except Exception:
+            pass
+        return None
+
+    def set_active_schematic(self, filename: Optional[str]) -> Optional[str]:
+        """Persist active/locked schematic filename in Application Support so it survives restarts."""
+        clean = (filename or "").strip() or None
+        if clean is not None:
+            if self.resolve_file_path(clean) is None:
+                raise FileNotFoundError(f"Schematic '{clean}' not found in local vault or linked folders.")
+        _atomic_write_json(
+            self.prefs_file,
+            {"activeSchematic": clean, "updatedAt": _utc_now_iso()},
+        )
+        return clean
+
+    def get_entry_by_filename(self, filename: str) -> Optional[dict[str, Any]]:
+        clean = (filename or "").strip()
+        if not clean:
+            return None
+        entries = self.refresh_index()
+        # Prefer vault file on exact basename match
+        for e in entries:
+            if e.get("filename") == clean and e.get("source") == "vault":
+                return e
+        for e in entries:
+            if e.get("filename") == clean:
+                return e
+        return None
+
+    def get_schematic_details(self, filename: str) -> Optional[dict[str, Any]]:
+        """Return rich metadata, extracted power rails, key ICs, and page preview summaries for one schematic."""
+        entry = self.get_entry_by_filename(filename)
+        if not entry:
+            return None
+        nets = list(entry.get("nets") or [])
+        comps = list(entry.get("components") or [])
+        power_rails = [
+            n for n in nets
+            if n.upper().startswith(("PP", "P2V", "P3V", "P1V", "P5V", "P0V", "PPV"))
+        ][:40]
+        key_ics = [
+            c for c in comps
+            if c.upper().startswith(("U", "J", "F", "CD32", "ISL", "SN25", "TPS"))
+        ][:40]
+        key_pages: list[dict[str, Any]] = []
+        for pg in (entry.get("pages") or []):
+            p_nets = pg.get("nets") or []
+            p_comps = pg.get("components") or []
+            p_text = pg.get("text") or ""
+            if p_nets or p_comps or p_text:
+                key_pages.append(
+                    {
+                        "page": int(pg["page"]),
+                        "netCount": len(p_nets),
+                        "componentCount": len(p_comps),
+                        "sampleNets": p_nets[:8],
+                        "sampleComponents": p_comps[:8],
+                        "snippet": p_text[:180],
+                    }
+                )
+        key_pages.sort(key=lambda x: (-(x["netCount"] + x["componentCount"]), x["page"]))
+        return {
+            "filename": entry["filename"],
+            "path": entry["path"],
+            "source": entry["source"],
+            "format": entry["format"],
+            "sizeBytes": entry["sizeBytes"],
+            "pageCount": entry["pageCount"],
+            "boardNumbers": entry["boardNumbers"],
+            "modelNumbers": entry["modelNumbers"],
+            "codenames": entry["codenames"],
+            "netCount": entry["netCount"],
+            "componentCount": entry["componentCount"],
+            "powerRails": power_rails,
+            "keyComponents": key_ics,
+            "keyPages": key_pages[:15],
+            "indexedAt": entry["indexedAt"],
+        }
+
+    def search_schematic(self, filename: str, query: str, limit: int = 20) -> dict[str, Any]:
+        """Search a specific loaded schematic for any net, component designator, or keyword."""
+        entry = self.get_entry_by_filename(filename)
+        if not entry:
+            raise FileNotFoundError(f"Schematic '{filename}' not found.")
+        q_clean = (query or "").strip()
+        if not q_clean:
+            return {"filename": entry["filename"], "query": "", "totalHits": 0, "pages": []}
+        tokens = [t.upper() for t in re.split(r"[\s,;]+", q_clean) if t.strip()]
+        hits: list[dict[str, Any]] = []
+        for pg in (entry.get("pages") or []):
+            p_nets = [n.upper() for n in (pg.get("nets") or [])]
+            p_comps = [c.upper() for c in (pg.get("components") or [])]
+            p_text = pg.get("text") or ""
+            p_text_up = p_text.upper()
+
+            matched_nets = _dedupe_preserve([n for n in p_nets if any(tok in n for tok in tokens)])
+            matched_comps = _dedupe_preserve([c for c in p_comps if any(tok in c for tok in tokens)])
+            text_hit = any(tok in p_text_up for tok in tokens)
+            if not (matched_nets or matched_comps or text_hit):
+                continue
+
+            anchor = (matched_comps + matched_nets + tokens)[0]
+            pos = p_text_up.find(anchor)
+            if pos >= 0:
+                start = max(0, pos - 70)
+                end = min(len(p_text), pos + 160)
+                snippet = f"{'...' if start > 0 else ''}{p_text[start:end].strip()}{'...' if end < len(p_text) else ''}"
+            else:
+                snippet = p_text[:200]
+            hits.append(
+                {
+                    "page": int(pg["page"]),
+                    "matchedNets": matched_nets[:12],
+                    "matchedComponents": matched_comps[:12],
+                    "snippet": snippet,
+                }
+            )
+        hits.sort(key=lambda h: (-(len(h["matchedNets"]) + len(h["matchedComponents"]) * 1.5), h["page"]))
+        return {
+            "filename": entry["filename"],
+            "query": q_clean,
+            "totalHits": len(hits),
+            "pages": hits[:limit],
+        }
 
     def _load_index_cache(self) -> None:
         if not self.index_file.is_file():
@@ -1249,15 +1386,23 @@ class SchematicLibrary:
         board_identity: dict[str, Any],
         target_nets: list[str],
         target_components: list[str],
+        selected_schematic: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """
         Automatically pull all schematics/boardviews matching the failed Mac's
-        820-XXXXX / AXXXX / codename, and locate exact PDF page numbers,
-        matched nets, matched components, and context snippets.
+        820-XXXXX / AXXXX / codename, OR restrict strictly to `selected_schematic`
+        when the technician has clicked/locked a specific schematic PDF/boardview.
         """
         entries = self.refresh_index()
         if not entries:
             return []
+
+        locked_name = (selected_schematic or "").strip() or None
+        if locked_name:
+            locked_entry = self.get_entry_by_filename(locked_name)
+            entries = [locked_entry] if locked_entry else []
+            if not entries:
+                return []
 
         want_boards = {b.upper() for b in board_identity.get("boardNumbers") or [] if b}
         want_models = {m.upper() for m in board_identity.get("modelNumbers") or [] if m}
@@ -1336,7 +1481,15 @@ class SchematicLibrary:
 
             score = 0
             reason = ""
-            if matched_boards:
+            if locked_name:
+                score = 120
+                b_tag = ", ".join(matched_boards or entry.get("boardNumbers") or [])
+                reason = (
+                    f"Locked Active Schematic ({b_tag}) — Strict Single-Schematic Diagnosis"
+                    if b_tag
+                    else "Locked Active Schematic — Strict Single-Schematic Diagnosis"
+                )
+            elif matched_boards:
                 score = 100
                 reason = f"Exact logic board {', '.join(matched_boards)} match"
             elif matched_models:
@@ -1780,22 +1933,76 @@ def analyze_failed_device_offline(
     data_dir: Optional[Path] = None,
     enable_local_ollama: bool = False,
     schematic_library: Optional[SchematicLibrary] = None,
+    selected_schematic: Optional[str] = None,
+    strict_schematic_only: bool = True,
 ) -> dict[str, Any]:
     """
     100% offline Apple hardware & firmware diagnostic engine with automatic
-    schematic/boardview matching and exact PDF page localization.
+    schematic/boardview matching, strict single-schematic lock mode, and exact
+    PDF page localization.
     """
     dev = dict(device or {})
     combined_raw = "\n".join(p for p in (log_text or "", ibridge_log_text or "", panic_text or "") if p)
 
-    board_identity = resolve_logic_board_identity(
-        product_type=dev.get("productType"),
-        board_config=dev.get("boardConfig"),
-        chip_id=dev.get("chipId"),
-        board_id=dev.get("boardId"),
-        model_name=dev.get("modelName"),
-        log_text=combined_raw,
-    )
+    lib = schematic_library
+    if lib is None and data_dir is not None:
+        lib = SchematicLibrary(Path(data_dir))
+
+    locked_schematic_name = (selected_schematic or "").strip() or None
+    locked_entry: Optional[dict[str, Any]] = None
+    if locked_schematic_name and lib is not None:
+        locked_entry = lib.get_entry_by_filename(locked_schematic_name)
+
+    # When locked to a specific schematic, feed its board/model tags into board resolution
+    # so the AI Brain scopes architecture, rails, and components strictly to THAT schematic!
+    schematic_identity_hint = ""
+    if locked_entry is not None:
+        schematic_identity_hint = " ".join(
+            [
+                locked_entry.get("filename", ""),
+                *(locked_entry.get("boardNumbers") or []),
+                *(locked_entry.get("modelNumbers") or []),
+                *(locked_entry.get("codenames") or []),
+            ]
+        )
+        # If technician explicitly locked a schematic that identifies a specific logic board,
+        # prioritize that schematic's board over generic/empty device metadata.
+        if (locked_entry.get("boardNumbers") or locked_entry.get("modelNumbers")) and strict_schematic_only:
+            board_identity = resolve_logic_board_identity(
+                product_type=None,
+                board_config=None,
+                chip_id=None,
+                board_id=None,
+                model_name=None,
+                log_text=schematic_identity_hint,
+            )
+            if not board_identity.get("boardNumbers"):
+                board_identity = resolve_logic_board_identity(
+                    product_type=dev.get("productType"),
+                    board_config=dev.get("boardConfig"),
+                    chip_id=dev.get("chipId"),
+                    board_id=dev.get("boardId"),
+                    model_name=dev.get("modelName"),
+                    log_text=combined_raw + "\n" + schematic_identity_hint,
+                )
+        else:
+            board_identity = resolve_logic_board_identity(
+                product_type=dev.get("productType"),
+                board_config=dev.get("boardConfig"),
+                chip_id=dev.get("chipId"),
+                board_id=dev.get("boardId"),
+                model_name=dev.get("modelName"),
+                log_text=combined_raw + "\n" + schematic_identity_hint,
+            )
+    else:
+        board_identity = resolve_logic_board_identity(
+            product_type=dev.get("productType"),
+            board_config=dev.get("boardConfig"),
+            chip_id=dev.get("chipId"),
+            board_id=dev.get("boardId"),
+            model_name=dev.get("modelName"),
+            log_text=combined_raw,
+        )
     arch = board_identity["architecture"]
 
     clean_text, clean_lines, found_checkpoints, found_errors = _extract_non_benign_text_and_signals(
@@ -2144,6 +2351,125 @@ def analyze_failed_device_offline(
             }
         )
 
+    # 10. Display / eDP TCON / Touch ID / Backlight-Only Post-Restore Hang
+    disp_score = 0
+    if any(cp in cp_set for cp in ("0x1304", "0x1305", "0x1308", "0x1332")):
+        disp_score += 82
+    if any(tok in low for tok in ("backlight", "edp", "tcon", "alscam", "mesa", "touchid", "touch id", "lid angle", "displaypipe")):
+        disp_score += 76
+    if disp_score > 0:
+        disp_nets = (
+            ["PP5V_S0_ALSCAM", "PP3V3_S0SW_LCD", "PP5V_S0SW_LCD", "EDP_*", "I2C_ALS_*", "MESA_*", "PPBUS_G3H"]
+            if arch == "ibridge_t2"
+            else ["PP3V3_S2_DISP", "PP5V_S2_DISP", "PP1V8_S2", "LPDP_*", "EDP_*", "I2C_DISP_*", "MESA_*", "PPBUS_AON"]
+        )
+        disp_comps = (
+            ["J8500", "J6600", "U8400", "U8500", "U7800"]
+            if arch == "ibridge_t2"
+            else ["JP600", "J8500", "J6600", "U5900", "UP800", "U7700"]
+        )
+        candidates.append(
+            {
+                "subsystem": "display_touchid_backlight",
+                "score": min(93, disp_score),
+                "severity": "critical",
+                "title": "Display eDP / TCON / Backlight or Touch ID (Mesa) Bus Fault",
+                "rootCause": (
+                    "Log/symptoms point to Display eDP/TCON, Backlight driver, Ambient Light Sensor, or "
+                    "Touch ID (Mesa) flex interference. A shorted ALSCAM/LCD rail or faulty display/Touch ID "
+                    "flex commonly causes backlight-only hangs after progress bar completion or aborts at 0x1304/0x1332."
+                ),
+                "evidence": _find_evidence_lines(
+                    clean_lines,
+                    ["backlight", "edp", "tcon", "alscam", "mesa", "touch", "display", "0x1304", "0x1308", "0x1332"],
+                ),
+                "targetNets": disp_nets,
+                "targetComponents": disp_comps,
+            }
+        )
+
+    # 11. Battery Gas Gauge / Charger IC / I2C SMBUS Pull-Down (Mid-Restore 80-90% Shutdown)
+    bmu_score = 0
+    if "0x130A" in cp_set or any(tok in low for tok in ("bmu", "gas gauge", "smbus", "i2c_pwr", "charger", "isl9240", "sn2501", "battery health", "battery disconnect")):
+        bmu_score += 80
+    if bmu_score > 0:
+        bmu_nets = (
+            ["PPBUS_G3H", "PPVBAT_G3H_CHGR_REG", "SMC_BC_ACOK", "I2C_PWR_SCL", "I2C_PWR_SDA", "CHGR_*", "PP3V3_G3H_RTC"]
+            if arch == "ibridge_t2"
+            else ["PPBUS_AON", "PPVBAT_AON", "I2C_SMC_PWR_*", "CHGR_*", "PP3V8_AON"]
+        )
+        bmu_comps = ["U7000", "ISL9240", "J6950", "F7000", "Q7030", "Q7040"] if arch == "ibridge_t2" else ["U5200", "U5700", "SN2501", "J5150"]
+        candidates.append(
+            {
+                "subsystem": "battery_charger_smbus",
+                "score": min(92, bmu_score),
+                "severity": "critical",
+                "title": "Battery Gas Gauge (BMU) / Charger IC / I2C Power Bus Fault",
+                "rootCause": (
+                    "Battery management unit (BMU) or charger IC (ISL9240/SN2501) telemetry fault. A failing "
+                    "battery pulling I2C_PWR_SCL/SDA low or unstable charging current frequently causes mid-restore "
+                    "power cuts at 80–90% when RestoreOS spikes CPU + NAND current."
+                ),
+                "evidence": _find_evidence_lines(
+                    clean_lines,
+                    ["0x130a", "bmu", "gas gauge", "smbus", "i2c_pwr", "charger", "isl9240", "sn2501", "battery"],
+                ),
+                "targetNets": bmu_nets,
+                "targetComponents": bmu_comps,
+            }
+        )
+
+    # 12. DRAM / LPDDR Memory Calibration & Training Fault
+    dram_score = 0
+    if any(tok in low for tok in ("lpddr", "dram training", "ddr calibration", "memtest", "memory error", "ram init")):
+        dram_score += 85
+    if dram_score > 0:
+        dram_nets = (
+            ["PP0V9_SLPDDR", "PP1V1_S3", "PP1V8_SLPS2R", "PPBUS_G3H"]
+            if arch == "ibridge_t2"
+            else ["PPVDD_DRAM_S1", "PP1V06_S2", "PP1V25_S2", "PPVDD_SOC_S1", "PP3V8_AON"]
+        )
+        dram_comps = ["U7800", "U1000", "U7000"] if arch == "ibridge_t2" else ["U7700", "U8100", "U0600"]
+        candidates.append(
+            {
+                "subsystem": "dram_lpddr_training",
+                "score": min(94, dram_score),
+                "severity": "critical",
+                "title": "LPDDR / DRAM Calibration or Memory Rail Instability",
+                "rootCause": (
+                    "iBSS/iBoot reported DRAM training or memory initialization failure. Indicates missing or noisy "
+                    "LPDDR supply rail (PP1V1_S3 / PP0V9_SLPDDR / PPVDD_DRAM_S1), cracked solder ball under SoC/RAM, "
+                    "or PMU buck phase failure."
+                ),
+                "evidence": _find_evidence_lines(clean_lines, ["lpddr", "dram", "ddr", "memtest", "memory", "ram"]),
+                "targetNets": dram_nets,
+                "targetComponents": dram_comps,
+            }
+        )
+
+    # 13. Wi-Fi / Bluetooth / PCIe Enumeration Fault
+    wlan_score = 0
+    if "0x1311" in cp_set or any(tok in low for tok in ("update_wlan", "wlan", "bluetooth", "pcie link", "broadcom", "airport")):
+        wlan_score += 78
+    if wlan_score > 0:
+        wlan_nets = ["PP3V3_S2_WLBT", "PP3V3_S4_WLBT", "PP1V8_S2_WLBT", "PCIE_WLBT_*", "PP3V8_AON", "PPBUS_G3H"]
+        wlan_comps = ["U3700", "UW000", "J3700", "U7800", "U7700"]
+        candidates.append(
+            {
+                "subsystem": "wlan_bt_pcie",
+                "score": min(90, wlan_score),
+                "severity": "warning",
+                "title": "Wi-Fi / Bluetooth Module or PCIe Rail Enumeration Fault",
+                "rootCause": (
+                    "RestoreOS or XNU failed to initialize the Wi-Fi/BT PCIe module. Check WLBT 3.3V/1.8V "
+                    "supplies, PCIe AC coupling capacitors, and corrosion around the wireless IC."
+                ),
+                "evidence": _find_evidence_lines(clean_lines, ["0x1311", "wlan", "bluetooth", "pcie", "broadcom", "airport"]),
+                "targetNets": wlan_nets,
+                "targetComponents": wlan_comps,
+            }
+        )
+
     # Sort candidates by score descending
     candidates.sort(key=lambda c: -c["score"])
 
@@ -2179,12 +2505,8 @@ def analyze_failed_device_offline(
     combined_target_comps = _dedupe_preserve(combined_target_comps)
 
     # ------------------------------------------------------------------
-    # Automatic Schematic & Boardview Pulling
+    # Automatic Schematic & Boardview Pulling (or Strict Locked Schematic Mode)
     # ------------------------------------------------------------------
-    lib = schematic_library
-    if lib is None and data_dir is not None:
-        lib = SchematicLibrary(Path(data_dir))
-
     schematic_matches: list[dict[str, Any]] = []
     total_indexed = 0
     if lib is not None:
@@ -2194,10 +2516,16 @@ def analyze_failed_device_offline(
             board_identity=board_identity,
             target_nets=combined_target_nets,
             target_components=combined_target_comps,
+            selected_schematic=locked_schematic_name if strict_schematic_only else None,
         )
 
     boards_searched = list(board_identity["boardNumbers"])
-    if schematic_matches:
+    if locked_entry is not None and strict_schematic_only:
+        coverage_hint = (
+            f"LOCKED strictly to '{locked_entry['filename']}' — diagnosing exclusively from this schematic "
+            f"({locked_entry.get('pageCount', 0)} pages, {locked_entry.get('netCount', 0)} indexed nets)."
+        )
+    elif schematic_matches:
         coverage_hint = (
             f"Automatically matched {len(schematic_matches)} local schematic/boardview file(s) "
             f"for {', '.join(boards_searched or board_identity['modelNumbers'] or ['this board'])}."
@@ -2216,7 +2544,49 @@ def analyze_failed_device_offline(
     # ------------------------------------------------------------------
     # Tailored Bench Diagnostic Steps & Rail Measurements
     # ------------------------------------------------------------------
-    rail_measurements = _build_rail_measurements(primary["subsystem"], arch)
+    rail_measurements: list[dict[str, Any]] = [
+        dict(r) for r in _build_rail_measurements(primary["subsystem"], arch)
+    ]
+
+    # Cross-reference every rail against the matched/locked schematic's real indexed pages
+    if schematic_matches:
+        primary_sm = schematic_matches[0]
+        primary_entry = lib.get_entry_by_filename(primary_sm["filename"]) if lib is not None else None
+        if primary_entry is not None:
+            for rm in rail_measurements:
+                rail_tokens = [tok.strip().upper() for tok in rm["rail"].split("/") if tok.strip()]
+                found_pages: list[int] = []
+                for pg in (primary_entry.get("pages") or []):
+                    p_nets_up = {n.upper() for n in (pg.get("nets") or [])}
+                    p_txt_up = (pg.get("text") or "").upper()
+                    if any(rt in p_nets_up or rt in p_txt_up for rt in rail_tokens):
+                        found_pages.append(int(pg["page"]))
+                rm["foundInSchematic"] = len(found_pages) > 0
+                rm["schematicPages"] = found_pages[:6]
+
+            # In strict single-schematic mode, also surface extra real power rails found directly
+            # on the matched fault pages of THAT schematic so the technician sees the exact board nets!
+            if locked_entry is not None and strict_schematic_only:
+                existing_rails = {r["rail"].upper() for r in rail_measurements}
+                discovered_map: dict[str, list[int]] = {}
+                for pg_hit in primary_sm.get("pages", [])[:8]:
+                    pnum = int(pg_hit["page"])
+                    for net_name in pg_hit.get("matchedNets", []):
+                        up = net_name.upper()
+                        if up.startswith(("PP", "P2V", "P3V", "P1V", "P5V", "P0V")) and not any(up in er for er in existing_rails):
+                            discovered_map.setdefault(up, []).append(pnum)
+                for extra_net, pnums in list(discovered_map.items())[:5]:
+                    rail_measurements.append(
+                        {
+                            "rail": extra_net,
+                            "nominalVoltage": "Verify per schematic",
+                            "diodeModeRef": "Compare vs known-good (no 0.000V short)",
+                            "componentRef": f"{primary_sm['filename']} p.{pnums[0]}",
+                            "notes": f"Extracted directly from locked schematic '{primary_sm['filename']}' on fault-matched page(s) {', '.join(str(p) for p in sorted(set(pnums))[:4])}.",
+                            "foundInSchematic": True,
+                            "schematicPages": sorted(set(pnums))[:6],
+                        }
+                    )
     top_hint = _format_schematic_hint(schematic_matches, combined_target_comps + combined_target_nets)
 
     diagnostic_steps = _build_diagnostic_steps(
@@ -2275,6 +2645,22 @@ def analyze_failed_device_offline(
         },
         "railMeasurements": rail_measurements,
         "diagnosticSteps": diagnostic_steps,
+        "lockedSchematic": (
+            {
+                "filename": locked_entry["filename"],
+                "path": locked_entry["path"],
+                "format": locked_entry["format"],
+                "pageCount": locked_entry["pageCount"],
+                "boardNumbers": locked_entry["boardNumbers"],
+                "modelNumbers": locked_entry["modelNumbers"],
+                "netCount": locked_entry["netCount"],
+                "componentCount": locked_entry["componentCount"],
+                "strictMode": bool(strict_schematic_only),
+                "vaultDir": str(lib.vault_dir) if lib is not None else "",
+            }
+            if locked_entry is not None
+            else None
+        ),
         "localLlmSummary": None,
     }
 

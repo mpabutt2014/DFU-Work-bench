@@ -1925,3 +1925,81 @@ def test_tauri_and_xcode_bundle_manifests_include_all_local_backend_packages():
         assert f"backend/{pkg}" in build_script, (
             f"Local backend package '{pkg}' is imported by server.py but missing from build_macos_apps.sh!"
         )
+
+
+def test_serial_usb_probe_endpoints_and_safety_guards(server_mod, client):
+    """POST /api/serial/usb-probe executes USB-C DFU port probes, blocks active probes during restore (409), and blocks VDM on Intel T2 (400)."""
+    server_mod.state["demo_mode"] = True
+    server_mod.state["active_job"] = None
+    server_mod.state["demo_devices"] = [
+        {
+            "ecid": "0x001E008C26D30026",
+            "productType": "Mac15,6",
+            "boardConfig": "j514sap",
+            "chipId": "0x6030",
+            "boardId": "0x0A",
+            "architecture": "apple_silicon",
+            "mode": "DFU",
+        }
+    ]
+
+    # Passive read-only probe succeeds
+    r_io = client.post("/api/serial/usb-probe", json={"probe": "ioreg_usb_tree"})
+    assert r_io.status_code == 200
+    b_io = r_io.json()
+    assert b_io["ok"] is True
+    assert b_io["passive"] is True
+    assert len(b_io["lines"]) >= 1
+
+    # Active BootROM probe succeeds when no restore job is running
+    r_ir = client.post("/api/serial/usb-probe", json={"probe": "irecovery_bootrom"})
+    assert r_ir.status_code == 200
+    assert r_ir.json()["passive"] is False
+    assert "CPID" in r_ir.json()["output"]
+
+    # While a restore job is running: active probe MUST be blocked (HTTP 409), passive probe STILL allowed (HTTP 200)
+    server_mod.state["active_job"] = {
+        "jobId": "job-usb-guard",
+        "ecid": "0x001E008C26D30026",
+        "mode": "restore",
+        "status": "running",
+    }
+    try:
+        r_blocked = client.post("/api/serial/usb-probe", json={"probe": "irecovery_bootrom"})
+        assert r_blocked.status_code == 409
+
+        r_passive_ok = client.post("/api/serial/usb-probe", json={"probe": "ncm_restore_stats"})
+        assert r_passive_ok.status_code == 200
+        assert "anri0" in r_passive_ok.json()["output"]
+    finally:
+        server_mod.state["active_job"] = None
+
+    # On Intel T2 target, Apple Silicon VDM probes MUST be blocked (HTTP 400)
+    server_mod.state["demo_devices"] = [
+        {
+            "ecid": "0x001C88407F2A0918",
+            "productType": "iBridge2,12",
+            "boardConfig": "j140aap",
+            "chipId": "0x8012",
+            "boardId": "0x37",
+            "architecture": "ibridge_t2",
+            "mode": "DFU",
+        }
+    ]
+    r_vdm_t2 = client.post(
+        "/api/serial/usb-probe",
+        json={"probe": "vdm_serial_enable", "ecid": "0x001C88407F2A0918"},
+    )
+    assert r_vdm_t2.status_code == 400
+
+
+def test_tauri_csp_allows_inline_localhost_pdf_schematics():
+    """Tauri security CSP must permit frame-src and object-src for local 127.0.0.1:8765 PDF schematic previews."""
+    import json
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    tauri_conf = json.loads((repo_root / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
+    csp = tauri_conf["app"]["security"]["csp"]
+    assert "frame-src" in csp and "http://127.0.0.1:8765" in csp
+    assert "object-src" in csp

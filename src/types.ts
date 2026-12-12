@@ -339,7 +339,7 @@ export type SerialCaptureMode = 'attach' | 'reboot_serial' | 'idevicesyslog';
 export interface SerialLogFrame {
   id: string;
   timestamp: string;
-  source: 'uart' | 'syslog' | 'system';
+  source: 'uart' | 'syslog' | 'system' | 'usb-probe';
   line: string;
   severity: SerialSeverity;
   matchedTags: string[];
@@ -610,6 +610,21 @@ export interface RailMeasurementRef {
   diodeModeRef: string;
   componentRef: string;
   notes: string;
+  foundInSchematic?: boolean;
+  schematicPages?: number[];
+}
+
+export interface LockedSchematicInfo {
+  filename: string;
+  path: string;
+  format: string;
+  pageCount: number;
+  boardNumbers: string[];
+  modelNumbers: string[];
+  netCount: number;
+  componentCount: number;
+  strictMode: boolean;
+  vaultDir: string;
 }
 
 export interface AiDiagnosticStep {
@@ -664,6 +679,7 @@ export interface AiBoardAnalysis {
   };
   railMeasurements: RailMeasurementRef[];
   diagnosticSteps: AiDiagnosticStep[];
+  lockedSchematic?: LockedSchematicInfo | null;
   localLlmSummary?: string | null;
 }
 
@@ -690,7 +706,66 @@ export interface AiBrainStatusResponse {
   folders: string[];
   totalSchematics: number;
   supportedBoardCount: number;
+  activeSchematic?: string | null;
+  vaultStorageMode?: string;
   localOllamaAvailable: boolean;
+}
+
+export interface SchematicPreviewPageSummary {
+  page: number;
+  netCount: number;
+  componentCount: number;
+  sampleNets: string[];
+  sampleComponents: string[];
+  snippet: string;
+}
+
+export interface SchematicPreviewDetails {
+  filename: string;
+  path: string;
+  source: 'vault' | 'folder';
+  format: string;
+  sizeBytes: number;
+  pageCount: number;
+  boardNumbers: string[];
+  modelNumbers: string[];
+  codenames: string[];
+  netCount: number;
+  componentCount: number;
+  powerRails: string[];
+  keyComponents: string[];
+  keyPages: SchematicPreviewPageSummary[];
+  indexedAt?: string;
+}
+
+export interface SchematicSearchResponse {
+  filename: string;
+  query: string;
+  totalHits: number;
+  pages: SchematicPageHit[];
+}
+
+export type UsbProbeId =
+  | 'ioreg_usb_tree'
+  | 'usb_pd_power'
+  | 'cfgutil_identity'
+  | 'irecovery_bootrom'
+  | 'vdm_serial_enable'
+  | 'vdm_dfu_trigger'
+  | 'vdm_reboot'
+  | 'ncm_restore_stats'
+  | 'ibridge_logs_tail'
+  | 'idevice_diagnostics';
+
+export interface UsbProbeResponse {
+  ok: boolean;
+  probeId: UsbProbeId;
+  title: string;
+  commandRun: string;
+  passive: boolean;
+  demoMode?: boolean;
+  lines: string[];
+  output: string;
 }
 
 export type WorkbenchPage =
