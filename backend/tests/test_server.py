@@ -1883,3 +1883,45 @@ def test_mounted_ai_router_and_service_report_embeds_offline_ai_analysis(server_
     assert "820-01521" in rep.text
     assert "PPBUS_G3H" in rep.text
     assert "Post-Restore Boot Verification Watchdog" in rep.text
+
+
+def test_tauri_and_xcode_bundle_manifests_include_all_local_backend_packages():
+    """Every local Python package under backend/ imported by server.py MUST be bundled in Tauri & Xcode .app."""
+    import ast
+    import json
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    backend_dir = repo_root / "backend"
+    server_ast = ast.parse((backend_dir / "server.py").read_text(encoding="utf-8"))
+
+    local_pkgs = {
+        p.name
+        for p in backend_dir.iterdir()
+        if p.is_dir() and (p / "__init__.py").is_file() and p.name != "tests"
+    }
+    imported_local_pkgs: set[str] = set()
+    for node in ast.walk(server_ast):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".")[0]
+            if top in local_pkgs:
+                imported_local_pkgs.add(top)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in local_pkgs:
+                    imported_local_pkgs.add(top)
+
+    assert {"core", "routers"}.issubset(imported_local_pkgs)
+
+    tauri_conf = json.loads((repo_root / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
+    resources = tauri_conf["bundle"]["resources"]
+    build_script = (repo_root / "build_macos_apps.sh").read_text(encoding="utf-8")
+
+    for pkg in sorted(imported_local_pkgs):
+        assert any(f"backend/{pkg}/" in r for r in resources), (
+            f"Local backend package '{pkg}' is imported by server.py but missing from src-tauri/tauri.conf.json bundle.resources!"
+        )
+        assert f"backend/{pkg}" in build_script, (
+            f"Local backend package '{pkg}' is imported by server.py but missing from build_macos_apps.sh!"
+        )

@@ -46,6 +46,7 @@
     "resources": [
       "../backend/server.py",
       "../backend/core/*.py",
+      "../backend/routers/*.py",
       "../backend/requirements.txt",
       "../backend/bootstrap_runtime.sh",
       "../version.json"

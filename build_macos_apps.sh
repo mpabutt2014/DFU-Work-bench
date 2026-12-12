@@ -322,6 +322,12 @@ if [[ "${BUILD_XCODE}" -eq 1 ]]; then
     find "${RES_DIR}/backend/core" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
     find "${RES_DIR}/backend/core" -type f -name "*.pyc" -delete 2>/dev/null || true
   fi
+  if [[ -d "${ROOT_DIR}/backend/routers" ]]; then
+    rm -rf "${RES_DIR}/backend/routers"
+    cp -R "${ROOT_DIR}/backend/routers" "${RES_DIR}/backend/routers"
+    find "${RES_DIR}/backend/routers" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+    find "${RES_DIR}/backend/routers" -type f -name "*.pyc" -delete 2>/dev/null || true
+  fi
   if [[ -f "${ROOT_DIR}/backend/requirements.txt" ]]; then
     cp "${ROOT_DIR}/backend/requirements.txt" "${RES_DIR}/backend/requirements.txt"
   fi
