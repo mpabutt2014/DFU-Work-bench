@@ -2972,14 +2972,23 @@ export function App() {
     }
     if (previewMode && !bridgeOnline) {
       setSerialActive(true);
-      setSerialPort(port || '/dev/cu.debug-console (Lab Preview)');
+      const previewPortMap: Record<SerialCaptureMode, string> = {
+        usbc_dfu_stream: 'usb-c:dfu-log-stream (Cable Only)',
+        usbc_port_watch: 'usb-c:port-ncm-watch (Cable Only)',
+        ibridge_tail_stream: 'usb-c:ibridge-tail (Cable Only)',
+        iboot_usb_console: 'usb-c:iboot-irecovery (Cable Only)',
+        attach: port || '/dev/cu.debug-console (Lab Preview)',
+        reboot_serial: port || '/dev/cu.debug-console (Lab Preview)',
+        idevicesyslog: 'usbmuxd:idevicesyslog (Lab Preview)',
+      };
+      setSerialPort(previewPortMap[mode] || port || 'usb-c:dfu-log-stream');
       setSerialFrames((prev) => [
         ...prev,
         {
           id: `sys-${Date.now()}`,
           timestamp: new Date().toISOString(),
           source: 'system',
-          line: `Attached ${mode} stream at ${serialBaudrate} baud (Lab Preview)`,
+          line: `Started ${mode} (${previewPortMap[mode]}) — Lab Preview`,
           severity: 'info',
           matchedTags: [],
         },

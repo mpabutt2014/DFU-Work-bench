@@ -2003,3 +2003,177 @@ def test_tauri_csp_allows_inline_localhost_pdf_schematics():
     csp = tauri_conf["app"]["security"]["csp"]
     assert "frame-src" in csp and "http://127.0.0.1:8765" in csp
     assert "object-src" in csp
+
+
+def test_pure_usbc_cable_stream_modes_work_on_both_intel_t2_and_apple_silicon(server_mod, client):
+    """All 4 pure USB-C cable-only stream modes work with zero extra hardware on BOTH Intel T2 and Apple Silicon."""
+    server_mod.state["demo_mode"] = True
+    server_mod.state["active_job"] = None
+    t2_ecid = "0x001C88407F2A0918"
+    as_ecid = "0x000F9210A47B1104"
+
+    for ecid in (t2_ecid, as_ecid):
+        for mode in ("usbc_dfu_stream", "usbc_port_watch", "ibridge_tail_stream", "iboot_usb_console"):
+            r = client.post("/api/serial/start", json={"mode": mode, "ecid": ecid})
+            assert r.status_code == 200, f"Expected 200 for {mode} on {ecid}, got {r.status_code}: {r.text}"
+            body = r.json()
+            assert body["ok"] is True
+            assert body["mode"] == mode
+            assert body["logFile"].endswith(".log")
+            client.post("/api/serial/stop")
+
+    # During an active restore: passive usbc_dfu_stream stays allowed (200), active iboot_usb_console is blocked (409)
+    server_mod.state["active_job"] = {
+        "jobId": "job-stream-guard",
+        "ecid": t2_ecid,
+        "mode": "restore",
+        "status": "running",
+    }
+    try:
+        r_passive = client.post("/api/serial/start", json={"mode": "usbc_dfu_stream", "ecid": t2_ecid})
+        assert r_passive.status_code == 200
+        client.post("/api/serial/stop")
+
+        r_blocked = client.post("/api/serial/start", json={"mode": "iboot_usb_console", "ecid": t2_ecid})
+        assert r_blocked.status_code == 409
+    finally:
+        server_mod.state["active_job"] = None
+        client.post("/api/serial/stop")
+
+
+def test_iboot_usb_console_interactive_send_and_security_guards(server_mod, client, monkeypatch):
+    """Interactive pure USB-C iBoot console routes allow-listed commands to irecovery -g/-c and blocks unsafe inputs/active restores."""
+    server_mod.state["demo_mode"] = True
+    server_mod.state["active_job"] = None
+
+    r_start = client.post("/api/serial/start", json={"mode": "iboot_usb_console", "ecid": "0x000F9210A47B1104"})
+    assert r_start.status_code == 200
+
+    # Valid allow-listed commands succeed
+    r_ok = client.post("/api/serial/send", json={"command": "getenv boot-args"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["ok"] is True
+    assert "boot-args" in r_ok.json()["output"]
+
+    r_set = client.post("/api/serial/send", json={"command": "setenv auto-boot true"})
+    assert r_set.status_code == 200
+
+    # Unsafe / non-allow-listed / shell-injection commands MUST return HTTP 400
+    for bad_cmd in ("rm -rf /; reboot", "getenv boot-args | cat", "gobble", "setenv boot-args ", "nand_erase"):
+        r_bad = client.post("/api/serial/send", json={"command": bad_cmd})
+        assert r_bad.status_code == 400, f"Expected HTTP 400 for unsafe iBoot command {bad_cmd!r}"
+
+    # Active restore guard MUST return HTTP 409
+    server_mod.state["active_job"] = {
+        "jobId": "job-iboot-tx-guard",
+        "ecid": "0x000F9210A47B1104",
+        "mode": "revive",
+        "status": "running",
+    }
+    try:
+        r_guard = client.post("/api/serial/send", json={"command": "getenv auto-boot"})
+        assert r_guard.status_code == 409
+    finally:
+        server_mod.state["active_job"] = None
+
+    # Live macOS routing: getenv <var> -> irecovery -g <var>; saveenv -> irecovery -c saveenv
+    cmd_calls: list[list[str]] = []
+
+    async def fake_run_cmd(args, timeout=10.0):
+        cmd_calls.append(list(args))
+        if "-g" in args:
+            return 0, "-v keepsyms=1", ""
+        return 0, "saved", ""
+
+    monkeypatch.setattr(server_mod, "IS_MACOS", True)
+    monkeypatch.setattr(server_mod, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(
+        server_mod,
+        "resolve_tool_binary",
+        lambda name: "/opt/homebrew/bin/irecovery" if name == "irecovery" else None,
+    )
+    server_mod.state["demo_mode"] = False
+    server_mod.state["serial_active"] = True
+    server_mod.state["serial_mode"] = "iboot_usb_console"
+
+    r_live_g = client.post("/api/serial/send", json={"command": "getenv boot-args"})
+    assert r_live_g.status_code == 200
+    assert cmd_calls[-1] == ["/opt/homebrew/bin/irecovery", "-g", "boot-args"]
+
+    r_live_c = client.post("/api/serial/send", json={"command": "saveenv"})
+    assert r_live_c.status_code == 200
+    assert cmd_calls[-1] == ["/opt/homebrew/bin/irecovery", "-c", "saveenv"]
+
+    client.post("/api/serial/stop")
+
+
+def test_new_pure_usbc_cable_probes_and_helpers(server_mod, client):
+    """All 6 new pure USB-C cable probes work cleanly with strict passive vs active restore guards and checkpoint hints."""
+    server_mod.state["demo_mode"] = True
+    server_mod.state["active_job"] = None
+
+    # All 6 new probes succeed when idle
+    passive_new = ("amp_unified_log_pull", "usb_kernel_events_pull", "checkpoint_timeline_pull", "panic_crash_logs_pull")
+    for probe in passive_new:
+        r = client.post("/api/serial/usb-probe", json={"probe": probe})
+        assert r.status_code == 200, f"Failed {probe}: {r.text}"
+        body = r.json()
+        assert body["ok"] is True
+        assert body["passive"] is True
+        assert len(body["lines"]) >= 1
+
+    r_env = client.post("/api/serial/usb-probe", json={"probe": "iboot_env_pull"})
+    assert r_env.status_code == 200
+    assert r_env.json()["passive"] is False
+    assert "auto-boot" in r_env.json()["output"]
+
+    r_cmd = client.post("/api/serial/usb-probe", json={"probe": "iboot_cmd_exec", "arg": "printenv"})
+    assert r_cmd.status_code == 200
+    assert r_cmd.json()["passive"] is False
+
+    # Shell injection via iboot_cmd_exec arg MUST fail with HTTP 400
+    r_inj = client.post("/api/serial/usb-probe", json={"probe": "iboot_cmd_exec", "arg": "getenv; id"})
+    assert r_inj.status_code == 400
+
+    # During active restore: 4 passive probes still HTTP 200, 2 active iBoot probes blocked with HTTP 409
+    server_mod.state["active_job"] = {
+        "jobId": "job-new-probes",
+        "ecid": "0x001C88407F2A0918",
+        "mode": "restore",
+        "status": "running",
+    }
+    try:
+        for probe in passive_new:
+            assert client.post("/api/serial/usb-probe", json={"probe": probe}).status_code == 200
+        assert client.post("/api/serial/usb-probe", json={"probe": "iboot_env_pull"}).status_code == 409
+        assert client.post("/api/serial/usb-probe", json={"probe": "iboot_cmd_exec", "arg": "getenv"}).status_code == 409
+    finally:
+        server_mod.state["active_job"] = None
+
+    # Verify ioreg snapshot parser & checkpoint timeline decoder directly
+    sample_ioreg = """
+    +-o Apple Mobile Device (Recovery Mode)@01100000 <class IOUSBHostDevice>
+      {
+        "idVendor" = 1452
+        "idProduct" = 4737
+        "locationID" = 17825792
+        "Device Speed" = 2
+        "USB Serial Number" = "CPID:8012 CPRV:10 CPFM:03 SCEP:01 BDID:37 ECID:001C88407F2A0918"
+      }
+    """
+    snaps = server_mod._parse_ioreg_apple_usb_snapshot(sample_ioreg)
+    assert len(snaps) == 1
+    assert snaps[0]["pidHex"] == "0x1281"
+    assert "Recovery" in snaps[0]["modeLabel"]
+    assert "480 Mbps" in snaps[0]["speed"]
+    assert "CPID:8012" in snaps[0]["serialString"]
+
+    timeline = server_mod._extract_checkpoint_timeline(
+        "Started checkpoint id: 0x60E (update_NAND_firmware)\n"
+        "update_aht failed at 0x130C status 0xE00002C0\n"
+        "Completed checkpoint 0x132F (await_update_se)\n"
+    )
+    assert len(timeline) == 3
+    assert "PP2V5_NAND" in timeline[0]
+    assert "Trackpad / IPD" in timeline[1]
+    assert "Stockholm Secure Element" in timeline[2]

@@ -365,7 +365,15 @@ class RestoreRequest(BaseModel):
 
 
 class SerialStartRequest(BaseModel):
-    mode: Literal["attach", "reboot_serial", "idevicesyslog"] = "attach"
+    mode: Literal[
+        "usbc_dfu_stream",
+        "usbc_port_watch",
+        "ibridge_tail_stream",
+        "iboot_usb_console",
+        "attach",
+        "reboot_serial",
+        "idevicesyslog",
+    ] = "usbc_dfu_stream"
     port: Optional[str] = None
     baudrate: Literal[115200, 230400, 460800, 921600] = 115200
     ecid: Optional[str] = None
@@ -9426,6 +9434,195 @@ async def get_serial_ports() -> dict[str, Any]:
     }
 
 
+_IBOOT_USB_ALLOWED_PREFIXES = (
+    "getenv",
+    "printenv",
+    "setenv auto-boot ",
+    "setenv boot-args ",
+    "saveenv",
+    "help",
+    "devicetree",
+    "reboot",
+    "fsboot",
+    "go",
+    "bgcolor",
+    "diags",
+    "syscfg",
+)
+
+_CHECKPOINT_DECODE_HINTS: dict[str, str] = {
+    "0x60e": "NAND / ANS2 storage firmware update (PP2V5_NAND / U8600)",
+    "0x667": "MacEFI SPI ROM firmware commit (PP3V3_G3H / U6100 SPI)",
+    "0x1304": "Display TCON / eDP / Touch ID firmware handoff (J8500 / PP3V3_S0SW_LCD)",
+    "0x130a": "Battery Management Unit (BMU) / Charger SMBUS update (U7000 / I2C_PWR)",
+    "0x130c": "Trackpad / IPD / AHT flex firmware update (J6700 / PP3V3_S4_TPAD)",
+    "0x1311": "Wi-Fi / Bluetooth PCIe module update (WLAN / BT radio)",
+    "0x132f": "Stockholm Secure Element (SE) personalization & TSS ticket commit",
+    "0x1330": "Touch Bar / DFR / Embedded controller firmware update",
+}
+
+
+def _validate_iboot_usb_command(raw_cmd: str) -> str:
+    """Strictly validate an iBoot USB command before passing to irecovery -c (blocks shell metacharacters)."""
+    clean = (raw_cmd or "").strip()
+    if not clean or len(clean) > 120:
+        raise HTTPException(status_code=400, detail="iBoot command must be 1–120 characters.")
+    if any(ch in clean for ch in (";", "|", "&", "$", "`", "\n", "\r", ">", "<")):
+        raise HTTPException(status_code=400, detail="Invalid control characters in iBoot command.")
+    low = clean.lower()
+    allowed = False
+    for pref in _IBOOT_USB_ALLOWED_PREFIXES:
+        if pref.endswith(" "):
+            if low.startswith(pref) and len(low) > len(pref):
+                allowed = True
+                break
+        elif low == pref or low.startswith(pref + " "):
+            allowed = True
+            break
+    if not allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"iBoot USB command '{clean}' is not in the safe allow-list. "
+                "Allowed: getenv, getenv <var>, printenv, setenv auto-boot <true|false>, saveenv, devicetree, help, fsboot, diags, syscfg, reboot."
+            ),
+        )
+    return clean
+
+
+def _parse_ioreg_apple_usb_snapshot(out: str) -> list[dict[str, str]]:
+    """Parse passive ioreg -p IOUSB output for Apple (VID 0x05AC) devices."""
+    pid_labels = {
+        0x1227: "BootROM DFU (0x1227)",
+        0x1281: "Recovery / iBoot (0x1281)",
+        0x1881: "RestoreOS (0x1881)",
+        0x1901: "Apple Silicon BootedOS (0x1901)",
+        0x1905: "Apple Bridge / T2 BootedOS (0x1905)",
+    }
+    spd_map = {
+        "0": "1.5 Mbps",
+        "1": "12 Mbps",
+        "2": "480 Mbps (High-Speed)",
+        "3": "5 Gbps (SuperSpeed)",
+        "4": "10 Gbps (SuperSpeed+)",
+    }
+    found: list[dict[str, str]] = []
+    for blk in re.split(r"\n\s*\+-o\s+", out or ""):
+        m_vid = re.search(r'"idVendor"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+        if not m_vid or int(m_vid.group(1), 0) != 0x05AC:
+            continue
+        first_line = blk.splitlines()[0].strip().split("<")[0].strip() if blk.splitlines() else "Apple USB Device"
+        m_pid = re.search(r'"idProduct"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+        m_loc = re.search(r'"locationID"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+        m_ser = re.search(r'"USB Serial Number"\s*=\s*"([^"]+)"', blk)
+        m_spd = re.search(r'"Device Speed"\s*=\s*(\d+)', blk)
+        pid = int(m_pid.group(1), 0) if m_pid else 0
+        found.append(
+            {
+                "name": first_line,
+                "pidHex": f"0x{pid:04X}",
+                "modeLabel": pid_labels.get(pid, f"PID 0x{pid:04X}"),
+                "location": f"0x{int(m_loc.group(1), 0):08X}" if m_loc else "Unknown",
+                "speed": spd_map.get(m_spd.group(1), "Unknown") if m_spd else "Unknown",
+                "serialString": m_ser.group(1) if m_ser else "",
+            }
+        )
+    return found
+
+
+def _read_recent_panic_and_crash_summaries(max_files: int = 8) -> list[str]:
+    """Read headers & fault lines from recent macOS/BridgeOS .panic and .ips diagnostic reports."""
+    if not IS_MACOS or state.get("demo_mode"):
+        return []
+    dirs = [
+        Path("/Library/Logs/DiagnosticReports"),
+        Path.home() / "Library" / "Logs" / "DiagnosticReports",
+    ]
+    candidates: list[Path] = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for pat in ("*.panic", "*.ips", "*BridgeOS*", "*AMPDevices*", "*iBridge*"):
+                for fp in d.glob(pat):
+                    if fp.is_file():
+                        candidates.append(fp)
+        except Exception:
+            continue
+    # Deduplicate and sort newest first
+    unique: dict[str, Path] = {str(p): p for p in candidates}
+    ordered = sorted(
+        unique.values(),
+        key=lambda x: x.stat().st_mtime if x.exists() else 0.0,
+        reverse=True,
+    )[:max_files]
+    out: list[str] = []
+    for fp in ordered:
+        try:
+            mtime_iso = datetime.fromtimestamp(fp.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            out.append(f"=== {fp.name} ({mtime_iso}) ===")
+            text = fp.read_text(encoding="utf-8", errors="replace")[:4000]
+            interesting = [
+                ln.strip()
+                for ln in text.splitlines()
+                if any(
+                    k in ln.lower()
+                    for k in (
+                        "panic(",
+                        "panicstring",
+                        "debugger message",
+                        "product",
+                        "build",
+                        "macososversion",
+                        "bridgeos",
+                        "soc",
+                        "ans2",
+                        "sep",
+                        "pmgr",
+                        "i2c",
+                        "exception",
+                        "termination",
+                        "amrestore",
+                    )
+                )
+            ][:8]
+            if interesting:
+                for ln in interesting:
+                    out.append(f"  {ln[:220]}")
+            else:
+                first_lines = [ln.strip()[:180] for ln in text.splitlines() if ln.strip()][:3]
+                for ln in first_lines:
+                    out.append(f"  {ln}")
+        except Exception:
+            continue
+    return out
+
+
+def _extract_checkpoint_timeline(raw_text: str) -> list[str]:
+    """Extract Apple restore checkpoints and AMRestore errors with hardware subsystem hints."""
+    lines_out: list[str] = []
+    seen_last = ""
+    for ln in (raw_text or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        low = s.lower()
+        m_cp = re.search(r"(0x[0-9a-fA-F]{3,4})", s)
+        is_cp = "checkpoint" in low or "update_" in low or "amrestoreerrordomain" in low or "restoreos" in low or "bootedos" in low or "personaliz" in low or "status 0xe000" in low or "error " in low
+        if not is_cp:
+            continue
+        if s == seen_last:
+            continue
+        seen_last = s
+        hint = ""
+        if m_cp:
+            code_low = m_cp.group(1).lower()
+            if code_low in _CHECKPOINT_DECODE_HINTS:
+                hint = f"  <-- [{_CHECKPOINT_DECODE_HINTS[code_low]}]"
+        lines_out.append(f"{s[:240]}{hint}")
+    return lines_out[-60:]
+
+
 @app.post("/api/serial/start")
 async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
     canonical_ecid_guard = normalize_ecid(req.ecid) if req.ecid else None
@@ -9434,6 +9631,14 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
         refresh_if_empty=bool(state["demo_mode"]),
     )
     workflow_profile = build_device_workflow_profile(target_device)
+
+    # Cable-only USB-C streams (usbc_dfu_stream, usbc_port_watch, ibridge_tail_stream, iboot_usb_console)
+    # require ZERO extra hardware and work on BOTH Apple Silicon & Intel T2 Macs!
+    if req.mode == "iboot_usb_console" and _is_restore_job_running():
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot attach interactive USB-C iBoot console while a DFU restore/revive is running. Use 'Stream USB-C Boot & Restore Logs' (100% passive) instead.",
+        )
 
     if req.mode in ("attach", "reboot_serial"):
         if target_device is not None and workflow_profile["profileId"] in ("intel_t2", "ios"):
@@ -9467,14 +9672,14 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
 
     await stop_serial_stream_internal()
 
-    if req.port and not state["demo_mode"]:
+    if req.port and not state["demo_mode"] and req.mode in ("attach", "reboot_serial"):
         if not SERIAL_PORT_RE.match(req.port):
             raise HTTPException(status_code=400, detail="Serial port must be a valid /dev/cu.* path.")
 
     tag_prefix = (req.serialNumber or req.ecid or "apple_target").replace("0x", "")
     tag_prefix = re.sub(r"[^A-Za-z0-9_-]", "", tag_prefix)[:32] or "apple_target"
     ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    log_filename = f"{tag_prefix}_{ts_slug}.log"
+    log_filename = f"{tag_prefix}_{req.mode}_{ts_slug}.log"
     log_path = validate_safe_path(SERIAL_LOGS_DIR, log_filename, ".log")
 
     state["serial_active"] = True
@@ -9487,27 +9692,251 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
             ecid=canonical_ecid,
             action="serial",
             status="info",
-            summary=f"Started {req.mode} log capture ({req.baudrate} baud) -> {log_filename}",
+            summary=f"Started {req.mode} cable log capture -> {log_filename}",
             log_file=log_filename,
         )
 
     async def _demo_serial_runner() -> None:
         with log_path.open("a", encoding="utf-8") as log_fh:
-            state["serial_port"] = "/dev/cu.debug-console"
-            await emit_serial_frame(
-                "system",
-                f"macvdmtool {'reboot serial' if req.mode == 'reboot_serial' else 'serial'} -> 1.2V UART debug console enabled (115200 8N1)",
-                log_fh,
+            mode_labels = {
+                "usbc_dfu_stream": ("usb-c:dfu-log-stream", "Live USB-C DFU / RestoreOS / iBoot Unified Stream active (Zero extra hardware · Passive)"),
+                "usbc_port_watch": ("usb-c:port-ncm-watch", "Live USB-C DFU Port Enumeration & anri0 NCM Monitor active (Zero extra hardware · Passive)"),
+                "ibridge_tail_stream": ("usb-c:ibridge-tail", "Live iBridgeUpdater / Restore Log Tailer active (Zero extra hardware · Passive)"),
+                "iboot_usb_console": ("usb-c:iboot-irecovery", "Interactive Pure USB-C iBoot Console active via irecovery (Zero extra hardware) — type getenv, printenv, devicetree, reboot"),
+                "idevicesyslog": ("usbmuxd:idevicesyslog", "Attached to idevicesyslog stream over USB..."),
+            }
+            port_lbl, banner = mode_labels.get(
+                req.mode,
+                ("/dev/cu.debug-console", f"macvdmtool {'reboot serial' if req.mode == 'reboot_serial' else 'serial'} -> 1.2V UART debug console enabled ({req.baudrate} 8N1)"),
             )
+            state["serial_port"] = port_lbl
+            await emit_serial_frame("system", banner, log_fh)
+            if req.mode == "iboot_usb_console":
+                await emit_serial_frame("usb-probe", "CPID: 0x8122  BDID: 0x0A  ECID: 0x001E008C26D30026  MODE: Recovery (0x1281)", log_fh)
+                await emit_serial_frame("usb-probe", "SRTG: iBoot-11881.41.5  CPFM: 0x03  PROD: true  auto-boot=true", log_fh)
+                while state["serial_active"]:
+                    await asyncio.sleep(0.5)
+                return
+            demo_feed = (
+                [
+                    "[AMPDevicesAgent] Target enumerated over USB-C DFU port: VID=0x05AC PID=0x1227 (BootROM DFU) @480Mbps",
+                    "[AMRestore] Sending iBSS -> iBEC over USB-C DFU endpoint...",
+                    "[IOUSBHost] Target transitioned PID 0x1227 (DFU) -> 0x1881 (RestoreOS) on anri0 USB-NCM",
+                    "[iBridgeUpdater] Started checkpoint id: 0x60E (update_NAND_firmware) — ANS2 healthy",
+                    "[iBridgeUpdater] Started checkpoint id: 0x132F (await_update_se) — Stockholm SE TSS OK",
+                    "[AMPDevicesAgent] RestoreOS ASR transfer 240.0 MB TX (anri0 Oerrs=0) -> sealing BootedOS",
+                ]
+                if req.mode in ("usbc_dfu_stream", "usbc_port_watch", "ibridge_tail_stream")
+                else DEMO_SERIAL_LINES
+            )
+            frame_src = "usb-probe" if req.mode in ("usbc_dfu_stream", "usbc_port_watch", "ibridge_tail_stream") else ("syslog" if req.mode == "idevicesyslog" else "uart")
             idx = 0
             while state["serial_active"]:
-                line = DEMO_SERIAL_LINES[idx % len(DEMO_SERIAL_LINES)]
-                await emit_serial_frame("uart" if req.mode != "idevicesyslog" else "syslog", line, log_fh)
+                line = demo_feed[idx % len(demo_feed)]
+                await emit_serial_frame(frame_src, line, log_fh)
                 idx += 1
-                await asyncio.sleep(0.85)
+                await asyncio.sleep(0.95)
 
     async def _native_serial_runner() -> None:
         with log_path.open("a", encoding="utf-8") as log_fh:
+            # --- 1. Pure USB-C Cable Live Unified DFU / iBoot / RestoreOS / Kernel Stream (Zero Extra Hardware) ---
+            if req.mode == "usbc_dfu_stream":
+                state["serial_port"] = "usb-c:dfu-log-stream"
+                await emit_serial_frame(
+                    "system",
+                    f"Pure USB-C Cable Live Log Stream active (AMPDevicesAgent / AMRestore / iBridgeUpdater / usbmuxd / AppleHPM / IOUSB) — Zero extra hardware. Recording -> ./serial_logs/{log_filename}",
+                    log_fh,
+                )
+                predicate = (
+                    'process IN {"AMPDevicesAgent", "AMPDeviceDiscoveryAgent", "iBridgeUpdater", "usbmuxd", '
+                    '"Apple Configurator", "MobileDeviceUpdater", "mobiledevice", "cfgutil"} '
+                    'OR subsystem BEGINSWITH "com.apple.MobileDevice" '
+                    'OR subsystem BEGINSWITH "com.apple.amp" '
+                    'OR eventMessage CONTAINS[c] "AMRestore" '
+                    'OR eventMessage CONTAINS[c] "RestoreOS" '
+                    'OR eventMessage CONTAINS[c] "iBoot" '
+                    'OR eventMessage CONTAINS[c] "AppleHPM" '
+                    'OR eventMessage CONTAINS[c] "0x1227" '
+                    'OR eventMessage CONTAINS[c] "0x1281" '
+                    'OR eventMessage CONTAINS[c] "0x1881"'
+                )
+                proc = None
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "/usr/bin/log",
+                        "stream",
+                        "--style",
+                        "compact",
+                        "--predicate",
+                        predicate,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                    )
+                    state["serial_proc"] = proc
+                    assert proc.stdout is not None
+                    while state["serial_active"]:
+                        raw = await proc.stdout.readline()
+                        if not raw:
+                            break
+                        decoded = raw.decode("utf-8", errors="replace").rstrip()
+                        if decoded and not decoded.startswith("Filtering the log data"):
+                            await emit_serial_frame("usb-probe", decoded, log_fh)
+                except Exception as exc:
+                    await emit_serial_frame("system", f"error: macOS unified log stream failed: {exc}", log_fh)
+                finally:
+                    await _terminate_subprocess(proc, timeout=2.0)
+                    state["serial_proc"] = None
+                    state["serial_active"] = False
+                    state["serial_port"] = None
+                return
+
+            # --- 2. Pure USB-C DFU Port Enumeration & RestoreOS NCM Live Monitor (Zero Extra Hardware · 100% Passive) ---
+            if req.mode == "usbc_port_watch":
+                state["serial_port"] = "usb-c:port-ncm-watch"
+                await emit_serial_frame(
+                    "system",
+                    f"Pure USB-C Port & RestoreOS NCM Monitor started (100% passive ioreg + netstat anri0 — safe during active restores). Recording -> ./serial_logs/{log_filename}",
+                    log_fh,
+                )
+                last_sig = ""
+                last_tx = -1
+                last_ts = time.monotonic()
+                try:
+                    while state["serial_active"]:
+                        rc_io, out_io, _ = await run_cmd(["/usr/sbin/ioreg", "-p", "IOUSB", "-w0", "-l"], timeout=3.5)
+                        devs = _parse_ioreg_apple_usb_snapshot(out_io) if rc_io == 0 else []
+                        sig = "|".join(f"{d['pidHex']}@{d['location']}@{d['speed']}" for d in devs)
+                        if sig != last_sig:
+                            last_sig = sig
+                            if not devs:
+                                await emit_serial_frame("usb-probe", "[USB-C Port] No Apple target (VID 0x05AC) currently enumerated on DFU port.", log_fh)
+                            else:
+                                for d in devs:
+                                    await emit_serial_frame(
+                                        "usb-probe",
+                                        f"[USB-C Transition] {d['name']} -> {d['modeLabel']} | Location={d['location']} | Speed={d['speed']}",
+                                        log_fh,
+                                    )
+                                    if d["serialString"]:
+                                        await emit_serial_frame("usb-probe", f"  BootROM / USB Serial String: {d['serialString']}", log_fh)
+
+                        rc_ns, out_ns, _ = await run_cmd(["/usr/sbin/netstat", "-ibn"], timeout=2.5)
+                        if rc_ns == 0 and out_ns:
+                            now_t = time.monotonic()
+                            for ln in out_ns.splitlines():
+                                if ln.startswith("anri") and "Link#" in ln:
+                                    cols = ln.split()
+                                    if len(cols) >= 10 and cols[9].isdigit():
+                                        obytes = int(cols[9])
+                                        ibytes = int(cols[6]) if cols[6].isdigit() else 0
+                                        oerrs = cols[8]
+                                        if last_tx != obytes:
+                                            dt = max(0.2, now_t - last_ts)
+                                            rate_mbps = ((obytes - last_tx) / (1024 * 1024) / dt) if last_tx >= 0 and obytes >= last_tx else 0.0
+                                            last_tx = obytes
+                                            last_ts = now_t
+                                            await emit_serial_frame(
+                                                "usb-probe",
+                                                f"[RestoreOS NCM {cols[0]}] TX={obytes / (1024 * 1024):.2f} MB ({rate_mbps:.2f} MB/s) | RX={ibytes / (1024 * 1024):.2f} MB | Oerrs={oerrs}",
+                                                log_fh,
+                                            )
+                                    break
+                        await asyncio.sleep(1.5)
+                finally:
+                    state["serial_active"] = False
+                    state["serial_port"] = None
+                return
+
+            # --- 3. Pure USB-C Live iBridgeUpdater / Restore File Tailer (Zero Extra Hardware · 100% Passive) ---
+            if req.mode == "ibridge_tail_stream":
+                state["serial_port"] = "usb-c:ibridge-tail"
+                logs_dir = Path.home() / "Library" / "Logs" / "iBridge Updater Logs"
+                await emit_serial_frame(
+                    "system",
+                    f"Watching {logs_dir} for live iBridgeUpdater / Restore checkpoints (Zero extra hardware). Recording -> ./serial_logs/{log_filename}",
+                    log_fh,
+                )
+                current_file: Optional[Path] = None
+                file_offset = 0
+                try:
+                    while state["serial_active"]:
+                        newest: Optional[Path] = None
+                        if logs_dir.is_dir():
+                            cands = sorted(
+                                logs_dir.glob("iBridgeUpdater-*.log"),
+                                key=lambda x: x.stat().st_mtime if x.exists() else 0.0,
+                                reverse=True,
+                            )
+                            if cands:
+                                newest = cands[0]
+                        if newest is not None and newest != current_file:
+                            current_file = newest
+                            raw_bytes = newest.read_bytes()
+                            file_offset = len(raw_bytes)
+                            raw_init = raw_bytes.decode("utf-8", errors="replace")
+                            await emit_serial_frame("system", f"Tailing {newest.name} (showing latest 25 lines + live updates)...", log_fh)
+                            for ln in raw_init.splitlines()[-25:]:
+                                if ln.strip():
+                                    await emit_serial_frame("usb-probe", ln.strip(), log_fh)
+                        elif current_file is not None and current_file.is_file():
+                            size_now = current_file.stat().st_size
+                            if size_now > file_offset:
+                                with current_file.open("rb") as fh:
+                                    fh.seek(file_offset)
+                                    chunk = fh.read(size_now - file_offset)
+                                file_offset = size_now
+                                for ln in chunk.decode("utf-8", errors="replace").splitlines():
+                                    if ln.strip():
+                                        await emit_serial_frame("usb-probe", ln.strip(), log_fh)
+                        await asyncio.sleep(1.0)
+                finally:
+                    state["serial_active"] = False
+                    state["serial_port"] = None
+                return
+
+            # --- 4. Pure USB-C Interactive iBoot Console via irecovery (Zero Extra Hardware!) ---
+            if req.mode == "iboot_usb_console":
+                irec_bin = resolve_tool_binary("irecovery")
+                if not irec_bin:
+                    await emit_serial_frame(
+                        "system",
+                        "error: irecovery is not installed. Install libirecovery via Helper Tools Manager to run Pure USB-C iBoot Console.",
+                        log_fh,
+                    )
+                    state["serial_active"] = False
+                    return
+                state["serial_port"] = "usb-c:iboot-irecovery"
+                await emit_serial_frame(
+                    "system",
+                    f"Pure USB-C Interactive iBoot Console attached via {irec_bin} (Zero extra hardware). Pulling BootROM/iBoot identity...",
+                    log_fh,
+                )
+                rc_q, out_q, err_q = await run_cmd([irec_bin, "-q"], timeout=6.0)
+                combined_q = (out_q or "") + ("\n" + err_q if err_q else "")
+                q_lines = [ln.strip() for ln in combined_q.splitlines() if ln.strip()]
+                if q_lines:
+                    for ln in q_lines:
+                        await emit_serial_frame("usb-probe", ln, log_fh)
+                else:
+                    await emit_serial_frame(
+                        "system",
+                        f"warn: irecovery -q returned rc={rc_q}. Connect MacBook via USB-C DFU port in DFU (0x1227) or Recovery/iBoot (0x1281).",
+                        log_fh,
+                    )
+                await emit_serial_frame(
+                    "system",
+                    "Ready for Pure USB-C iBoot commands (in Recovery 0x1281): getenv, getenv boot-args, getenv auto-boot, getenv serial-number, setenv auto-boot true, saveenv, reboot.",
+                    log_fh,
+                )
+                try:
+                    while state["serial_active"]:
+                        await asyncio.sleep(0.5)
+                finally:
+                    state["serial_active"] = False
+                    state["serial_port"] = None
+                return
+
+            # --- 5. Optional iOS/iPadOS idevicesyslog ---
             if req.mode == "idevicesyslog":
                 syslog_bin = resolve_tool_binary("idevicesyslog")
                 if not syslog_bin:
@@ -9537,6 +9966,7 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
                     state["serial_port"] = None
                 return
 
+            # --- 6. Optional External 1.2V Hardware UART Adapter (attach / reboot_serial) ---
             subcmd: Literal["serial", "reboot_serial"] = "reboot_serial" if req.mode == "reboot_serial" else "serial"
             await emit_serial_frame("system", f"Sending USB-PD VDM via macvdmtool ({subcmd})...", log_fh)
             rc, out, err = await run_macvdmtool(subcmd, use_elevation=req.useElevation)
@@ -9561,7 +9991,7 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
             if not selected_port:
                 await emit_serial_frame(
                     "system",
-                    "error: No /dev/cu.debug-console or /dev/cu.usbserial* device detected. Check cable & DFU port.",
+                    "error: No /dev/cu.debug-console or /dev/cu.usbserial* hardware UART adapter detected. Use 'Stream USB-C Boot & Restore Logs' or 'Open USB-C iBoot Console' for zero-extra-hardware USB-C DFU logging.",
                     log_fh,
                 )
                 state["serial_active"] = False
@@ -9616,7 +10046,53 @@ async def start_serial_stream(req: SerialStartRequest) -> dict[str, Any]:
 @app.post("/api/serial/send")
 async def send_serial_command(req: SerialSendRequest) -> dict[str, Any]:
     if not state.get("serial_active"):
-        raise HTTPException(status_code=400, detail="Serial stream is not active. Attach UART console first.")
+        raise HTTPException(
+            status_code=400,
+            detail="Console is not active. Click 'Open USB-C iBoot Console' (cable-only) or attach an optional UART adapter first.",
+        )
+
+    # Pure USB-C Interactive iBoot Shell via irecovery -c (Zero Extra Hardware!)
+    if state.get("serial_mode") == "iboot_usb_console":
+        if _is_restore_job_running():
+            raise HTTPException(
+                status_code=409,
+                detail="Blocked interactive iBoot USB command while a DFU restore/revive is running.",
+            )
+        clean_cmd = _validate_iboot_usb_command(req.command)
+        await emit_serial_frame("system", f"USB-C iBoot TX> {clean_cmd}")
+        if state["demo_mode"] or not IS_MACOS:
+            demo_reply = {
+                "getenv": "auto-boot=true | boot-args=-v | boot-stage=iBoot-11881.41.5 | serial-number=C02DEMO12345",
+                "getenv auto-boot": "auto-boot=true",
+                "getenv boot-args": "boot-args=-v debug=0x144",
+                "getenv serial-number": "serial-number=C02DEMO12345",
+                "printenv": "auto-boot=true  boot-args=-v  oblit-inprogress=0  config=j514sap",
+                "reboot": "[iBoot USB] Rebooting target SoC over USB-C DFU cable...",
+            }.get(clean_cmd.lower(), f"[iBoot USB] Executed '{clean_cmd}' over USB-C DFU port (demo)")
+            await emit_serial_frame("usb-probe", demo_reply)
+            return {"ok": True, "bytesWritten": len(clean_cmd.encode("utf-8")), "output": demo_reply}
+
+        irec_bin = resolve_tool_binary("irecovery")
+        if not irec_bin:
+            raise HTTPException(status_code=400, detail="irecovery is not installed. Install libirecovery in Helper Tools Manager.")
+        low_cmd = clean_cmd.lower()
+        if low_cmd.startswith("getenv ") and len(clean_cmd.split(None, 1)) == 2:
+            var_name = clean_cmd.split(None, 1)[1].strip()
+            rc, out, err = await run_cmd([irec_bin, "-g", var_name], timeout=6.0)
+        else:
+            rc, out, err = await run_cmd([irec_bin, "-c", clean_cmd], timeout=6.0)
+        combined = (out or "") + ("\n" + err if err else "")
+        reply_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()] or [
+            f"irecovery exited rc={rc} (interactive iBoot commands require Recovery Mode 0x1281; DFU 0x1227 only supports irecovery -q)."
+        ]
+        for ln in reply_lines[:40]:
+            await emit_serial_frame("usb-probe", ln)
+        return {
+            "ok": rc == 0,
+            "bytesWritten": len(clean_cmd.encode("utf-8")),
+            "output": "\n".join(reply_lines),
+        }
+
     suffix = "\r\n" if req.appendNewline else ""
     payload = f"{req.command}{suffix}"
     if state["demo_mode"]:
@@ -9626,7 +10102,10 @@ async def send_serial_command(req: SerialSendRequest) -> dict[str, Any]:
 
     ser_conn = state.get("serial_conn")
     if ser_conn is None or not getattr(ser_conn, "is_open", False):
-        raise HTTPException(status_code=400, detail="No writable UART device open (idevicesyslog is read-only).")
+        raise HTTPException(
+            status_code=400,
+            detail="Current stream is read-only. Click 'Open USB-C iBoot Console' to send iBoot commands over a plain USB-C cable.",
+        )
     loop = asyncio.get_running_loop()
     written = await loop.run_in_executor(None, ser_conn.write, payload.encode("utf-8", errors="replace"))
     await emit_serial_frame("system", f"TX> {req.command}")
@@ -9639,6 +10118,12 @@ class SerialUsbProbeRequest(BaseModel):
         "usb_pd_power",
         "cfgutil_identity",
         "irecovery_bootrom",
+        "iboot_env_pull",
+        "iboot_cmd_exec",
+        "amp_unified_log_pull",
+        "usb_kernel_events_pull",
+        "checkpoint_timeline_pull",
+        "panic_crash_logs_pull",
         "vdm_serial_enable",
         "vdm_dfu_trigger",
         "vdm_reboot",
@@ -9647,9 +10132,19 @@ class SerialUsbProbeRequest(BaseModel):
         "idevice_diagnostics",
     ]
     ecid: Optional[str] = None
+    arg: Optional[str] = None
 
 
-_PASSIVE_USB_PROBES = {"ioreg_usb_tree", "usb_pd_power", "ncm_restore_stats", "ibridge_logs_tail"}
+_PASSIVE_USB_PROBES = {
+    "ioreg_usb_tree",
+    "usb_pd_power",
+    "ncm_restore_stats",
+    "ibridge_logs_tail",
+    "amp_unified_log_pull",
+    "usb_kernel_events_pull",
+    "checkpoint_timeline_pull",
+    "panic_crash_logs_pull",
+}
 _VDM_USB_PROBES = {"vdm_serial_enable", "vdm_dfu_trigger", "vdm_reboot"}
 
 
@@ -9665,8 +10160,8 @@ def _is_restore_job_running() -> bool:
 @app.post("/api/serial/usb-probe")
 async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
     """
-    Execute an allow-listed hardware diagnostic command over the MacBook USB-C DFU port
-    and stream the extracted output directly into the Serial Console terminal.
+    Execute an allow-listed cable-only hardware diagnostic command over the MacBook USB-C DFU port
+    (zero extra hardware required) and stream the extracted output directly into the Serial Console.
     Active USB control probes are strictly blocked while a restore/revive job is running.
     """
     probe_id = req.probe
@@ -9677,9 +10172,13 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
             status_code=409,
             detail=(
                 f"Blocked '{probe_id}' while a DFU restore/revive is actively running. "
-                "Only passive read-only probes (ioreg, USB-PD, anri0 NCM, iBridge log) are allowed during flashing."
+                "Only passive read-only probes (ioreg, USB-PD, anri0 NCM, unified logs, iBridge log, checkpoints, panics) are allowed during flashing."
             ),
         )
+
+    validated_iboot_cmd: Optional[str] = None
+    if probe_id == "iboot_cmd_exec":
+        validated_iboot_cmd = _validate_iboot_usb_command(req.arg or "getenv")
 
     # Resolve target workflow profile to enforce Intel T2 vs Apple Silicon VDM hardware guard
     target_dev: Optional[dict[str, Any]] = None
@@ -9712,16 +10211,16 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
                 ],
             ),
             "usb_pd_power": (
-                "USB-C Power Delivery & Link Telemetry",
-                "ioreg + system_profiler SPPowerDataType / SPUSBDataType",
+                "USB-C Power Delivery & AppleHPM Port Telemetry",
+                "ioreg AppleHPM + system_profiler SPPowerDataType / SPUSBDataType",
                 [
                     "USB-C Port PD Contract: 20.0V / 3.25A (65.0W) — Healthy 20V PD negotiation",
                     "DFU Link Speed: High-Speed 480 Mbps direct host port (no hub detected)",
                 ],
             ),
             "cfgutil_identity": (
-                "Apple Target Identity (cfgutil)",
-                "cfgutil list && cfgutil get ECID UDID locationID deviceType boardID chipID serialNumber",
+                "Apple Target Identity & Boot State (cfgutil)",
+                "cfgutil list && cfgutil get ECID UDID locationID deviceType boardID chipID serialNumber bootedState",
                 [
                     f"ECID: {(target_dev or {}).get('ecid', '0x001E008C26D30026')} | Type: {(target_dev or {}).get('productType', 'Mac15,6')}",
                     f"ChipID: {(target_dev or {}).get('chipId', '0x8122')} | BoardID: {(target_dev or {}).get('boardId', '0x0A')} | Mode: {(target_dev or {}).get('mode', 'DFU')}",
@@ -9736,12 +10235,64 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
                     "SRTG: iBoot-11881.41.5  NONC: 4A8F1C09E2... (APNonce live)",
                 ],
             ),
+            "iboot_env_pull": (
+                "iBoot NVRAM & Boot Variables Over USB-C (irecovery -g)",
+                "irecovery -g auto-boot / boot-args / boot-stage / serial-number / config",
+                [
+                    "auto-boot: true",
+                    "boot-args: -v",
+                    "boot-stage: iBoot-11881.41.5",
+                    f"serial-number: {(target_dev or {}).get('serialNumber', 'C02DEMO12345')}",
+                    f"config: {(target_dev or {}).get('boardConfig', 'j514sap')}",
+                ],
+            ),
+            "iboot_cmd_exec": (
+                f"iBoot USB-C Command: {validated_iboot_cmd or 'getenv'}",
+                f"irecovery -c \"{validated_iboot_cmd or 'getenv'}\"",
+                [
+                    f"[iBoot USB-C] Command '{validated_iboot_cmd or 'getenv'}' executed over plain USB-C DFU cable.",
+                    "auto-boot=true | boot-stage=iBoot-11881.41.5 | status=OK",
+                ],
+            ),
+            "amp_unified_log_pull": (
+                "Apple DFU / AMRestore / AMPDevicesAgent Unified Log (Last 30m)",
+                "/usr/bin/log show --last 30m (AMPDevicesAgent / AMRestore / iBridgeUpdater / usbmuxd)",
+                [
+                    "[AMPDevicesAgent] DFU target attached on USB-C port (PID 0x1227 -> 0x1881 RestoreOS)",
+                    "[AMRestore] Personalization TSS ticket verified -> flashing iBSS/iBEC/SEP/BootedOS",
+                ],
+            ),
+            "usb_kernel_events_pull": (
+                "USB-C / AppleHPM / IOUSBHost Kernel Log (Last 30m)",
+                "/usr/bin/log show --last 30m (IOUSBHostFamily / AppleHPM / AppleTypeC)",
+                [
+                    "[AppleHPM] USB-C DFU port negotiated 20.0V PD contract — zero overcurrent faults",
+                    "[IOUSBHost] High-Speed 480 Mbps direct connection stable on Apple Mobile Device (DFU)",
+                ],
+            ),
+            "checkpoint_timeline_pull": (
+                "Decoded Restore Checkpoint & Error Timeline",
+                "Parse iBridgeUpdater / Restore session logs -> Apple checkpoint decoder",
+                [
+                    "Checkpoint 0x60E (update_NAND_firmware)  <-- [NAND / ANS2 storage firmware update (PP2V5_NAND / U8600)]",
+                    "Checkpoint 0x132F (await_update_se)  <-- [Stockholm Secure Element (SE) personalization & TSS ticket commit]",
+                    "Checkpoint 0x130C (update_aht)  <-- [Trackpad / IPD / AHT flex firmware update (J6700 / PP3V3_S4_TPAD)]",
+                ],
+            ),
+            "panic_crash_logs_pull": (
+                "macOS / BridgeOS Kernel Panic & Crash Reports",
+                "Scan /Library/Logs/DiagnosticReports & ~/Library/Logs/DiagnosticReports",
+                [
+                    "=== Demo: Kernel Panic / Crash Scanner Ready ===",
+                    "  In live macOS mode, scans newest .panic, .ips, BridgeOS, and AMPDevicesAgent crash logs automatically.",
+                ],
+            ),
             "vdm_serial_enable": (
                 "Enable 1.2V Serial UART over USB-C (macvdmtool)",
                 "macvdmtool serial",
                 [
                     "[macvdmtool] Apple Silicon HPM VDM sent -> target USB-C DFU port switched to 1.2V SBU1/SBU2 UART mode.",
-                    "[macvdmtool] Attach /dev/cu.debug-console at 115200 8N1 to stream iBoot/XNU logs.",
+                    "[macvdmtool] Note: reading raw 1.2V SBU1/SBU2 UART requires an optional 1.2V USB-UART adapter; for zero-extra-hardware logging use the Pure USB-C Streams above.",
                 ],
             ),
             "vdm_dfu_trigger": (
@@ -9782,7 +10333,7 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
             ),
         }
         title, cmd_label, lines_out = demo_map[probe_id]
-        await emit_serial_frame("system", f"[USB-C Probe] {title} ({cmd_label})")
+        await emit_serial_frame("system", f"[USB-C Cable Pull] {title} ({cmd_label})")
         for ln in lines_out:
             await emit_serial_frame("usb-probe", ln)
         return {
@@ -9796,7 +10347,7 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
             "output": "\n".join(lines_out),
         }
 
-    # --- Live macOS execution ---
+    # --- Live macOS execution (100% Pure USB-C Cable — Zero Extra Hardware) ---
     if probe_id == "ioreg_usb_tree":
         title = "USB-C DFU Enumeration Tree (ioreg)"
         cmd_label = "/usr/sbin/ioreg -p IOUSB -w0 -l"
@@ -9804,40 +10355,23 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
         if rc != 0:
             lines_out = [f"ioreg returned rc={rc}: {err.strip() or 'no output'}"]
         else:
-            blocks = re.split(r"\n\s*\+-o\s+", out or "")
-            pid_labels = {
-                0x1227: "BootROM DFU (0x1227)",
-                0x1281: "Recovery Mode (0x1281)",
-                0x1881: "RestoreOS (0x1881)",
-                0x1901: "Apple Silicon Normal/BootedOS (0x1901)",
-                0x1905: "Apple Bridge Normal/BootedOS (0x1905)",
-            }
-            for blk in blocks:
-                m_vid = re.search(r'"idVendor"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
-                if not m_vid:
-                    continue
-                vid = int(m_vid.group(1), 0)
-                if vid != 0x05AC:
-                    continue
-                first_line = blk.splitlines()[0].strip() if blk.splitlines() else "Apple USB Device"
-                m_pid = re.search(r'"idProduct"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
-                m_loc = re.search(r'"locationID"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
-                m_ser = re.search(r'"USB Serial Number"\s*=\s*"([^"]+)"', blk)
-                m_spd = re.search(r'"Device Speed"\s*=\s*(\d+)', blk)
-                pid = int(m_pid.group(1), 0) if m_pid else 0
-                loc_hex = f"0x{int(m_loc.group(1), 0):08X}" if m_loc else "Unknown"
-                mode_lbl = pid_labels.get(pid, f"PID 0x{pid:04X}")
-                spd_map = {"0": "1.5 Mbps", "1": "12 Mbps", "2": "480 Mbps (High-Speed)", "3": "5 Gbps (SuperSpeed)", "4": "10 Gbps (SuperSpeed+)"}
-                spd_lbl = spd_map.get(m_spd.group(1), "Unknown") if m_spd else "Unknown"
-                lines_out.append(f"• {first_line.split('<')[0].strip()} | {mode_lbl} | Location={loc_hex} | Speed={spd_lbl}")
-                if m_ser:
-                    lines_out.append(f"  USB Serial / BootROM String: {m_ser.group(1)}")
+            devs = _parse_ioreg_apple_usb_snapshot(out)
+            for d in devs:
+                lines_out.append(f"• {d['name']} | {d['modeLabel']} | Location={d['location']} | Speed={d['speed']}")
+                if d["serialString"]:
+                    lines_out.append(f"  USB Serial / BootROM String: {d['serialString']}")
             if not lines_out:
                 lines_out = ["No Apple (VID 0x05AC) USB targets currently enumerated in IOUSB."]
 
     elif probe_id == "usb_pd_power":
-        title = "USB-C Power Delivery & Link Telemetry"
-        cmd_label = "system_profiler SPUSBDataType + SPPowerDataType"
+        title = "USB-C Power Delivery & AppleHPM Port Telemetry"
+        cmd_label = "ioreg AppleHPM + system_profiler SPUSBDataType + SPPowerDataType"
+        rc_hpm, out_hpm, _ = await run_cmd(["/usr/sbin/ioreg", "-r", "-c", "AppleHPM", "-d", "2", "-w0"], timeout=4.0)
+        if rc_hpm == 0 and out_hpm:
+            for ln in out_hpm.splitlines():
+                low_ln = ln.lower()
+                if any(k in low_ln for k in ("voltage", "current", "power", "port", "pdo", "contract", "rid", "ccstatus", "vbus")):
+                    lines_out.append(f"[AppleHPM] {ln.strip()[:200]}")
         rc_u, out_u, _ = await run_cmd(["/usr/sbin/system_profiler", "SPUSBDataType"], timeout=6.0)
         if rc_u == 0 and out_u:
             for ln in out_u.splitlines():
@@ -9851,7 +10385,7 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
                 if any(k in low_ln for k in ("wattage", "charging", "connected:", "ac charger", "voltage", "amperage")):
                     lines_out.append(f"[Host Power] {ln.strip()}")
         if not lines_out:
-            lines_out = ["No USB-C power/link telemetry lines returned by system_profiler."]
+            lines_out = ["No USB-C power/link telemetry lines returned by AppleHPM or system_profiler."]
 
     elif probe_id == "ncm_restore_stats":
         title = "RestoreOS USB-NCM Byte Transfer Counters (anri0)"
@@ -9868,14 +10402,71 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
     elif probe_id == "ibridge_logs_tail":
         title = "Latest macOS iBridgeUpdater / AMP Failure Log"
         cmd_label = "tail ~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log"
-        raw_ib = await asyncio.to_thread(_read_latest_ibridge_updater_log, 6000)
+        raw_ib = await asyncio.to_thread(_read_latest_ibridge_updater_log, 8000)
         if raw_ib.strip():
-            lines_out = [ln for ln in raw_ib.splitlines()[-60:] if ln.strip()]
+            lines_out = [ln for ln in raw_ib.splitlines()[-65:] if ln.strip()]
         else:
             lines_out = ["No ~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log files found on this Mac yet."]
 
+    elif probe_id == "amp_unified_log_pull":
+        title = "Apple DFU / AMRestore / AMPDevicesAgent Unified Log (Last 30m)"
+        cmd_label = "/usr/bin/log show --last 30m --style compact (AMPDevicesAgent / AMRestore / iBridgeUpdater / usbmuxd)"
+        pred = (
+            'process IN {"AMPDevicesAgent", "AMPDeviceDiscoveryAgent", "iBridgeUpdater", "usbmuxd", "Apple Configurator", "cfgutil"} '
+            'OR eventMessage CONTAINS[c] "AMRestore" OR eventMessage CONTAINS[c] "RestoreOS" OR eventMessage CONTAINS[c] "iBoot"'
+        )
+        rc, out, err = await run_cmd(["/usr/bin/log", "show", "--last", "30m", "--style", "compact", "--predicate", pred], timeout=12.0)
+        if rc == 0 and out.strip():
+            filtered = [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.startswith("Timestamp")]
+            lines_out = filtered[-75:] if filtered else ["No Apple DFU/AMRestore unified log entries found in the last 30 minutes."]
+        else:
+            lines_out = [err.strip() or f"log show exited rc={rc} with no matching DFU/AMRestore entries in last 30m."]
+
+    elif probe_id == "usb_kernel_events_pull":
+        title = "USB-C / AppleHPM / IOUSBHost Kernel Log (Last 30m)"
+        cmd_label = "/usr/bin/log show --last 30m --style compact (IOUSBHostFamily / AppleHPM / AppleTypeC)"
+        pred = (
+            'eventMessage CONTAINS[c] "AppleHPM" OR eventMessage CONTAINS[c] "AppleTypeC" '
+            'OR eventMessage CONTAINS[c] "0x1227" OR eventMessage CONTAINS[c] "0x1281" OR eventMessage CONTAINS[c] "0x1881" '
+            'OR eventMessage CONTAINS[c] "Apple Mobile Device" OR eventMessage CONTAINS[c] "overcurrent"'
+        )
+        rc, out, err = await run_cmd(["/usr/bin/log", "show", "--last", "30m", "--style", "compact", "--predicate", pred], timeout=12.0)
+        if rc == 0 and out.strip():
+            filtered = [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.startswith("Timestamp")]
+            lines_out = filtered[-75:] if filtered else ["No USB-C / AppleHPM / IOUSBHost events found in the last 30 minutes."]
+        else:
+            lines_out = [err.strip() or f"log show exited rc={rc} with no matching USB-C kernel events in last 30m."]
+
+    elif probe_id == "checkpoint_timeline_pull":
+        title = "Decoded Restore Checkpoint & Error Timeline"
+        cmd_label = "Parse iBridgeUpdater + active session logs -> Apple checkpoint decoder"
+        chunks: list[str] = []
+        raw_ib = await asyncio.to_thread(_read_latest_ibridge_updater_log, 24000)
+        if raw_ib.strip():
+            chunks.append(raw_ib)
+        aj = state.get("active_job")
+        if isinstance(aj, dict) and aj.get("logs"):
+            chunks.append("\n".join(str(x) for x in aj["logs"][-200:]))
+        if target_dev and target_dev.get("ecid"):
+            try:
+                sess = await device_db.read_session_log(str(target_dev["ecid"]))
+                if isinstance(sess, dict) and sess.get("content"):
+                    chunks.append(str(sess["content"])[-16000:])
+            except Exception:
+                pass
+        lines_out = _extract_checkpoint_timeline("\n".join(chunks))
+        if not lines_out:
+            lines_out = ["No Apple restore checkpoints (0x60E, 0x130C, 0x132F, etc.) found in recent logs yet."]
+
+    elif probe_id == "panic_crash_logs_pull":
+        title = "macOS / BridgeOS Kernel Panic & Crash Reports"
+        cmd_label = "Scan /Library/Logs/DiagnosticReports & ~/Library/Logs/DiagnosticReports"
+        lines_out = await asyncio.to_thread(_read_recent_panic_and_crash_summaries, 8)
+        if not lines_out:
+            lines_out = ["No recent .panic, .ips, BridgeOS, or AMPDevicesAgent crash reports found in DiagnosticReports."]
+
     elif probe_id == "cfgutil_identity":
-        title = "Apple Target Identity (cfgutil)"
+        title = "Apple Target Identity & Boot State (cfgutil)"
         cfg_bin = resolve_tool_binary("cfgutil")
         if not cfg_bin:
             raise HTTPException(status_code=400, detail="cfgutil is not installed. Install Apple Configurator CLI via Helper Tools Manager.")
@@ -9886,7 +10477,7 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
         elif err1.strip():
             lines_out.append(err1.strip())
         rc2, out2, _ = await run_cmd(
-            [cfg_bin, "get", "ECID", "UDID", "locationID", "deviceType", "boardID", "chipID", "serialNumber", "bootedState"],
+            [cfg_bin, "get", "ECID", "UDID", "locationID", "deviceType", "boardID", "chipID", "serialNumber", "bootedState", "firmwareVersion", "buildVersion"],
             timeout=6.0,
         )
         if rc2 == 0 and out2.strip():
@@ -9903,6 +10494,47 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
         rc, out, err = await run_cmd([irec_bin, "-q"], timeout=6.0)
         combined = (out or "") + ("\n" + err if err else "")
         lines_out = [ln.strip() for ln in combined.splitlines() if ln.strip()] or [f"irecovery -q exited with rc={rc} (no DFU/Recovery device responded)."]
+
+    elif probe_id == "iboot_env_pull":
+        title = "iBoot NVRAM & Boot Variables Over USB-C (irecovery -g)"
+        irec_bin = resolve_tool_binary("irecovery")
+        if not irec_bin:
+            raise HTTPException(status_code=400, detail="irecovery is not installed. Install libirecovery via Helper Tools Manager.")
+        cmd_label = f"{irec_bin} -q && irecovery -g <auto-boot, boot-args, boot-stage, serial-number, config>"
+        rc_q, out_q, err_q = await run_cmd([irec_bin, "-q"], timeout=5.0)
+        if out_q.strip():
+            lines_out.extend(out_q.strip().splitlines())
+        vars_to_read = ("auto-boot", "boot-args", "boot-stage", "serial-number", "config", "oblit-inprogress", "build-style")
+        got_any_env = False
+        for vname in vars_to_read:
+            rc_v, out_v, _ = await run_cmd([irec_bin, "-g", vname], timeout=3.0)
+            val = (out_v or "").strip()
+            if rc_v == 0 and val:
+                got_any_env = True
+                lines_out.append(f"{vname} = {val}")
+        if not got_any_env:
+            lines_out.append("Note: NVRAM getenv variables are readable in Recovery/iBoot Mode (0x1281). In BootROM DFU (0x1227), only SecureROM registers above are exposed.")
+        if not lines_out:
+            lines_out = [err_q.strip() or f"No DFU/Recovery target responded to irecovery (rc={rc_q})."]
+
+    elif probe_id == "iboot_cmd_exec":
+        irec_bin = resolve_tool_binary("irecovery")
+        if not irec_bin:
+            raise HTTPException(status_code=400, detail="irecovery is not installed. Install libirecovery via Helper Tools Manager.")
+        cmd_to_run = validated_iboot_cmd or "getenv"
+        title = f"iBoot USB-C Command: {cmd_to_run}"
+        low_c = cmd_to_run.lower()
+        if low_c.startswith("getenv ") and len(cmd_to_run.split(None, 1)) == 2:
+            vname = cmd_to_run.split(None, 1)[1].strip()
+            cmd_label = f"{irec_bin} -g {vname}"
+            rc, out, err = await run_cmd([irec_bin, "-g", vname], timeout=6.0)
+        else:
+            cmd_label = f'{irec_bin} -c "{cmd_to_run}"'
+            rc, out, err = await run_cmd([irec_bin, "-c", cmd_to_run], timeout=6.0)
+        combined = (out or "") + ("\n" + err if err else "")
+        lines_out = [ln.strip() for ln in combined.splitlines() if ln.strip()] or [
+            f"irecovery exited rc={rc} (interactive iBoot commands require Recovery Mode 0x1281 over USB-C)."
+        ]
 
     elif probe_id in _VDM_USB_PROBES:
         vdm_bin = resolve_tool_binary("macvdmtool")
@@ -9933,7 +10565,7 @@ async def run_serial_usb_probe(req: SerialUsbProbeRequest) -> dict[str, Any]:
             lines_out = [err.strip() or f"ideviceinfo returned rc={rc} (requires Normal/iOS device with Trust accepted)."]
 
     lines_out = lines_out[:80]
-    await emit_serial_frame("system", f"[USB-C Probe] {title} ({cmd_label})")
+    await emit_serial_frame("system", f"[USB-C Cable Pull] {title} ({cmd_label})")
     for ln in lines_out:
         await emit_serial_frame("usb-probe", ln)
 

@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertOctagon,
   AlertTriangle,
   ArrowDown,
+  Cable,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
   Cpu,
   Download,
+  FileText,
   Info,
   Loader2,
   Lock,
@@ -70,10 +73,12 @@ interface SerialConsolePanelProps {
   onSendToAiBrain?: (capturedLog: string) => void;
 }
 
-type CommandDeckTab = 'usb_dfu' | 'uart_iboot' | 'macos_shell';
+type CommandDeckTab = 'usb_hardware' | 'usb_logs' | 'usb_iboot_vdm' | 'optional_uart';
 
 interface UsbDfuProbeSpec {
+  key: string;
   id: UsbProbeId;
+  arg?: string;
   label: string;
   cmdDisplay: string;
   safety: 'passive' | 'active' | 'vdm';
@@ -91,240 +96,274 @@ interface UartCommandSpec {
   destructive?: boolean;
 }
 
-const USB_DFU_PROBES: UsbDfuProbeSpec[] = [
+// TAB 1: Pure USB-C Cable Hardware, BootROM & iBoot Pulls (Zero Extra Hardware)
+const USB_HARDWARE_PROBES: UsbDfuProbeSpec[] = [
   {
+    key: 'ioreg_usb_tree',
     id: 'ioreg_usb_tree',
-    label: 'USB-C DFU Enumeration Tree',
+    label: 'USB-C DFU Enumeration & PID Tree',
     cmdDisplay: 'ioreg -p IOUSB -w0 -l (VID 0x05AC)',
     safety: 'passive',
     modes: 'DFU / Recovery / RestoreOS / Normal',
     pulls:
-      'Pulls live Apple USB PID (0x1227 DFU, 0x1281 Recovery, 0x1881 RestoreOS, 0x1901/0x1905 Booted), USB speed (480 Mbps vs 5 Gbps), port LocationID, and raw BootROM serial descriptor over the DFU port — 100% safe even while a restore is running.',
+      'Pulls exact Apple PID (0x1227 BootROM DFU, 0x1281 Recovery/iBoot, 0x1881 RestoreOS, 0x1901/0x1905 BootedOS), USB speed (480 Mbps vs 5 Gbps), LocationID, and raw BootROM serial descriptor over the plain USB-C cable — 100% safe even during restores.',
   },
   {
-    id: 'usb_pd_power',
-    label: 'USB-C PD Voltage & Link Telemetry',
-    cmdDisplay: 'system_profiler SPUSBDataType + SPPowerDataType',
-    safety: 'passive',
-    modes: 'Any Connected Target',
+    key: 'irecovery_bootrom',
+    id: 'irecovery_bootrom',
+    label: 'SecureROM / BootROM Registers',
+    cmdDisplay: 'irecovery -q',
+    safety: 'active',
+    modes: 'BootROM DFU (0x1227) & Recovery (0x1281)',
     pulls:
-      'Pulls negotiated USB-C Power Delivery voltage/current/wattage (checks 5V stuck vs 20V healthy) and USB hub topology to diagnose CD3215/CD3217/SN2501 port controller faults or PPBUS_G3H brownouts.',
+      'Pulls raw SoC SecureROM & iBoot registers over a plain USB-C DFU cable: CPID (ChipID), BDID (BoardID), ECID, CPFM (Production/Dev fuses), SCEP, SDOM, PROD, SRTG (SecureROM iBoot build), and live APNonce.',
   },
   {
+    key: 'iboot_env_pull',
+    id: 'iboot_env_pull',
+    label: 'iBoot NVRAM & Boot Variables (Cable Only)',
+    cmdDisplay: 'irecovery -q && irecovery -g <auto-boot, boot-args, boot-stage...>',
+    safety: 'active',
+    modes: 'Recovery / iBoot (0x1281) & DFU (0x1227)',
+    pulls:
+      'Pulls live iBoot environment & NVRAM variables (auto-boot, boot-args, boot-stage, serial-number, config, oblit-inprogress, build-style) directly over the standard USB-C DFU cable with zero extra hardware.',
+  },
+  {
+    key: 'cfgutil_identity',
     id: 'cfgutil_identity',
-    label: 'Target Identity (cfgutil)',
-    cmdDisplay: 'cfgutil list && cfgutil get ECID UDID boardID chipID...',
+    label: 'Full Target Identity & Boot State (cfgutil)',
+    cmdDisplay: 'cfgutil list && cfgutil get ECID UDID boardID chipID firmwareVersion...',
     safety: 'active',
     modes: 'DFU / Recovery / RestoreOS',
     pulls:
-      'Pulls ECID, UDID, ProductType (e.g. Mac15,6 / iBridge2,12), ChipID, BoardID, LocationID, and Serial Number via Apple Configurator USB-C DFU stack. Blocked during active restores to avoid USB claim conflicts.',
+      'Pulls ECID, UDID, ProductType (Mac15,6 / iBridge2,12), ChipID, BoardID, SerialNumber, BootedState, FirmwareVersion, and BuildVersion via Apple Configurator over the USB-C DFU port.',
   },
   {
-    id: 'irecovery_bootrom',
-    label: 'BootROM / SecureROM Registers',
-    cmdDisplay: 'irecovery -q',
-    safety: 'active',
-    modes: 'BootROM DFU (0x1227) / Recovery (0x1281)',
+    key: 'usb_pd_power',
+    id: 'usb_pd_power',
+    label: 'USB-C PD Voltage & AppleHPM Electrical Health',
+    cmdDisplay: 'ioreg AppleHPM + system_profiler SPUSBDataType / SPPowerDataType',
+    safety: 'passive',
+    modes: 'Any Connected Target',
     pulls:
-      'Pulls raw SoC BootROM registers directly over USB-C DFU: CPID, BDID, ECID, CPFM (Production/Dev fuses), SCEP, SDOM, PROD, SRTG (SecureROM iBoot build), and live APNonce.',
+      'Pulls AppleHPM USB-C port controller contract voltage/current/wattage (detects 5V stuck vs 20V healthy) and USB hub topology to catch CD3215/CD3217/SN2501 faults or PPBUS_G3H brownouts.',
   },
   {
+    key: 'ncm_restore_stats',
     id: 'ncm_restore_stats',
-    label: 'RestoreOS USB-NCM Counters (anri0)',
-    cmdDisplay: 'netstat -ibn (anri* interfaces)',
+    label: 'RestoreOS USB-NCM Transfer Counters (anri0)',
+    cmdDisplay: 'netstat -ibn (anri* RestoreOS interfaces)',
     safety: 'passive',
     modes: 'RestoreOS (0x1881)',
     pulls:
-      'Pulls live TX/RX byte and error counters on the anri0 USB-NCM network tunnel used by RestoreOS so you can prove whether ASR/firmware payload transfer is progressing or stalled at 59%/90%.',
+      'Pulls live TX/RX byte and error counters on the anri0 USB-NCM tunnel created during RestoreOS so you can prove whether ASR firmware flashing is advancing or stuck at 59%/90%.',
+  },
+];
+
+// TAB 2: Pure USB-C Boot, Restore, Checkpoints & Panic Logs (Zero Extra Hardware)
+const USB_LOG_PULL_PROBES: UsbDfuProbeSpec[] = [
+  {
+    key: 'amp_unified_log_pull',
+    id: 'amp_unified_log_pull',
+    label: 'Apple DFU / AMRestore / iBoot Unified Log (30m)',
+    cmdDisplay: 'log show --last 30m (AMPDevicesAgent / AMRestore / iBridgeUpdater / usbmuxd)',
+    safety: 'passive',
+    modes: 'Intel T2 & Apple Silicon (Cable Only)',
+    pulls:
+      'Pulls the last 30 minutes of Apple unified restore/DFU logs straight from the host USB-C stack — shows iBSS/iBEC handoffs, TSS personalization, RestoreOS transitions, and exact AMRestore failure codes.',
   },
   {
-    id: 'ibridge_logs_tail',
-    label: 'iBridgeUpdater / AMP Log Tail',
-    cmdDisplay: 'tail ~/Library/Logs/iBridge Updater Logs/*.log',
+    key: 'usb_kernel_events_pull',
+    id: 'usb_kernel_events_pull',
+    label: 'USB-C / AppleHPM / IOUSBHost Kernel Events (30m)',
+    cmdDisplay: 'log show --last 30m (IOUSBHostFamily / AppleHPM / AppleTypeC)',
+    safety: 'passive',
+    modes: 'Intel T2 & Apple Silicon (Cable Only)',
+    pulls:
+      'Pulls host kernel USB-C port events from the last 30 minutes — reveals cable disconnects, USB-C PD renegotiations, overcurrent trips, and exact timestamps when the MacBook dropped from DFU/RestoreOS.',
+  },
+  {
+    key: 'checkpoint_timeline_pull',
+    id: 'checkpoint_timeline_pull',
+    label: 'Decoded Restore Checkpoint & Fault Timeline',
+    cmdDisplay: 'Parse iBridgeUpdater + Workbench restore logs -> Hardware Checkpoint Map',
     safety: 'passive',
     modes: 'Intel T2 & Apple Silicon Post-Fail',
     pulls:
-      'Pulls the latest macOS iBridgeUpdater / AMRestore checkpoint lines (0x130C IPD, 0x1304 eDP, 0x130A BMU, Error 4010/4042/9) straight into the terminal for one-click Offline AI Brain schematic diagnosis.',
+      'Extracts every Apple restore checkpoint (0x60E NAND, 0x667 MacEFI SPI, 0x1304 eDP/Display, 0x130A BMU, 0x130C IPD Trackpad, 0x1311 Wi-Fi, 0x132F SE) with instant logic-board subsystem annotations.',
   },
   {
-    id: 'vdm_serial_enable',
-    label: 'Enable 1.2V Debug UART (VDM)',
-    cmdDisplay: 'macvdmtool serial',
-    safety: 'vdm',
-    modes: 'Apple Silicon Host -> Apple Silicon Target',
+    key: 'ibridge_logs_tail',
+    id: 'ibridge_logs_tail',
+    label: 'iBridgeUpdater / AMP Restore Log Tail',
+    cmdDisplay: 'tail ~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log',
+    safety: 'passive',
+    modes: 'Intel T2 & Apple Silicon',
     pulls:
-      'Sends Apple USB-C PD Vendor-Defined Message over CC1/CC2 pins to mux the target MacBook DFU port SBU1/SBU2 lines into 1.2V hardware debug UART so /dev/cu.debug-console streams iBoot & XNU boot logs.',
+      'Pulls the latest 65 lines of macOS iBridgeUpdater restore logs directly into the console so you can inspect failures or click "Analyze in AI Brain" for automatic schematic localization.',
   },
   {
+    key: 'panic_crash_logs_pull',
+    id: 'panic_crash_logs_pull',
+    label: 'macOS / BridgeOS Kernel Panic & Crash Reports',
+    cmdDisplay: 'Scan /Library/Logs/DiagnosticReports & ~/Library/Logs/DiagnosticReports',
+    safety: 'passive',
+    modes: 'Host & Synced BridgeOS / AMP Crashes',
+    pulls:
+      'Scans macOS DiagnosticReports for the newest .panic, .ips, BridgeOS, and AMPDevicesAgent crash reports and extracts panic strings, exception codes, and affected hardware subsystems.',
+  },
+  {
+    key: 'idevice_diagnostics',
+    id: 'idevice_diagnostics',
+    label: 'Booted Device Lockdownd Identity (ideviceinfo)',
+    cmdDisplay: 'ideviceinfo',
+    safety: 'active',
+    modes: 'Normal Booted iOS / iPadOS / Paired',
+    pulls:
+      'Pulls full lockdownd device info (ProductType, HardwareModel, OS/Build, ActivationState, SerialNumber) over the standard USB-C cable when booted in Normal mode.',
+  },
+];
+
+// TAB 3: Pure USB-C Interactive iBoot & VDM Commands (Cable Only — Zero Extra Hardware)
+const USB_IBOOT_AND_VDM_PROBES: UsbDfuProbeSpec[] = [
+  {
+    key: 'iboot_getenv_all',
+    id: 'iboot_cmd_exec',
+    arg: 'getenv',
+    label: 'iBoot: Dump All NVRAM Env (getenv)',
+    cmdDisplay: 'irecovery -c "getenv"',
+    safety: 'active',
+    modes: 'Recovery / iBoot (0x1281) — Cable Only',
+    pulls:
+      'Dumps all readable iBoot environment variables over the standard USB-C DFU cable with zero extra hardware.',
+  },
+  {
+    key: 'iboot_getenv_bootargs',
+    id: 'iboot_cmd_exec',
+    arg: 'getenv boot-args',
+    label: 'iBoot: Read boot-args Over USB-C',
+    cmdDisplay: 'irecovery -g boot-args',
+    safety: 'active',
+    modes: 'Recovery / iBoot (0x1281) — Cable Only',
+    pulls:
+      'Reads active XNU kernel boot-args (e.g. -v verbose boot, debug flags) stored in iBoot NVRAM directly over USB-C.',
+  },
+  {
+    key: 'iboot_getenv_autoboot',
+    id: 'iboot_cmd_exec',
+    arg: 'getenv auto-boot',
+    label: 'iBoot: Check auto-boot Flag',
+    cmdDisplay: 'irecovery -g auto-boot',
+    safety: 'active',
+    modes: 'Recovery / iBoot (0x1281) — Cable Only',
+    pulls:
+      'Checks whether auto-boot is stuck false (which traps Macs in Recovery Mode 0x1281 after a failed restore).',
+  },
+  {
+    key: 'iboot_getenv_serial',
+    id: 'iboot_cmd_exec',
+    arg: 'getenv serial-number',
+    label: 'iBoot: Read Hardware Serial Number',
+    cmdDisplay: 'irecovery -g serial-number',
+    safety: 'active',
+    modes: 'Recovery / iBoot (0x1281) — Cable Only',
+    pulls:
+      'Reads the factory MacBook serial-number variable straight from iBoot over the USB-C cable even if macOS will not boot.',
+  },
+  {
+    key: 'iboot_fix_autoboot',
+    id: 'iboot_cmd_exec',
+    arg: 'setenv auto-boot true',
+    label: 'iBoot: Set auto-boot=true (Exit Recovery Loop)',
+    cmdDisplay: 'irecovery -c "setenv auto-boot true"',
+    safety: 'active',
+    modes: 'Recovery / iBoot (0x1281) — Cable Only',
+    pulls:
+      'Sets iBoot auto-boot back to true over USB-C (follow with saveenv + reboot) to recover a Mac stuck in Recovery loop after restore.',
+  },
+  {
+    key: 'iboot_saveenv',
+    id: 'iboot_cmd_exec',
+    arg: 'saveenv',
+    label: 'iBoot: Commit NVRAM (saveenv)',
+    cmdDisplay: 'irecovery -c "saveenv"',
+    safety: 'active',
+    modes: 'Recovery / iBoot (0x1281) — Cable Only',
+    pulls:
+      'Saves modified iBoot NVRAM variables (like auto-boot=true) to persistent flash over the plain USB-C cable.',
+  },
+  {
+    key: 'iboot_reboot',
+    id: 'iboot_cmd_exec',
+    arg: 'reboot',
+    label: 'iBoot: Reboot Target Over USB-C',
+    cmdDisplay: 'irecovery -c "reboot"',
+    safety: 'active',
+    modes: 'Recovery / iBoot (0x1281) — Cable Only',
+    pulls:
+      'Sends a clean iBoot reboot command over the plain USB-C DFU cable to restart the target MacBook out of Recovery.',
+    requiresConfirm: true,
+    confirmDesc:
+      'This sends irecovery -c "reboot" over the USB-C cable to immediately restart the target MacBook out of Recovery/iBoot Mode.',
+  },
+  {
+    key: 'vdm_dfu_trigger',
     id: 'vdm_dfu_trigger',
-    label: 'Force BootROM DFU via VDM',
+    label: 'VDM: Force BootROM DFU (Cable Only)',
     cmdDisplay: 'macvdmtool dfu',
     safety: 'vdm',
     modes: 'Apple Silicon Host -> Apple Silicon Target',
     pulls:
-      'Sends Apple USB-C VDM DFU sequence over CC pins to force a dead/boot-looping Apple Silicon Mac directly into BootROM DFU (0x1227) without using the keyboard combo.',
+      'Sends Apple USB-C PD VDM DFU sequence over CC pins (plain USB-C cable!) to force an unresponsive Apple Silicon Mac straight into BootROM DFU (0x1227) without touching the keyboard.',
     requiresConfirm: true,
     confirmDesc:
-      'This sends a USB-C PD VDM command (macvdmtool dfu) over CC pins to immediately force the connected Apple Silicon target into BootROM DFU (0x1227).',
+      'This sends macvdmtool dfu over USB-C CC pins to immediately force the connected Apple Silicon Mac into BootROM DFU (0x1227).',
   },
   {
+    key: 'vdm_reboot',
     id: 'vdm_reboot',
-    label: 'Warm SoC Reset via VDM',
+    label: 'VDM: Warm SoC Reset (Cable Only)',
     cmdDisplay: 'macvdmtool reboot',
     safety: 'vdm',
     modes: 'Apple Silicon Host -> Apple Silicon Target',
     pulls:
-      'Sends Apple USB-C VDM reboot signal over CC pins to cleanly reset a hung Apple Silicon SoC / iBoot stage while watching boot output over the DFU cable.',
+      'Sends Apple USB-C PD VDM reboot over CC pins (plain USB-C cable!) to cleanly reset a hung Apple Silicon MacBook.',
     requiresConfirm: true,
     confirmDesc:
-      'This sends a USB-C PD VDM reboot command (macvdmtool reboot) over CC pins to immediately restart the connected Apple Silicon target.',
+      'This sends macvdmtool reboot over USB-C CC pins to immediately restart the connected Apple Silicon target.',
   },
   {
-    id: 'idevice_diagnostics',
-    label: 'Lockdownd / MobileDevice Info',
-    cmdDisplay: 'ideviceinfo',
-    safety: 'active',
-    modes: 'Normal Booted iOS / iPadOS',
+    key: 'vdm_serial_enable',
+    id: 'vdm_serial_enable',
+    label: 'VDM: Mux DFU Port to 1.2V Serial',
+    cmdDisplay: 'macvdmtool serial',
+    safety: 'vdm',
+    modes: 'Apple Silicon Host -> Apple Silicon Target',
     pulls:
-      'Pulls full lockdownd device identity (ProductType, HardwareModel, OS/Build version, ActivationState, SerialNumber, Wi-Fi/BT MAC) from booted iOS/iPadOS devices over USB-C.',
+      'Switches the target DFU port SBU1/SBU2 pins into 1.2V debug UART mode via USB-C CC VDM (note: capturing raw 1.2V SBU UART pins requires an optional 1.2V UART adapter).',
   },
 ];
 
-const UART_IBOOT_COMMANDS: UartCommandSpec[] = [
-  {
-    cmd: 'help',
-    label: 'help',
-    category: 'Shell',
-    pulls: 'Lists every built-in iBoot / m1n1 bootloader command supported on the active 1.2V UART shell.',
-  },
-  {
-    cmd: 'printenv',
-    label: 'printenv',
-    category: 'NVRAM',
-    pulls: 'Pulls all iBoot environment variables (boot-args, auto-boot, serial-number, board-id, boot-device, prev-lang).',
-  },
-  {
-    cmd: 'devicetree',
-    label: 'devicetree',
-    category: 'Hardware Map',
-    pulls: 'Dumps Apple DeviceTree (ADT) nodes showing detected SoC blocks, NAND, PMU, I2C buses, display, and USB-C controllers.',
-  },
-  {
-    cmd: 'syscfg print',
-    label: 'syscfg print',
-    category: 'Identity / NAND',
-    pulls: 'Reads factory SysCfg keys from NAND (SrNm serial, MLB logic board serial, Model, Region, Wi-Fi/BT MAC) — verifies NAND SysCfg integrity.',
-  },
-  {
-    cmd: 'pmgr',
-    label: 'pmgr',
-    category: 'Power / Clocks',
-    pulls: 'Pulls SoC Power Manager (PMGR) clock domains, power-gating states, and active rail enables to catch hung SoC power domains.',
-  },
-  {
-    cmd: 'pmu',
-    label: 'pmu',
-    category: 'PMIC / Rails',
-    pulls: 'Queries primary PMU/PMIC registers (fault latches, reset reason, buck/LDO voltages, thermal trip flags) over SPMI/I2C.',
-  },
-  {
-    cmd: 'nvme',
-    label: 'nvme',
-    category: 'ANS2 / NAND',
-    pulls: 'Probes Apple ANS2 NVMe controller & NAND namespaces — quickly reveals missing PP2V5_NAND rails, dead NAND dies, or Error 9/4014 storage faults.',
-  },
-  {
-    cmd: 'sep',
-    label: 'sep',
-    category: 'Secure Enclave',
-    pulls: 'Checks Secure Enclave Processor (SEP) mailbox & boot status — pinpoints SEP firmware/power/TZ0 failures causing Error 4010/4042.',
-  },
-  {
-    cmd: 'i2c',
-    label: 'i2c',
-    category: 'I2C / SMBUS',
-    pulls: 'Inspects I2C bus status/devices (CD3217/SN2501 ACE, BMU battery, audio, ALS, trackpad) to spot pulled-down SDA/SCL lines.',
-  },
-  {
-    cmd: 'usb',
-    label: 'usb',
-    category: 'USB-C / PHY',
-    pulls: 'Pulls USB-C PHY & controller link state inside iBoot to diagnose intermittent DFU/Recovery enumeration drops.',
-  },
-  {
-    cmd: 'mem',
-    label: 'mem',
-    category: 'LPDDR / DRAM',
-    pulls: 'Reports unified LPDDR/DRAM memory map & training status to isolate memory calibration hangs or ECC failures.',
-  },
-  {
-    cmd: 'diags',
-    label: 'diags',
-    category: 'Diagnostics',
-    pulls: 'Attempts to boot Apple on-board hardware diagnostics image (when present) over the 1.2V serial console.',
-  },
-  {
-    cmd: 'fsboot',
-    label: 'fsboot',
-    category: 'Boot',
-    pulls: 'Continues booting macOS / RestoreOS kernel from internal APFS container while streaming live XNU kernel output over UART.',
-  },
-  {
-    cmd: 'reset',
-    label: 'reset',
-    category: 'Control',
-    pulls: 'Hard-reboots the MacBook SoC immediately from iBoot so you can capture a fresh cold-boot 1.2V UART trace from line 1.',
-    destructive: true,
-  },
-  {
-    cmd: 'poweroff',
-    label: 'poweroff',
-    category: 'Control',
-    pulls: 'Cleanly powers down PMU rails via iBoot shell before unplugging flex cables or probing logic board diode-mode readings.',
-    destructive: true,
-  },
-];
-
-const MACOS_SERIAL_SHELL_COMMANDS: UartCommandSpec[] = [
-  {
-    cmd: 'dmesg | tail -n 60',
-    label: 'dmesg (Kernel Ring)',
-    category: 'XNU Kernel',
-    pulls: 'Pulls the latest 60 XNU kernel messages (NVMe/ANS2 timeouts, PCIe link faults, AppleT81xx PMGR/DCP errors, USB drops).',
-  },
-  {
-    cmd: 'ioreg -l -p IODeviceTree | head -n 80',
-    label: 'IODeviceTree Dump',
-    category: 'Hardware Tree',
-    pulls: 'Pulls target MacBook live IODeviceTree entries (model, board-id, serial-number, product-name, target-type).',
-  },
-  {
-    cmd: 'ls -lt /Library/Logs/DiagnosticReports/*.panic | head -n 10',
-    label: 'List Kernel Panics',
-    category: 'Crash Reports',
-    pulls: 'Lists the 10 most recent macOS kernel panic logs stored on the target volume for immediate board fault correlation.',
-  },
-  {
-    cmd: 'nvram -p',
-    label: 'nvram -p',
-    category: 'NVRAM',
-    pulls: 'Pulls all persisted NVRAM variables (boot-args, auto-boot, recovery flags, panic-medic-boot) from the target Mac.',
-  },
-  {
-    cmd: 'pmset -g log | tail -n 40',
-    label: 'Power / Shutdown Log',
-    category: 'PMU / Battery',
-    pulls: 'Pulls recent shutdown cause codes (e.g. -128, -60, 3, 5), sleep/wake assertions, and battery/charger power events.',
-  },
-  {
-    cmd: 'diskutil list',
-    label: 'diskutil list',
-    category: 'APFS / SSD',
-    pulls: 'Pulls internal Apple SSD / APFS container & partition layout to verify internal storage enumeration in RecoveryOS/macOS.',
-  },
+// TAB 4: Optional External 1.2V UART & Serial Shell Reference
+const OPTIONAL_UART_COMMANDS: UartCommandSpec[] = [
+  { cmd: 'help', label: 'help', category: 'iBoot UART', pulls: 'Lists built-in iBoot / m1n1 commands over 1.2V SBU1/SBU2 UART.' },
+  { cmd: 'printenv', label: 'printenv', category: 'iBoot UART', pulls: 'Dumps all iBoot NVRAM environment variables.' },
+  { cmd: 'devicetree', label: 'devicetree', category: 'iBoot UART', pulls: 'Dumps Apple DeviceTree (ADT) SoC hardware nodes.' },
+  { cmd: 'syscfg print', label: 'syscfg print', category: 'NAND SysCfg', pulls: 'Reads factory SysCfg keys (SrNm, MLB, Wi-Fi/BT MAC) from NAND.' },
+  { cmd: 'pmgr', label: 'pmgr', category: 'Power / Clocks', pulls: 'Inspects SoC PMGR clock domains & power gates.' },
+  { cmd: 'pmu', label: 'pmu', category: 'PMIC / Rails', pulls: 'Queries PMU fault latches, reset reason, and rail status.' },
+  { cmd: 'nvme', label: 'nvme', category: 'ANS2 / NAND', pulls: 'Probes ANS2 NVMe controller & NAND dies.' },
+  { cmd: 'sep', label: 'sep', category: 'SEP', pulls: 'Checks Secure Enclave Processor mailbox & boot state.' },
+  { cmd: 'i2c', label: 'i2c', category: 'I2C / SMBUS', pulls: 'Inspects I2C bus devices (ACE/BMU/audio/trackpad) for pull-downs.' },
+  { cmd: 'mem', label: 'mem', category: 'LPDDR', pulls: 'Reports unified LPDDR memory training & ECC map.' },
+  { cmd: 'dmesg | tail -n 60', label: 'dmesg (XNU)', category: 'macOS Shell', pulls: 'Pulls latest 60 XNU kernel ring buffer lines from serial shell.' },
+  { cmd: 'pmset -g log | tail -n 40', label: 'pmset shutdowns', category: 'macOS Shell', pulls: 'Pulls recent shutdown cause codes & battery/charger events.' },
+  { cmd: 'reset', label: 'reset', category: 'Control', pulls: 'Hard-reboots target SoC over UART.', destructive: true },
+  { cmd: 'poweroff', label: 'poweroff', category: 'Control', pulls: 'Powers down target PMU rails over UART.', destructive: true },
 ];
 
 const BAUD_OPTIONS: SerialBaudRate[] = [115200, 230400, 460800, 921600];
+const QUICK_IBOOT_USB_CMDS = ['getenv', 'getenv boot-args', 'getenv auto-boot', 'getenv serial-number', 'saveenv', 'reboot'];
 const QUICK_UART_CMDS = ['help', 'printenv', 'devicetree', 'reset'];
 const RENDER_WINDOW_SIZE = 400;
 
@@ -351,6 +390,8 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
 }) => {
   const [selectedPort, setSelectedPort] = useState<string>('');
   const [activeMode, setActiveMode] = useState<SerialCaptureMode | null>(null);
+  const [showOptionalHardware, setShowOptionalHardware] = useState(false);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTags, setActiveTags] = useState<string[]>([]);
   const [paused, setPaused] = useState(false);
@@ -367,14 +408,13 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
 
   // Command Deck & USB-C DFU Probe State
   const [showCommandDeck, setShowCommandDeck] = useState(true);
-  const [deckTab, setDeckTab] = useState<CommandDeckTab>('usb_dfu');
-  const [runningProbeId, setRunningProbeId] = useState<UsbProbeId | null>(null);
+  const [deckTab, setDeckTab] = useState<CommandDeckTab>('usb_hardware');
+  const [runningProbeKey, setRunningProbeKey] = useState<string | null>(null);
   const [lastProbeResult, setLastProbeResult] = useState<UsbProbeResponse | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [deckHint, setDeckHint] = useState<string | null>(null);
   const [copiedProbe, setCopiedProbe] = useState(false);
 
-  // Unified destructive confirmation dialog (for UART reset/poweroff AND VDM dfu/reboot)
   const [pendingConfirm, setPendingConfirm] = useState<{
     title: string;
     description: string;
@@ -399,18 +439,33 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
   const syslogBlocked = Boolean(activeDevice && !workflow.supportedCommands.idevicesyslog);
   const uartBlockedReason =
     workflow.blockedCommandReasons.uart1v2Serial ||
-    '1.2V SBU1/SBU2 VDM UART is unsupported on this target/host architecture — blocked to prevent unsupported signals.';
+    '1.2V SBU1/SBU2 VDM UART is unsupported on this target/host architecture.';
   const vdmBlockedReason =
     workflow.blockedCommandReasons.enterDfuVdm ||
     'USB-C PD VDM commands (macvdmtool) require an Apple Silicon host and Apple Silicon target Mac.';
   const syslogBlockedReason =
     workflow.blockedCommandReasons.idevicesyslog ||
-    'idevicesyslog requires an iOS/iPadOS Normal-mode lockdownd session and is blocked for Macs in DFU.';
+    'idevicesyslog requires an iOS/iPadOS Normal-mode lockdownd session.';
 
-  const isSyslogMode =
+  // Detect active console TX capability cleanly
+  const isIbootUsbMode =
     serialActive &&
-    (activeMode === 'idevicesyslog' ||
+    (activeMode === 'iboot_usb_console' ||
+      (serialPort ?? '').toLowerCase().includes('iboot-irecovery'));
+
+  const isReadOnlyStream =
+    serialActive &&
+    !isIbootUsbMode &&
+    (activeMode === 'usbc_dfu_stream' ||
+      activeMode === 'usbc_port_watch' ||
+      activeMode === 'ibridge_tail_stream' ||
+      activeMode === 'idevicesyslog' ||
+      (serialPort ?? '').toLowerCase().includes('dfu-log-stream') ||
+      (serialPort ?? '').toLowerCase().includes('port-ncm-watch') ||
+      (serialPort ?? '').toLowerCase().includes('ibridge-tail') ||
       (serialPort ?? '').toLowerCase().includes('syslog'));
+
+  const canTransmit = serialActive && !isReadOnlyStream;
 
   const portMetaMap = useMemo(() => {
     const map = new Map<string, SerialPortMeta>();
@@ -419,12 +474,6 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
     }
     return map;
   }, [portDetails]);
-
-  const activePortMeta = useMemo(() => {
-    const key = serialActive ? serialPort || selectedPort : selectedPort;
-    if (!key) return null;
-    return portMetaMap.get(key) ?? null;
-  }, [serialActive, serialPort, selectedPort, portMetaMap]);
 
   const panicCount = useMemo(
     () => frames.filter((f) => f.severity === 'panic').length,
@@ -445,7 +494,8 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
         low.includes('debugger message:') ||
         low.includes('iboot panic') ||
         low.includes('ans2') ||
-        low.includes('sep panic')
+        low.includes('sep panic') ||
+        low.includes('amrestoreerrordomain')
       ) {
         panicIndices.push(i);
       }
@@ -499,7 +549,6 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
 
   const lastFrameId = visibleFrames.length > 0 ? visibleFrames[visibleFrames.length - 1].id : '';
 
-  // Container-local auto-scroll (never scrolls the outer page via scrollIntoView)
   useEffect(() => {
     if (paused || autoPausedByScroll) return;
     const el = scrollContainerRef.current;
@@ -535,16 +584,21 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
     if ((mode === 'attach' || mode === 'reboot_serial') && uartBlocked) return;
     if (mode === 'idevicesyslog' && syslogBlocked) return;
     setStartingMode(mode);
+    setProbeError(null);
+    setDeckHint(null);
     try {
       setActiveMode(mode);
-      await onStartSerial(mode, selectedPort || undefined);
+      await onStartSerial(
+        mode,
+        mode === 'attach' || mode === 'reboot_serial' ? selectedPort || undefined : undefined
+      );
     } finally {
       setStartingMode(null);
     }
   };
 
   const executeTx = async (rawCmd: string, recordHistory = true) => {
-    if (!serialActive || isSyslogMode) return;
+    if (!canTransmit) return;
     setSendingTx(true);
     try {
       await onSendSerial(rawCmd);
@@ -565,17 +619,16 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
   };
 
   const handleTxSubmit = async (cmd: string) => {
-    if (!serialActive || isSyslogMode || sendingTx) return;
+    if (!canTransmit || sendingTx) return;
     const clean = cmd.trim();
     const low = clean.toLowerCase();
-    // Intercept destructive reset/poweroff commands for confirmation
-    if (low === 'reset' || low === 'poweroff') {
+    if (low === 'reset' || low === 'reboot' || low === 'poweroff') {
       setPendingConfirm({
-        title: `Send Destructive UART '${low}' Command?`,
+        title: `Send '${low}' Command to Target Mac?`,
         description:
-          low === 'reset'
-            ? "Sending 'reset' over 1.2V UART immediately hard-reboots the connected Apple target. This can interrupt an active boot stage or iBoot shell session."
-            : "Sending 'poweroff' over 1.2V UART immediately cuts target PMU power rails and shuts down the MacBook.",
+          low === 'poweroff'
+            ? "Sending 'poweroff' cuts target PMU power rails and shuts down the MacBook."
+            : `Sending '${low}' immediately restarts the connected MacBook over the ${isIbootUsbMode ? 'USB-C DFU cable (irecovery)' : '1.2V UART line'}.`,
         confirmLabel: `Send ${low}`,
         onConfirm: async () => {
           await executeTx(low, true);
@@ -583,20 +636,19 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
       });
       return;
     }
-    // Allow empty Enter to wake iBoot prompt
     await executeTx(clean, clean.length > 0);
   };
 
   const executeUsbProbe = async (spec: UsbDfuProbeSpec) => {
-    setRunningProbeId(spec.id);
+    setRunningProbeKey(spec.key);
     setProbeError(null);
     setDeckHint(null);
     try {
       if (previewMode) {
         const previewLines = [
-          `[Preview] Executed ${spec.cmdDisplay}`,
+          `[Preview · Pure USB-C Cable] ${spec.cmdDisplay}`,
           `Target: ${activeDevice?.modelName || 'MacBook (Preview)'} | ECID: ${activeDevice?.ecid || '0x001E008C26D30026'}`,
-          `Result: ${spec.pulls}`,
+          `Output: ${spec.pulls}`,
         ];
         setLastProbeResult({
           ok: true,
@@ -622,30 +674,31 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
         body: JSON.stringify({
           probe: spec.id,
           ecid: activeDevice?.ecid || undefined,
+          arg: spec.arg || undefined,
         }),
       });
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(err.detail || `USB-C probe failed (HTTP ${res.status})`);
+        throw new Error(err.detail || `USB-C cable pull failed (HTTP ${res.status})`);
       }
       const data = (await res.json()) as UsbProbeResponse;
       setLastProbeResult(data);
     } catch (err) {
       setProbeError(err instanceof Error ? err.message : 'USB-C DFU probe failed.');
     } finally {
-      setRunningProbeId(null);
+      setRunningProbeKey(null);
     }
   };
 
   const handleClickUsbProbe = (spec: UsbDfuProbeSpec) => {
-    if (runningProbeId !== null) return;
+    if (runningProbeKey !== null) return;
     if (spec.safety === 'vdm' && vdmBlocked) {
       setProbeError(vdmBlockedReason);
       return;
     }
     if (spec.requiresConfirm) {
       setPendingConfirm({
-        title: `Run ${spec.label} Over USB-C DFU Port?`,
+        title: `Run ${spec.label} Over USB-C DFU Cable?`,
         description: spec.confirmDesc || spec.pulls,
         confirmLabel: `Run ${spec.cmdDisplay}`,
         onConfirm: async () => {
@@ -657,14 +710,12 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
     void executeUsbProbe(spec);
   };
 
-  const handleClickUartOrShellCmd = (spec: UartCommandSpec) => {
+  const handleClickOptionalUartCmd = (spec: UartCommandSpec) => {
     setProbeError(null);
-    if (!serialActive || isSyslogMode) {
+    if (!canTransmit) {
       setTxInput(spec.cmd);
       setDeckHint(
-        isSyslogMode
-          ? `Copied "${spec.cmd}" — stop read-only idevicesyslog and click "Attach 1.2V UART" to send interactive commands.`
-          : `Staged "${spec.cmd}" in UART TX bar — click "Attach 1.2V UART" (or run "Enable 1.2V Debug UART (VDM)" first) to transmit over the USB-C DFU port.`
+        `Staged "${spec.cmd}" — for cable-only iBoot commands click "Open USB-C iBoot Console" above, or attach an optional 1.2V UART adapter.`
       );
       return;
     }
@@ -717,7 +768,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
     a.href = url;
     const baseName =
       activeLogFile?.replace(/\.log$/i, '') ||
-      `serial_${activeDevice?.serialNumber || 'capture'}`;
+      `usbc_serial_${activeDevice?.serialNumber || 'capture'}`;
     a.download = `${baseName}${suffix}.log`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
@@ -748,7 +799,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
       setPanicError(
         err instanceof Error
           ? err.message
-          : 'Could not analyze terminal output for panic signatures.'
+          : 'Could not analyze terminal output for fault signatures.'
       );
     } finally {
       setAnalyzingPanic(false);
@@ -757,18 +808,101 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
 
   const displayedSavedLogs = showAllSavedLogs ? savedLogs : savedLogs.slice(0, 9);
 
+  const renderProbeGrid = (items: UsbDfuProbeSpec[]) => (
+    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+      {items.map((spec) => {
+        const isRunning = runningProbeKey === spec.key;
+        const isBlockedVdm = spec.safety === 'vdm' && vdmBlocked;
+        const badgeClass =
+          spec.safety === 'passive'
+            ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+            : spec.safety === 'vdm'
+              ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+              : 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200';
+        const badgeLabel =
+          spec.safety === 'passive'
+            ? 'Cable Only · Passive'
+            : spec.safety === 'vdm'
+              ? 'Cable Only · Apple Silicon VDM'
+              : 'Cable Only · Active USB';
+
+        return (
+          <div
+            key={spec.key}
+            className="rounded-xl border border-white/10 bg-black/25 p-3 flex flex-col justify-between gap-2.5 hover:border-cyan-400/35 transition-colors"
+          >
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-100">{spec.label}</div>
+                  <div className="font-mono text-[10px] text-cyan-300/90 truncate">
+                    {spec.cmdDisplay}
+                  </div>
+                </div>
+                <span
+                  className={`rounded-full border px-2 py-0.5 font-mono text-[9px] font-bold uppercase shrink-0 ${badgeClass}`}
+                >
+                  {badgeLabel}
+                </span>
+              </div>
+              <p className="text-[11px] text-[var(--wb-text-secondary)] leading-relaxed">
+                <strong className="text-slate-200">Pulls over USB-C DFU:</strong> {spec.pulls}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/8">
+              <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
+                {spec.modes}
+              </span>
+              <button
+                type="button"
+                disabled={runningProbeKey !== null || isBlockedVdm}
+                title={isBlockedVdm ? vdmBlockedReason : `Run ${spec.cmdDisplay}`}
+                onClick={() => handleClickUsbProbe(spec)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors shrink-0 ${
+                  isBlockedVdm
+                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-300/60 cursor-not-allowed'
+                    : spec.requiresConfirm
+                      ? 'border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30 disabled:opacity-45'
+                      : 'border-cyan-400/45 bg-cyan-500/20 text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-45'
+                }`}
+              >
+                {isRunning ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : isBlockedVdm ? (
+                  <Lock className="h-3 w-3" />
+                ) : (
+                  <Play className="h-3 w-3" />
+                )}
+                <span>
+                  {isBlockedVdm ? 'Apple Silicon Only' : isRunning ? 'Pulling...' : 'Pull Now'}
+                </span>
+              </button>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--wb-border)] pb-4">
         <div className="flex items-start gap-3">
           <GlassWorkbenchIcon name="serial-console" active size="md" className="mt-0.5" />
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
-              USB-C DFU Port Command Deck &amp; Serial Console
-            </h1>
-            <p className="mt-1 text-sm text-[var(--wb-text-secondary)]">
-              Run one-click USB-C DFU hardware probes (BootROM registers, USB-PD power, NCM transfer, VDM), stream 1.2V SBU1/SBU2 iBoot UART, and send documented bootloader/shell commands.
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-2xl font-semibold tracking-tight text-[var(--wb-text)]">
+                Pure USB-C DFU Port Logs &amp; iBoot Console
+              </h1>
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                <Cable className="h-3 w-3" />
+                <span>Standard USB-C Cable Only · Zero Extra Hardware</span>
+              </span>
+            </div>
+            <p className="text-sm text-[var(--wb-text-secondary)]">
+              Stream live Apple DFU/RestoreOS/iBoot unified logs, watch USB-C PID transitions &amp; RestoreOS MB/s, pull SecureROM/iBoot NVRAM variables, decode checkpoints &amp; panics, and send iBoot commands over a plain USB-C DFU cable.
             </p>
           </div>
         </div>
@@ -781,10 +915,8 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                 : 'text-[var(--wb-text-muted)]'
             }
           >
-            {serialActive ? `LIVE · ${serialPort ?? 'UART'}` : 'CONSOLE IDLE'}
+            {serialActive ? `LIVE · ${serialPort ?? 'USB-C'}` : 'READY · USB-C DFU'}
           </span>
-          <span className="text-[var(--wb-border-strong)]">·</span>
-          <span className="text-[var(--wb-text-secondary)] tabular-nums">{baudrate} 8N1</span>
           {(panicCount > 0 || errorCount > 0) && (
             <>
               <span className="text-[var(--wb-border-strong)]">·</span>
@@ -803,178 +935,222 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
         </div>
       </div>
 
-      {/* Capture Control Bar */}
-      <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={startingMode !== null || uartBlocked}
-              title={uartBlocked ? uartBlockedReason : 'Attach 1.2V SBU1/SBU2 UART via macvdmtool'}
-              onClick={() => void handleStart('attach')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                uartBlocked
-                  ? 'border border-amber-500/35 bg-amber-500/10 text-amber-300/75 cursor-not-allowed opacity-70'
-                  : 'bg-cyan-600 border border-cyan-400/30 text-white hover:bg-cyan-500 disabled:opacity-50'
-              }`}
-            >
-              {uartBlocked ? <Lock className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-              <span>
-                {uartBlocked
-                  ? 'Attach 1.2V UART (Blocked)'
-                  : startingMode === 'attach'
-                    ? 'Attaching...'
-                    : 'Attach 1.2V UART'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              disabled={startingMode !== null || uartBlocked}
-              title={uartBlocked ? uartBlockedReason : 'Reboot target into 1.2V UART boot serial via macvdmtool'}
-              onClick={() => void handleStart('reboot_serial')}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                uartBlocked
-                  ? 'border-amber-500/30 bg-amber-500/8 text-amber-300/70 cursor-not-allowed opacity-65'
-                  : 'border-amber-500/45 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20 disabled:opacity-50'
-              }`}
-            >
-              {uartBlocked ? <Lock className="h-3.5 w-3.5" /> : <Terminal className="h-3.5 w-3.5" />}
-              <span>{uartBlocked ? 'Reboot + Serial (Blocked)' : 'Reboot + Boot Serial'}</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={startingMode !== null || syslogBlocked}
-              title={syslogBlocked ? syslogBlockedReason : 'Stream iOS/iPadOS lockdownd system log via idevicesyslog'}
-              onClick={() => void handleStart('idevicesyslog')}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                syslogBlocked
-                  ? 'border-white/10 bg-white/5 text-slate-400 cursor-not-allowed opacity-60'
-                  : 'border-white/15 bg-[var(--wb-surface-alt)] text-slate-100 hover:bg-white/10 disabled:opacity-50'
-              }`}
-            >
-              {syslogBlocked && <Lock className="h-3.5 w-3.5 text-slate-400" />}
-              <span>{syslogBlocked ? 'idevicesyslog (iOS Only)' : 'idevicesyslog'}</span>
-            </button>
-
-            {serialActive && (
-              <button
-                type="button"
-                onClick={() => void onStopSerial()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-red-500/55 bg-red-500/15 px-3 py-2 text-xs font-semibold text-red-300 hover:bg-red-500/25 whitespace-nowrap shrink-0 transition-colors"
-              >
-                <Square className="h-3.5 w-3.5" />
-                <span>Stop</span>
-              </button>
+      {/* Primary Pure USB-C Cable Live Streams Bar (ZERO EXTRA HARDWARE!) */}
+      <section className="rounded-lg border border-cyan-500/35 bg-[var(--wb-surface)] p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Usb className="h-4 w-4 text-cyan-300" />
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-100">
+              Pure USB-C Cable Live Streams (No Adapters Required · Intel T2 &amp; Apple Silicon)
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowOptionalHardware((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-black/25 px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:bg-white/10"
+          >
+            {showOptionalHardware ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
             )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Port Picker (locked while streaming) */}
-            <select
-              value={selectedPort}
-              disabled={serialActive}
-              onChange={(e) => setSelectedPort(e.target.value)}
-              aria-label="Serial Port"
-              title={serialActive ? 'Stop serial capture to change port' : 'Select UART serial port'}
-              className="rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2.5 py-2 font-mono text-xs text-[var(--wb-text)] focus:border-blue-500 focus:outline-none disabled:opacity-50"
-            >
-              <option value="">Auto-detect /dev/cu.*</option>
-              {availablePorts.map((p) => {
-                const meta = portMetaMap.get(p);
-                const badge = meta?.isAppleDebug
-                  ? ' [Apple Debug]'
-                  : meta?.vid && meta?.pid
-                    ? ` [${meta.vid}:${meta.pid}]`
-                    : '';
-                return (
-                  <option key={p} value={p}>
-                    {p}
-                    {badge}
-                  </option>
-                );
-              })}
-            </select>
-
-            {/* Baud Rate Picker (locked while streaming) */}
-            <select
-              value={baudrate}
-              disabled={serialActive}
-              onChange={(e) => onChangeBaudrate(Number(e.target.value) as SerialBaudRate)}
-              aria-label="UART Baud Rate"
-              title={serialActive ? 'Stop serial capture to change baud rate' : 'Select UART baud rate'}
-              className="rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2.5 py-2 font-mono text-xs text-[var(--wb-text)] focus:border-blue-500 focus:outline-none disabled:opacity-50"
-            >
-              {BAUD_OPTIONS.map((b) => (
-                <option key={b} value={b}>
-                  {b} baud
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              onClick={() => void onRefreshPorts()}
-              className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-2 text-[var(--wb-text-secondary)] hover:border-[var(--wb-border-strong)] hover:text-[var(--wb-text)]"
-              title="Rescan /dev/cu.* ports"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-          </div>
+            <span>Optional: External 1.2V UART / iOS Syslog</span>
+          </button>
         </div>
 
-        {/* Hardware Command Guard Banner (Blocks Unsupported VDM UART / iOS Syslog Signals) */}
-        {activeDevice && (uartBlocked || syslogBlocked) && (
-          <div
-            role="status"
-            className="flex flex-wrap items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200"
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={startingMode !== null}
+            onClick={() => void handleStart('usbc_dfu_stream')}
+            title="Live real-time macOS unified log stream for AMPDevicesAgent, AMRestore, iBridgeUpdater, iBoot, AppleHPM & IOUSBHost — 100% passive, zero extra hardware"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 border border-cyan-400/40 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
           >
-            <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
-            <div className="space-y-1 min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-amber-200">
-                  Architecture Hardware Guard Active
-                </span>
-                <span className="rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                  {workflow.shortBadge}
-                </span>
-              </div>
-              {uartBlocked && (
-                <p className="text-[11px] leading-relaxed text-amber-200/90">
-                  <strong className="text-amber-300">1.2V VDM UART Blocked:</strong> {uartBlockedReason}
-                </p>
-              )}
-              {syslogBlocked && (
-                <p className="text-[11px] leading-relaxed text-slate-300">
-                  <strong className="text-slate-200">idevicesyslog Locked:</strong> {syslogBlockedReason}
-                </p>
-              )}
-            </div>
-          </div>
-        )}
+            {startingMode === 'usbc_dfu_stream' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5" />
+            )}
+            <span>Stream USB-C Boot &amp; Restore Logs</span>
+          </button>
 
-        {/* Selected Port Hardware Metadata Strip */}
-        {activePortMeta && (
-          <div className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] px-3 py-1.5 font-mono text-[11px] text-[var(--wb-text-secondary)]">
-            <span className="font-semibold text-[var(--wb-text)]">{activePortMeta.path}</span>
-            {activePortMeta.isAppleDebug && (
-              <span className="rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                Apple Debug UART
-              </span>
+          <button
+            type="button"
+            disabled={startingMode !== null}
+            onClick={() => void handleStart('usbc_port_watch')}
+            title="100% passive live USB-C DFU port watcher: tracks PID transitions (0x1227 DFU -> 0x1281 Recovery -> 0x1881 RestoreOS -> BootedOS) and live anri0 MB/s transfer rate"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+          >
+            {startingMode === 'usbc_port_watch' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Activity className="h-3.5 w-3.5" />
             )}
-            {activePortMeta.vid && activePortMeta.pid && (
-              <span className="rounded border border-[var(--wb-border)] bg-[var(--wb-surface)] px-1.5 py-0.5 text-[10px]">
-                VID:PID {activePortMeta.vid}:{activePortMeta.pid}
-              </span>
+            <span>Watch USB-C Port &amp; NCM MB/s</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={startingMode !== null}
+            onClick={() => void handleStart('ibridge_tail_stream')}
+            title="Live file tailer of ~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log showing real-time checkpoints as restore progresses"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/45 bg-amber-500/12 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/22 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+          >
+            {startingMode === 'ibridge_tail_stream' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <FileText className="h-3.5 w-3.5" />
             )}
-            {activePortMeta.manufacturer && (
-              <span className="text-[var(--wb-text-muted)]">{activePortMeta.manufacturer}</span>
+            <span>Tail iBridgeUpdater Log</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={startingMode !== null}
+            onClick={() => void handleStart('iboot_usb_console')}
+            title="Open an interactive Pure USB-C iBoot shell via irecovery (no UART adapter needed) to query SecureROM registers and send Recovery/iBoot commands"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-400/45 bg-fuchsia-500/15 px-3 py-2 text-xs font-semibold text-fuchsia-200 hover:bg-fuchsia-500/25 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+          >
+            {startingMode === 'iboot_usb_console' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Terminal className="h-3.5 w-3.5" />
             )}
-            {activePortMeta.description && (
-              <span className="text-[var(--wb-text-muted)] truncate">
-                · {activePortMeta.description}
+            <span>Open USB-C iBoot Console</span>
+          </button>
+
+          {serialActive && (
+            <button
+              type="button"
+              onClick={() => void onStopSerial()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/55 bg-red-500/18 px-3 py-2 text-xs font-semibold text-red-200 hover:bg-red-500/28 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Square className="h-3.5 w-3.5" />
+              <span>Stop Stream</span>
+            </button>
+          )}
+        </div>
+
+        {/* Honest Hardware Physics Summary */}
+        <div className="flex items-start gap-2 rounded-lg border border-emerald-400/25 bg-emerald-500/8 px-3 py-2 text-[11px] text-emerald-100/90">
+          <ShieldCheck className="h-4 w-4 text-emerald-300 shrink-0 mt-0.5" />
+          <p className="leading-relaxed">
+            <strong className="text-emerald-200">100% Standard USB-C DFU Cable:</strong> All 4 live streams above and all 22 cable-only pulls/commands below work with a regular USB-C to USB-C cable on both{' '}
+            <strong className="text-slate-100">Intel T2</strong> and{' '}
+            <strong className="text-slate-100">Apple Silicon (M1–M5)</strong> Macs (passive streams stay safe even while a DFU Restore is actively flashing).{' '}
+            <span className="text-slate-300">
+              Only raw pre-USB 1.2V SBU1/SBU2 electrical UART pins require an optional debug adapter (tucked under the Optional Hardware drawer).
+            </span>
+          </p>
+        </div>
+
+        {/* Optional External 1.2V UART Adapter / iOS Syslog Drawer */}
+        {showOptionalHardware && (
+          <div className="rounded-lg border border-white/12 bg-black/25 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Optional External 1.2V SBU1/SBU2 UART Adapter &amp; iOS Syslog
               </span>
+              <span className="font-mono text-[10px] text-slate-400">{baudrate} 8N1</span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={startingMode !== null || uartBlocked}
+                  title={uartBlocked ? uartBlockedReason : 'Attach external 1.2V SBU1/SBU2 UART adapter'}
+                  onClick={() => void handleStart('attach')}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    uartBlocked
+                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-300/70 cursor-not-allowed opacity-70'
+                      : 'border-cyan-400/35 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
+                  }`}
+                >
+                  {uartBlocked ? <Lock className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                  <span>{uartBlocked ? '1.2V UART (Blocked)' : 'Attach 1.2V UART'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={startingMode !== null || uartBlocked}
+                  title={uartBlocked ? uartBlockedReason : 'Reboot target into 1.2V UART via macvdmtool'}
+                  onClick={() => void handleStart('reboot_serial')}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    uartBlocked
+                      ? 'border-amber-500/30 bg-amber-500/8 text-amber-300/70 cursor-not-allowed opacity-65'
+                      : 'border-amber-500/40 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                  }`}
+                >
+                  {uartBlocked ? <Lock className="h-3 w-3" /> : <Terminal className="h-3 w-3" />}
+                  <span>{uartBlocked ? 'Reboot + UART (Blocked)' : 'Reboot + 1.2V UART'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={startingMode !== null || syslogBlocked}
+                  title={syslogBlocked ? syslogBlockedReason : 'Stream iOS/iPadOS lockdownd syslog'}
+                  onClick={() => void handleStart('idevicesyslog')}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    syslogBlocked
+                      ? 'border-white/10 bg-white/5 text-slate-400 cursor-not-allowed opacity-60'
+                      : 'border-white/15 bg-white/8 text-slate-100 hover:bg-white/15'
+                  }`}
+                >
+                  {syslogBlocked && <Lock className="h-3 w-3 text-slate-400" />}
+                  <span>{syslogBlocked ? 'idevicesyslog (iOS Only)' : 'idevicesyslog'}</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={selectedPort}
+                  disabled={serialActive}
+                  onChange={(e) => setSelectedPort(e.target.value)}
+                  aria-label="Optional External Serial Port"
+                  className="rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2 py-1.5 font-mono text-[11px] text-[var(--wb-text)] disabled:opacity-50"
+                >
+                  <option value="">Auto /dev/cu.*</option>
+                  {availablePorts.map((p) => {
+                    const meta = portMetaMap.get(p);
+                    const badge = meta?.isAppleDebug ? ' [Apple Debug]' : '';
+                    return (
+                      <option key={p} value={p}>
+                        {p}
+                        {badge}
+                      </option>
+                    );
+                  })}
+                </select>
+                <select
+                  value={baudrate}
+                  disabled={serialActive}
+                  onChange={(e) => onChangeBaudrate(Number(e.target.value) as SerialBaudRate)}
+                  aria-label="UART Baud Rate"
+                  className="rounded-md border border-[var(--wb-border-strong)] bg-[var(--wb-canvas)] px-2 py-1.5 font-mono text-[11px] text-[var(--wb-text)] disabled:opacity-50"
+                >
+                  {BAUD_OPTIONS.map((b) => (
+                    <option key={b} value={b}>
+                      {b} baud
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void onRefreshPorts()}
+                  className="rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1.5 text-[var(--wb-text-secondary)] hover:text-[var(--wb-text)]"
+                  title="Rescan /dev/cu.* ports"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {activeDevice && uartBlocked && (
+              <div className="flex items-center gap-2 text-[11px] text-amber-200/90">
+                <ShieldAlert className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <span>{uartBlockedReason}</span>
+              </div>
             )}
           </div>
         )}
@@ -1066,7 +1242,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               ) : (
                 <Sparkles className="h-3 w-3" />
               )}
-              <span>{analyzingPanic ? 'Analyzing...' : 'Analyze Panic / Faults'}</span>
+              <span>{analyzingPanic ? 'Analyzing...' : 'Analyze Faults'}</span>
             </button>
 
             <button
@@ -1131,22 +1307,22 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
         </div>
       </section>
 
-      {/* USB-C DFU Port Command Deck & Explanations */}
+      {/* Pure USB-C DFU Port Command Deck & Extraction Guide */}
       <section className="rounded-lg border border-cyan-500/30 bg-[var(--wb-surface)] overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--wb-border)] bg-black/25 px-4 py-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <Usb className="h-4 w-4 text-cyan-300 shrink-0" />
+            <Cable className="h-4 w-4 text-emerald-300 shrink-0" />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-xs font-bold uppercase tracking-wider text-slate-100">
-                  USB-C DFU Port Command Deck &amp; Hardware Extraction Guide
+                  Pure USB-C DFU Port Pull Deck (Zero Extra Hardware)
                 </h2>
                 <span className="rounded-full border border-emerald-400/35 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-                  31 Documented Commands
+                  22 Cable-Only Actions + Explanations
                 </span>
               </div>
               <p className="text-[11px] text-[var(--wb-text-muted)]">
-                Every button shows exactly what hardware telemetry, registers, or logs it pulls from the MacBook over the USB-C DFU cable.
+                One-click commands that pull BootROM registers, iBoot NVRAM, unified boot/restore logs, decoded checkpoints, USB-PD power, and panics straight over a regular USB-C cable.
               </p>
             </div>
           </div>
@@ -1164,7 +1340,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
             ) : (
               <>
                 <ChevronDown className="h-3.5 w-3.5" />
-                <span>Show Commands</span>
+                <span>Show Pull Deck</span>
               </>
             )}
           </button>
@@ -1172,45 +1348,58 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
 
         {showCommandDeck && (
           <div className="p-4 space-y-3.5">
-            {/* Category Tabs */}
+            {/* 4 Clean Tabs */}
             <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-3">
               <button
                 type="button"
-                onClick={() => setDeckTab('usb_dfu')}
+                onClick={() => setDeckTab('usb_hardware')}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  deckTab === 'usb_dfu'
+                  deckTab === 'usb_hardware'
                     ? 'border-cyan-400/55 bg-cyan-500/20 text-cyan-100'
                     : 'border-white/12 bg-black/25 text-slate-300 hover:bg-white/8'
                 }`}
               >
-                <Usb className="h-3.5 w-3.5" />
-                <span>USB-C DFU Port Probes ({USB_DFU_PROBES.length})</span>
+                <Cpu className="h-3.5 w-3.5" />
+                <span>USB-C BootROM &amp; iBoot Pulls ({USB_HARDWARE_PROBES.length})</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setDeckTab('uart_iboot')}
+                onClick={() => setDeckTab('usb_logs')}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  deckTab === 'uart_iboot'
-                    ? 'border-amber-400/55 bg-amber-500/20 text-amber-100'
+                  deckTab === 'usb_logs'
+                    ? 'border-emerald-400/55 bg-emerald-500/20 text-emerald-100'
                     : 'border-white/12 bg-black/25 text-slate-300 hover:bg-white/8'
                 }`}
               >
-                <Cpu className="h-3.5 w-3.5" />
-                <span>1.2V UART iBoot / Bootloader ({UART_IBOOT_COMMANDS.length})</span>
+                <FileText className="h-3.5 w-3.5" />
+                <span>Boot, Restore, Checkpoints &amp; Panics ({USB_LOG_PULL_PROBES.length})</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setDeckTab('macos_shell')}
+                onClick={() => setDeckTab('usb_iboot_vdm')}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  deckTab === 'macos_shell'
+                  deckTab === 'usb_iboot_vdm'
                     ? 'border-fuchsia-400/55 bg-fuchsia-500/20 text-fuchsia-100'
                     : 'border-white/12 bg-black/25 text-slate-300 hover:bg-white/8'
                 }`}
               >
+                <Zap className="h-3.5 w-3.5" />
+                <span>USB-C iBoot Commands &amp; VDM ({USB_IBOOT_AND_VDM_PROBES.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDeckTab('optional_uart')}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                  deckTab === 'optional_uart'
+                    ? 'border-amber-400/50 bg-amber-500/18 text-amber-100'
+                    : 'border-white/10 bg-black/20 text-slate-400 hover:bg-white/8'
+                }`}
+              >
                 <Terminal className="h-3.5 w-3.5" />
-                <span>macOS / RecoveryOS Shell ({MACOS_SERIAL_SHELL_COMMANDS.length})</span>
+                <span>Optional: 1.2V UART Ref ({OPTIONAL_UART_COMMANDS.length})</span>
               </button>
             </div>
 
@@ -1248,123 +1437,20 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               </div>
             )}
 
-            {/* Tab 1: USB-C DFU Port Hardware Probes */}
-            {deckTab === 'usb_dfu' && (
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--wb-text-muted)]">
-                  <span className="inline-flex items-center gap-1 text-emerald-300">
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    <strong>Passive Read-Only:</strong> Safe even while restoring
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-cyan-300">
-                    <Usb className="h-3.5 w-3.5" />
-                    <strong>Active USB:</strong> Queries DFU/Recovery directly (auto-blocked during restore)
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-amber-300">
-                    <Zap className="h-3.5 w-3.5" />
-                    <strong>Apple Silicon VDM:</strong> USB-C CC-pin hardware control via macvdmtool
-                  </span>
-                </div>
+            {deckTab === 'usb_hardware' && renderProbeGrid(USB_HARDWARE_PROBES)}
+            {deckTab === 'usb_logs' && renderProbeGrid(USB_LOG_PULL_PROBES)}
+            {deckTab === 'usb_iboot_vdm' && renderProbeGrid(USB_IBOOT_AND_VDM_PROBES)}
 
-                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                  {USB_DFU_PROBES.map((spec) => {
-                    const isRunning = runningProbeId === spec.id;
-                    const isBlockedVdm = spec.safety === 'vdm' && vdmBlocked;
-                    const badgeClass =
-                      spec.safety === 'passive'
-                        ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-                        : spec.safety === 'vdm'
-                          ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
-                          : 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200';
-                    const badgeLabel =
-                      spec.safety === 'passive'
-                        ? 'Passive Read-Only'
-                        : spec.safety === 'vdm'
-                          ? 'Apple Silicon VDM'
-                          : 'Active USB';
-
-                    return (
-                      <div
-                        key={spec.id}
-                        className="rounded-xl border border-white/10 bg-black/25 p-3 flex flex-col justify-between gap-2.5 hover:border-cyan-400/35 transition-colors"
-                      >
-                        <div className="space-y-1.5">
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-slate-100">
-                                {spec.label}
-                              </div>
-                              <div className="font-mono text-[10px] text-cyan-300/90 truncate">
-                                {spec.cmdDisplay}
-                              </div>
-                            </div>
-                            <span
-                              className={`rounded-full border px-2 py-0.5 font-mono text-[9px] font-bold uppercase shrink-0 ${badgeClass}`}
-                            >
-                              {badgeLabel}
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-[var(--wb-text-secondary)] leading-relaxed">
-                            <strong className="text-slate-200">Pulls over USB-C DFU:</strong>{' '}
-                            {spec.pulls}
-                          </p>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/8">
-                          <span className="font-mono text-[10px] text-[var(--wb-text-muted)]">
-                            Modes: {spec.modes}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={runningProbeId !== null || isBlockedVdm}
-                            title={isBlockedVdm ? vdmBlockedReason : `Run ${spec.cmdDisplay}`}
-                            onClick={() => handleClickUsbProbe(spec)}
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors shrink-0 ${
-                              isBlockedVdm
-                                ? 'border-amber-500/30 bg-amber-500/10 text-amber-300/60 cursor-not-allowed'
-                                : spec.requiresConfirm
-                                  ? 'border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30 disabled:opacity-45'
-                                  : 'border-cyan-400/45 bg-cyan-500/20 text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-45'
-                            }`}
-                          >
-                            {isRunning ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : isBlockedVdm ? (
-                              <Lock className="h-3 w-3" />
-                            ) : (
-                              <Play className="h-3 w-3" />
-                            )}
-                            <span>
-                              {isBlockedVdm
-                                ? 'Apple Silicon Only'
-                                : isRunning
-                                  ? 'Pulling...'
-                                  : 'Run Probe'}
-                            </span>
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Tab 2: 1.2V UART iBoot / Bootloader Commands */}
-            {deckTab === 'uart_iboot' && (
+            {deckTab === 'optional_uart' && (
               <div className="space-y-2.5">
                 <div className="rounded-lg border border-amber-400/25 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-100/90">
-                  <strong>1.2V SBU1/SBU2 UART Commands:</strong> Sent over the MacBook USB-C DFU port once{' '}
-                  <span className="font-mono text-amber-200">macvdmtool serial</span> +{' '}
-                  <span className="font-mono text-amber-200">Attach 1.2V UART</span> are active.
-                  {!serialActive &&
-                    ' (Console is currently idle — clicking any button stages it into the UART TX bar.)'}
+                  <strong>Optional External 1.2V UART Reference:</strong> Only needed if you attach an external 1.2V SBU1/SBU2 debug UART adapter. For zero-extra-hardware USB-C DFU logging, use the first 3 tabs and the 4 live USB-C streams above.
                 </div>
                 <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
-                  {UART_IBOOT_COMMANDS.map((item) => (
+                  {OPTIONAL_UART_COMMANDS.map((item) => (
                     <div
                       key={item.cmd}
-                      className="rounded-xl border border-white/10 bg-black/25 p-3 flex flex-col justify-between gap-2 hover:border-amber-400/35 transition-colors"
+                      className="rounded-xl border border-white/10 bg-black/25 p-3 flex flex-col justify-between gap-2"
                     >
                       <div className="space-y-1">
                         <div className="flex items-center justify-between gap-2">
@@ -1383,19 +1469,17 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                         <button
                           type="button"
                           disabled={sendingTx}
-                          onClick={() => handleClickUartOrShellCmd(item)}
+                          onClick={() => handleClickOptionalUartCmd(item)}
                           className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors ${
                             item.destructive
                               ? 'border-rose-400/45 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
-                              : serialActive && !isSyslogMode
+                              : canTransmit
                                 ? 'border-amber-400/45 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
                                 : 'border-white/15 bg-white/8 text-slate-200 hover:bg-white/15'
                           }`}
                         >
                           <Send className="h-3 w-3" />
-                          <span>
-                            {serialActive && !isSyslogMode ? `Send "${item.cmd}"` : `Stage "${item.cmd}"`}
-                          </span>
+                          <span>{canTransmit ? `Send "${item.cmd}"` : `Stage "${item.cmd}"`}</span>
                         </button>
                       </div>
                     </div>
@@ -1404,60 +1488,13 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               </div>
             )}
 
-            {/* Tab 3: macOS / RecoveryOS Serial Shell Commands */}
-            {deckTab === 'macos_shell' && (
-              <div className="space-y-2.5">
-                <div className="rounded-lg border border-fuchsia-400/25 bg-fuchsia-500/8 px-3 py-2 text-[11px] text-fuchsia-100/90">
-                  <strong>macOS / RecoveryOS Serial Shell Commands:</strong> Use these once XNU has booted to a serial shell prompt over the USB-C DFU port UART to pull kernel panics, shutdown causes, NVRAM, and SSD status.
-                </div>
-                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                  {MACOS_SERIAL_SHELL_COMMANDS.map((item) => (
-                    <div
-                      key={item.cmd}
-                      className="rounded-xl border border-white/10 bg-black/25 p-3 flex flex-col justify-between gap-2 hover:border-fuchsia-400/35 transition-colors"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-slate-100">{item.label}</span>
-                          <span className="rounded border border-fuchsia-400/30 bg-fuchsia-500/12 px-1.5 py-0.5 font-mono text-[9px] text-fuchsia-200">
-                            {item.category}
-                          </span>
-                        </div>
-                        <div className="font-mono text-[10px] text-cyan-300/90 break-all">
-                          {item.cmd}
-                        </div>
-                        <p className="text-[11px] text-[var(--wb-text-secondary)] leading-relaxed">
-                          {item.pulls}
-                        </p>
-                      </div>
-                      <div className="flex justify-end pt-1 border-t border-white/8">
-                        <button
-                          type="button"
-                          disabled={sendingTx}
-                          onClick={() => handleClickUartOrShellCmd(item)}
-                          className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors ${
-                            serialActive && !isSyslogMode
-                              ? 'border-fuchsia-400/45 bg-fuchsia-500/20 text-fuchsia-100 hover:bg-fuchsia-500/30'
-                              : 'border-white/15 bg-white/8 text-slate-200 hover:bg-white/15'
-                          }`}
-                        >
-                          <Send className="h-3 w-3" />
-                          <span>{serialActive && !isSyslogMode ? 'Send to Shell' : 'Stage Command'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Latest USB-C DFU Probe Output Preview */}
+            {/* Latest USB-C Cable Pull Output Preview */}
             {lastProbeResult && (
               <div className="rounded-xl border border-emerald-400/35 bg-black/40 p-3 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-emerald-200">
-                      USB-C Probe Result
+                      USB-C Cable Pull Result
                     </span>
                     <span className="text-xs font-semibold text-slate-100">
                       {lastProbeResult.title}
@@ -1484,7 +1521,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                         type="button"
                         onClick={() =>
                           onSendToAiBrain(
-                            `[USB-C Probe: ${lastProbeResult.title}]\n${lastProbeResult.output}`
+                            `[USB-C Cable Pull: ${lastProbeResult.title}]\n${lastProbeResult.output}`
                           )
                         }
                         className="inline-flex items-center gap-1 rounded-md border border-fuchsia-400/45 bg-fuchsia-500/20 px-2 py-1 text-[11px] font-semibold text-fuchsia-100 hover:bg-fuchsia-500/30"
@@ -1503,7 +1540,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                     </button>
                   </div>
                 </div>
-                <pre className="max-h-40 overflow-auto rounded-lg border border-white/10 bg-slate-950/90 p-2.5 font-mono text-[11px] text-emerald-200/95 whitespace-pre-wrap break-all">
+                <pre className="max-h-44 overflow-auto rounded-lg border border-white/10 bg-slate-950/90 p-2.5 font-mono text-[11px] text-emerald-200/95 whitespace-pre-wrap break-all">
                   {lastProbeResult.output || '(no output returned)'}
                 </pre>
               </div>
@@ -1512,13 +1549,13 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
         )}
       </section>
 
-      {/* Inline Panic / Fault Analysis Banner */}
+      {/* Inline Fault / Panic Analysis Banner */}
       {(panicError || panicAnalysis) && (
         <section className="rounded-lg border border-amber-500/40 bg-[var(--wb-surface)] p-4 space-y-3 animate-modal-enter">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--wb-text)]">
               <Sparkles className="h-4 w-4 text-amber-400" />
-              <span>UART / Syslog Board-Level Panic &amp; Fault Analysis</span>
+              <span>USB-C / Boot Log Fault &amp; Panic Analysis</span>
             </div>
             <button
               type="button"
@@ -1584,7 +1621,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
         </section>
       )}
 
-      {/* Terminal Output Viewport + Live UART TX Bar */}
+      {/* Live Terminal Output Viewport + Cable-Only iBoot / UART TX Bar */}
       <section className="relative rounded-lg border border-[var(--wb-border-strong)] bg-[var(--wb-terminal)] overflow-hidden shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-4 py-2 font-mono text-[11px] text-slate-400">
           <span className="tabular-nums">
@@ -1612,7 +1649,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                 Window latest {RENDER_WINDOW_SIZE}
               </button>
             )}
-            <span>1.2V SBU1/SBU2 · USB-C Probes · UTF-8</span>
+            <span>Pure USB-C DFU Stream &amp; iBoot · UTF-8</span>
           </div>
         </div>
 
@@ -1623,7 +1660,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                 <AlertOctagon className="h-4 w-4 text-rose-400 shrink-0" />
                 <div className="min-w-0">
                   <span className="font-semibold text-rose-200">
-                    Live UART Panic Auto-Captured ({capturedPanicExcerpt.count} fault line
+                    Fault / Panic Auto-Captured ({capturedPanicExcerpt.count} line
                     {capturedPanicExcerpt.count > 1 ? 's' : ''}):
                   </span>{' '}
                   <span className="font-mono text-[11px] text-rose-100/90 truncate inline-block max-w-[420px] align-bottom">
@@ -1637,7 +1674,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
                   onClick={() => void handleAnalyzePanic()}
                   className="rounded-md border border-amber-400/45 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
                 >
-                  Decode Panic
+                  Decode Fault
                 </button>
                 {onSendToAiBrain && (
                   <button
@@ -1651,17 +1688,18 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               </div>
             </div>
           )}
+
           <div
             ref={scrollContainerRef}
             onScroll={handleViewportScroll}
             className="h-[420px] overflow-auto p-4 font-mono text-xs leading-relaxed space-y-1"
           >
             {visibleFrames.length === 0 ? (
-              <div className="flex h-full flex-col items-center justify-center text-center text-slate-500">
-                <Terminal className="h-7 w-7 text-slate-600 mb-2" />
-                <div className="text-xs font-medium text-slate-400">
+              <div className="flex h-full flex-col items-center justify-center text-center text-slate-500 gap-2">
+                <Usb className="h-7 w-7 text-cyan-500/60" />
+                <div className="text-xs font-medium text-slate-300">
                   {frames.length === 0
-                    ? 'Console ready — run any USB-C DFU Port Probe above or click "Attach 1.2V UART" to stream live iBoot logs.'
+                    ? 'Plug a standard USB-C cable into the MacBook DFU port — click "Stream USB-C Boot & Restore Logs" or any Pull button above (zero extra hardware required).'
                     : 'No log lines match the active filter.'}
                 </div>
               </div>
@@ -1706,7 +1744,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
           )}
         </div>
 
-        {/* Interactive UART TX Command Input Bar */}
+        {/* Interactive Cable-Only USB-C iBoot TX / Optional UART TX Bar */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -1714,8 +1752,12 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
           }}
           className="flex flex-wrap items-center gap-2 border-t border-slate-800 bg-slate-900/95 px-4 py-2.5"
         >
-          <span className="font-mono text-xs font-semibold text-blue-400 select-none">
-            UART TX&gt;
+          <span
+            className={`font-mono text-xs font-semibold select-none ${
+              isIbootUsbMode ? 'text-fuchsia-300' : 'text-blue-400'
+            }`}
+          >
+            {isIbootUsbMode ? 'USB-C iBoot TX>' : 'TX>'}
           </span>
           <input
             type="text"
@@ -1725,34 +1767,38 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
               setTxHistoryIdx(-1);
             }}
             onKeyDown={handleTxKeyDown}
-            disabled={!serialActive || isSyslogMode}
+            disabled={!canTransmit}
             placeholder={
-              isSyslogMode
-                ? 'TX disabled during read-only idevicesyslog stream...'
-                : serialActive
-                  ? 'Send iBoot/UART command (Enter alone wakes prompt; Up/Down for history)...'
-                  : 'Attach UART console to enable interactive TX commands (or run USB-C Probes above)...'
+              isIbootUsbMode
+                ? 'Send Pure USB-C iBoot command (getenv, getenv boot-args, setenv auto-boot true, saveenv, reboot)...'
+                : isReadOnlyStream
+                  ? 'Passive read-only USB-C stream active — click "Open USB-C iBoot Console" for interactive cable-only iBoot TX...'
+                  : serialActive
+                    ? 'Send command (Up/Down for history)...'
+                    : 'Click "Open USB-C iBoot Console" above to send iBoot commands over a plain USB-C cable...'
             }
             className="flex-1 min-w-[200px] bg-transparent font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
           />
           <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              disabled={!serialActive || isSyslogMode || sendingTx}
-              onClick={() => void executeTx('\x03', false)}
-              title="Send Ctrl+C (ETX 0x03) interrupt"
-              className="rounded border border-amber-500/45 bg-amber-500/12 px-2 py-1 font-mono text-[11px] text-amber-300 hover:bg-amber-500/20 disabled:opacity-35 whitespace-nowrap shrink-0"
-            >
-              Ctrl+C
-            </button>
-            {QUICK_UART_CMDS.map((cmd) => (
+            {!isIbootUsbMode && canTransmit && (
+              <button
+                type="button"
+                disabled={sendingTx}
+                onClick={() => void executeTx('\x03', false)}
+                title="Send Ctrl+C (ETX 0x03) interrupt"
+                className="rounded border border-amber-500/45 bg-amber-500/12 px-2 py-1 font-mono text-[11px] text-amber-300 hover:bg-amber-500/20 disabled:opacity-35 whitespace-nowrap shrink-0"
+              >
+                Ctrl+C
+              </button>
+            )}
+            {(isIbootUsbMode ? QUICK_IBOOT_USB_CMDS : QUICK_UART_CMDS).map((cmd) => (
               <button
                 key={cmd}
                 type="button"
-                disabled={!serialActive || isSyslogMode || sendingTx}
+                disabled={!canTransmit || sendingTx}
                 onClick={() => void handleTxSubmit(cmd)}
                 className={`rounded border px-2 py-1 font-mono text-[11px] disabled:opacity-35 whitespace-nowrap shrink-0 ${
-                  cmd === 'reset'
+                  cmd === 'reset' || cmd === 'reboot'
                     ? 'border-red-500/45 bg-red-500/12 text-red-300 hover:bg-red-500/20'
                     : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:border-slate-500 hover:text-white'
                 }`}
@@ -1762,11 +1808,11 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
             ))}
             <button
               type="submit"
-              disabled={!serialActive || isSyslogMode || sendingTx}
+              disabled={!canTransmit || sendingTx}
               className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-40 whitespace-nowrap shrink-0"
             >
               <Send className="h-3 w-3" />
-              <span>{txInput.trim() ? 'Send' : 'Wake (↵)'}</span>
+              <span>{txInput.trim() ? 'Send' : isIbootUsbMode ? 'Send' : 'Wake (↵)'}</span>
             </button>
           </div>
         </form>
@@ -1777,7 +1823,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
         <section className="rounded-lg border border-[var(--wb-border)] bg-[var(--wb-surface)] p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-[var(--wb-text)]">
-              Saved Serial Captures (./serial_logs · {savedLogs.length})
+              Saved USB-C &amp; Serial Captures (./serial_logs · {savedLogs.length})
             </h3>
             {savedLogs.length > 9 && (
               <button
@@ -1826,7 +1872,7 @@ export const SerialConsolePanel: React.FC<SerialConsolePanelProps> = ({
         </section>
       )}
 
-      {/* Confirm Destructive UART or USB-C VDM Command */}
+      {/* Confirm Destructive USB-C iBoot / VDM / UART Action */}
       <ConfirmDialog
         open={pendingConfirm !== null}
         title={pendingConfirm?.title ?? ''}

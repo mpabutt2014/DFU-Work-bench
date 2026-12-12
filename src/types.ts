@@ -334,7 +334,14 @@ export interface RestoreJobState {
 
 export type SerialSeverity = 'info' | 'warn' | 'error' | 'panic';
 
-export type SerialCaptureMode = 'attach' | 'reboot_serial' | 'idevicesyslog';
+export type SerialCaptureMode =
+  | 'usbc_dfu_stream'
+  | 'usbc_port_watch'
+  | 'ibridge_tail_stream'
+  | 'iboot_usb_console'
+  | 'attach'
+  | 'reboot_serial'
+  | 'idevicesyslog';
 
 export interface SerialLogFrame {
   id: string;
@@ -750,6 +757,12 @@ export type UsbProbeId =
   | 'usb_pd_power'
   | 'cfgutil_identity'
   | 'irecovery_bootrom'
+  | 'iboot_env_pull'
+  | 'iboot_cmd_exec'
+  | 'amp_unified_log_pull'
+  | 'usb_kernel_events_pull'
+  | 'checkpoint_timeline_pull'
+  | 'panic_crash_logs_pull'
   | 'vdm_serial_enable'
   | 'vdm_dfu_trigger'
   | 'vdm_reboot'
