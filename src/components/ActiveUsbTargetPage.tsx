@@ -375,24 +375,43 @@ export const ActiveUsbTargetPage: React.FC<ActiveUsbTargetPageProps> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           {devices.length > 1 && (
-            <div className="flex items-center gap-1 rounded-md border border-[var(--wb-border)] bg-[var(--wb-surface-alt)] p-1">
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/10 p-1.5">
+              <span className="px-2 font-mono text-[10px] font-bold uppercase tracking-wider text-amber-200">
+                Multi-Mac Bench ({devices.length}) · Target Lock:
+              </span>
               {devices.map((dev) => {
                 const selected = dev.ecid === activeDevice?.ecid;
                 const devArch = getArchLabels(dev);
+                const pidTag =
+                  dev.mode === 'DFU'
+                    ? '0x1227'
+                    : dev.mode === 'Recovery'
+                      ? '0x1281'
+                      : dev.mode === 'RestoreOS'
+                        ? '0x1881'
+                        : 'Normal';
+                const portTag = dev.usbLocation && dev.usbLocation !== 'Unknown' ? dev.usbLocation : dev.ecid.slice(-6);
                 return (
                   <button
                     key={dev.ecid}
                     type="button"
                     onClick={() => onSelectDevice(dev.ecid)}
-                    className={`rounded px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       selected
-                        ? 'bg-blue-600 text-white'
-                        : 'text-[var(--wb-text-secondary)] hover:bg-[var(--wb-surface)] hover:text-[var(--wb-text)]'
+                        ? 'border-cyan-400/60 bg-cyan-600/35 text-white shadow-sm'
+                        : 'border-white/10 bg-black/30 text-[var(--wb-text-secondary)] hover:bg-white/10 hover:text-slate-100'
                     }`}
+                    title={`ECID ${dev.ecid} · Port ${portTag} · ${dev.mode} (${pidTag})`}
                   >
-                    <span className="font-mono">{devArch.shortBadge}</span>
-                    <span className="mx-1.5 opacity-50">·</span>
-                    <span>{dev.productType}</span>
+                    <span className="font-mono text-[10px] font-bold">{devArch.shortBadge}</span>
+                    <span className="opacity-45">·</span>
+                    <span>{dev.boardConfig || dev.productType}</span>
+                    <span className="rounded bg-black/40 px-1.5 py-0.5 font-mono text-[10px] text-cyan-200">
+                      {dev.mode} {pidTag}
+                    </span>
+                    <span className="font-mono text-[10px] text-amber-200/90">
+                      @{portTag}
+                    </span>
                   </button>
                 );
               })}

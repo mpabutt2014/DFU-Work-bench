@@ -1672,3 +1672,214 @@ def test_parse_amp_log_line_deviceservice_se_ticket_and_bootedos():
     )
     assert boot_evt["stageKey"] == "seal"
     assert boot_evt["progress"] == 98
+
+
+def test_health_exposes_pid_and_active_flash_job_flag(server_mod, client):
+    """#2 Stale-backend handshake & active flash guard rely on pid + activeFlashJob in /api/health."""
+    server_mod.state["active_job"] = None
+    r1 = client.get("/api/health")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert isinstance(d1.get("pid"), int) and d1["pid"] > 0
+    assert d1.get("activeFlashJob") is False
+
+    server_mod.state["active_job"] = {"jobId": "job-1", "status": "running", "mode": "restore"}
+    try:
+        r2 = client.get("/api/health")
+        assert r2.status_code == 200
+        assert r2.json().get("activeFlashJob") is True
+    finally:
+        server_mod.state["active_job"] = None
+
+
+def test_passive_ioreg_fingerprint_gate_skips_redundant_heavy_polls(server_mod, monkeypatch):
+    """#1 Event-driven passive ioreg fingerprint gate skips heavy cfgutil/irecovery when USB topology is unchanged."""
+    sample_ioreg = """
+    +-o Apple Mobile Device (DFU Mode)@02100000 <class IOUSBHostDevice>
+      {
+        "idVendor" = 1452
+        "idProduct" = 4647
+        "locationID" = 34603008
+      }
+    """
+    fp = server_mod._compute_ioreg_apple_usb_fingerprint(sample_ioreg)
+    assert len(fp) == 1
+
+    calls: list[list[str]] = []
+
+    async def fake_run_cmd(args, timeout=10.0):
+        calls.append(list(args))
+        if args[0] == "/usr/sbin/ioreg":
+            return 0, sample_ioreg, ""
+        return 0, "", ""
+
+    monkeypatch.setattr(server_mod, "IS_MACOS", True)
+    monkeypatch.setattr(server_mod, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(
+        server_mod,
+        "resolve_tool_binary",
+        lambda name: f"/usr/local/bin/{name}" if name in ("cfgutil", "irecovery") else None,
+    )
+    server_mod.state["demo_mode"] = False
+    server_mod.state["active_job"] = None
+    server_mod._USB_FINGERPRINT_CACHE["fingerprint"] = None
+    server_mod._USB_FINGERPRINT_CACHE["devices"] = None
+    server_mod._USB_FINGERPRINT_CACHE["ts"] = 0.0
+
+    # First poll: cache miss -> runs ioreg + cfgutil/irecovery
+    asyncio.run(server_mod._poll_native_devices_locked(server_mod.device_db, force=False))
+    first_heavy = sum(1 for c in calls if "cfgutil" in c[0] or "irecovery" in c[0])
+    assert first_heavy >= 1
+
+    # Second poll with identical ioreg topology -> ZERO heavy cfgutil/irecovery calls
+    calls.clear()
+    asyncio.run(server_mod._poll_native_devices_locked(server_mod.device_db, force=False))
+    second_heavy = sum(1 for c in calls if "cfgutil" in c[0] or "irecovery" in c[0])
+    assert second_heavy == 0
+
+    # Forced refresh bypasses fingerprint cache and runs heavy probes again
+    calls.clear()
+    asyncio.run(server_mod._poll_native_devices_locked(server_mod.device_db, force=True))
+    forced_heavy = sum(1 for c in calls if "cfgutil" in c[0] or "irecovery" in c[0])
+    assert forced_heavy >= 1
+
+
+def test_proactive_preflight_conflicts_tss_and_quit_conflicts_endpoint(server_mod, client, monkeypatch):
+    """#4 Proactive pre-flight checks detect host Apple Configurator conflict, TSS status, and expose quit-conflicts."""
+    server_mod.state["demo_mode"] = False
+    server_mod.state["active_job"] = None
+    server_mod.state["devices"] = [
+        {
+            "ecid": "0x001E008C26D30026",
+            "mode": "DFU",
+            "chipId": "0x8012",
+            "boardId": "0x37",
+            "boardConfig": "j140aap",
+            "modelName": "MacBook Air (Retina, 13-inch, 2019)",
+            "productType": "iBridge2,12",
+        }
+    ]
+
+    async def fake_conflicts():
+        return ["Apple Configurator"]
+
+    async def fake_tss():
+        return {"reachable": True, "latencyMs": 28, "hijacked": False}
+
+    async def fake_run_cmd(args, timeout=10.0):
+        if args and "osascript" in args[0]:
+            return 0, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(server_mod, "IS_MACOS", True)
+    monkeypatch.setattr(server_mod, "_detect_conflicting_usb_apps", fake_conflicts)
+    monkeypatch.setattr(server_mod, "_probe_apple_tss_reachability", fake_tss)
+    monkeypatch.setattr(server_mod, "run_cmd", fake_run_cmd)
+    server_mod._clear_preflight_cache()
+
+    res = client.get("/api/device/preflight?ecid=0x001E008C26D30026&force=1")
+    assert res.status_code == 200
+    body = res.json()
+    assert body.get("conflictingApps") == ["Apple Configurator"]
+    check_ids = {c["id"] for c in body["checks"]}
+    assert "host_conflicts" in check_ids
+    assert "apple_tss" in check_ids
+
+    quit_res = client.post("/api/preflight/quit-conflicts")
+    assert quit_res.status_code == 200
+    assert quit_res.json()["ok"] is True
+    assert "Apple Configurator" in quit_res.json()["closed"]
+
+
+def test_post_restore_boot_verification_watchdog_states(server_mod, monkeypatch):
+    """#5 Passive ioreg post-restore watchdog distinguishes BootedOS, Recovery drop, and DFU boot loop."""
+    monkeypatch.setattr(server_mod, "IS_MACOS", True)
+    server_mod.state["demo_mode"] = False
+    orig_sleep = asyncio.sleep
+
+    async def fast_sleep(_s):
+        await orig_sleep(0.01)
+
+    async def fake_ioreg_normal(args, timeout=10.0):
+        return 0, '+-o Apple Mobile Device@02100000 { "idVendor" = 1452 "idProduct" = 4776 }', ""
+
+    monkeypatch.setattr(server_mod, "run_cmd", fake_ioreg_normal)
+    v_ok = asyncio.run(server_mod._verify_post_restore_boot("intel_t2", "restore", max_wait_secs=1.0))
+    assert v_ok["status"] == "verified_boot"
+
+    async def fake_ioreg_recovery(args, timeout=10.0):
+        return 0, '+-o Apple Mobile Device (Recovery Mode)@02100000 { "idVendor" = 1452 "idProduct" = 4737 }', ""
+
+    clock = {"t": 100.0}
+    def fake_monotonic():
+        val = clock["t"]
+        clock["t"] += 3.5
+        return val
+
+    monkeypatch.setattr(server_mod, "run_cmd", fake_ioreg_recovery)
+    monkeypatch.setattr(server_mod.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(server_mod.time, "monotonic", fake_monotonic)
+    v_rec = asyncio.run(server_mod._verify_post_restore_boot("intel_t2", "restore", max_wait_secs=15.0))
+    assert v_rec["status"] == "recovery_fallback"
+
+
+def test_mounted_ai_router_and_service_report_embeds_offline_ai_analysis(server_mod, client):
+    """#6 Mounted /api/ai/status exposes frontend aliases and /service-report embeds Offline AI + Boot Verify."""
+    st_res = client.get("/api/ai/status")
+    assert st_res.status_code == 200
+    st = st_res.json()
+    assert st["ready"] is True
+    assert st["offlineOnly"] is True
+    assert st["totalSchematics"] == st["indexedSchematics"]
+    assert st["supportedBoardCount"] == st["supportedBoardsCount"]
+    assert "folders" in st
+    assert "localOllamaAvailable" in st
+
+    ecid = "0x001E008C26D30026"
+    attempt_meta = asyncio.run(
+        server_mod.device_db.start_attempt_log(
+            ecid=ecid,
+            action="restore",
+            job_id="job-ai-srv-1",
+            tool_used="cfgutil",
+            ipsw_filename="iBridge2,12_9.4.ipsw",
+        )
+    )
+    ai_report = server_mod.analyze_failed_device_offline(
+        log_text="AMRestoreErrorDomain 4010 RestoreOS device removed before restored completed\nupdate_aht: ipd failed 0xE00002C0 checkpoint 0x130C",
+        device={
+            "ecid": ecid,
+            "productType": "iBridge2,12",
+            "boardConfig": "j140aap",
+            "chipId": "0x8012",
+            "boardId": "0x37",
+        },
+        data_dir=server_mod.DATA_DIR,
+    )
+    asyncio.run(
+        server_mod.device_db.finalize_attempt_log(
+            ecid=ecid,
+            attempt_meta=attempt_meta,
+            action="restore",
+            passed=False,
+            summary="Erase & Restore failed via cfgutil (rc=1)",
+            tool_used="cfgutil",
+            failure_reason="AMRestoreErrorDomain 4010",
+            ipsw_filename="iBridge2,12_9.4.ipsw",
+            ai_board_analysis=ai_report,
+            post_restore_verification={
+                "status": "recovery_fallback",
+                "label": "Reverted to Recovery Mode",
+                "detail": "Target re-enumerated in Recovery (0x1281).",
+                "observedMode": "Recovery",
+                "elapsedSeconds": 5.2,
+            },
+        )
+    )
+
+    rep = client.get(f"/api/devices/{ecid}/service-report")
+    assert rep.status_code == 200
+    assert "Offline AI Board" in rep.text
+    assert "820-01521" in rep.text
+    assert "PPBUS_G3H" in rep.text
+    assert "Post-Restore Boot Verification Watchdog" in rep.text

@@ -21,6 +21,7 @@ export type GlassIconName =
   | 'serial-console'
   | 'ecid-sessions'
   | 'dfu-guide'
+  | 'ai-brain'
   | 'permissions'
   | 'updates';
 
@@ -126,6 +127,11 @@ const MEDALLION_CONFIG: Record<
     icon: bookBookmarkBoldDuotone,
     tint: 'text-sky-300',
     activeGlow: 'from-sky-400/24 via-cyan-500/14 to-slate-950/80',
+  },
+  'ai-brain': {
+    icon: cpuBoltBoldDuotone,
+    tint: 'text-fuchsia-300',
+    activeGlow: 'from-fuchsia-500/26 via-violet-500/16 to-slate-950/80',
   },
   permissions: {
     icon: shieldCheckBoldDuotone,

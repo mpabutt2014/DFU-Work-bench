@@ -135,6 +135,13 @@ const TAB_ACTIONS: Array<{
     icon: History,
   },
   {
+    page: 'ai-brain',
+    label: 'Offline AI Brain & Schematics',
+    subtitle: 'Local board-level fault analyzer, schematic PDF/BRD vault & rail guide',
+    shortcut: '⌘8',
+    icon: Cpu,
+  },
+  {
     page: 'dfu-guide',
     label: 'DFU Port & Cable Guide',
     subtitle: 'Model-specific DFU port locator, A-numbers & cable wiring',

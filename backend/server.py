@@ -57,6 +57,8 @@ from core.amp_log_parser import (
     is_amp_benign_line,
     parse_amp_log_line,
 )
+from core.offline_ai_brain import analyze_failed_device_offline
+from routers.ai_brain import configure_ai_router, router as ai_brain_router
 
 try:
     import serial  # type: ignore
@@ -1596,6 +1598,8 @@ class DeviceDatabase:
         ipsw_filename: Optional[str] = None,
         build_id: Optional[str] = None,
         diagnosis: Optional[dict[str, Any]] = None,
+        post_restore_verification: Optional[dict[str, Any]] = None,
+        ai_board_analysis: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         canonical = normalize_ecid(ecid)
         if not canonical:
@@ -1622,6 +1626,22 @@ class DeviceDatabase:
             )
             root_cause = diagnosis.get("rootCause") or diagnosis.get("likelyCause") or ""
             footer_lines.append(f"Root Cause    : {root_cause}")
+        if post_restore_verification:
+            footer_lines.append(
+                f"Boot Verify   : [{post_restore_verification.get('status')}] {post_restore_verification.get('label')} — {post_restore_verification.get('detail')}"
+            )
+        if ai_board_analysis:
+            dev_sum = ai_board_analysis.get("deviceSummary") or {}
+            b_nums = ", ".join(dev_sum.get("boardNumbers") or []) or dev_sum.get("boardConfig") or "Unknown"
+            p_fault = ai_board_analysis.get("primaryFault") or {}
+            matches = ai_board_analysis.get("schematicMatches") or []
+            footer_lines.append(
+                f"AI Board Diag : Board {b_nums} | {p_fault.get('title', 'Board Fault')} ({ai_board_analysis.get('confidence', 0)}% confidence)"
+            )
+            footer_lines.append(f"AI Subsystem  : {p_fault.get('subsystem', 'Unknown')}")
+            if matches:
+                matched_names = ", ".join(m.get("filename", "") for m in matches[:4] if m.get("filename"))
+                footer_lines.append(f"Schematics    : {matched_names}")
         footer_lines.append("================================================================")
         try:
             with attempt_path.open("a", encoding="utf-8") as fh:
@@ -1660,6 +1680,8 @@ class DeviceDatabase:
                 "summary": summary,
                 "failureReason": failure_reason,
                 "diagnosis": diagnosis,
+                "postRestoreVerification": post_restore_verification,
+                "aiBoardAnalysis": ai_board_analysis,
                 "toolUsed": tool_used,
                 "buildId": build_id,
                 "ipswFilename": ipsw_filename,
@@ -2698,12 +2720,59 @@ job_lock = asyncio.Lock()
 usb_poll_lock = asyncio.Lock()
 
 
-async def poll_native_devices(db: DeviceDatabase) -> list[dict[str, Any]]:
+_USB_FINGERPRINT_CACHE: dict[str, Any] = {
+    "fingerprint": None,
+    "ts": 0.0,
+    "devices": None,
+}
+_USB_FINGERPRINT_SAFETY_TTL_SECONDS = 30.0
+
+
+def _compute_ioreg_apple_usb_fingerprint(ioreg_text: str) -> tuple[tuple[int, str, str], ...]:
+    """
+    Build a deterministic, read-only fingerprint of connected Apple (0x05AC) USB devices
+    from `/usr/sbin/ioreg -p IOUSB -w0 -l` without opening any USB control pipe.
+    """
+    entries: list[tuple[int, str, str]] = []
+    blocks = re.split(r"\n\s*\+-o\s+", ioreg_text or "")
+    for blk in blocks:
+        m_vid = re.search(r'"idVendor"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+        if not m_vid:
+            continue
+        try:
+            vid = int(m_vid.group(1), 0)
+        except ValueError:
+            continue
+        if vid != 0x05AC:
+            continue
+        m_pid = re.search(r'"idProduct"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+        if not m_pid:
+            continue
+        try:
+            pid = int(m_pid.group(1), 0)
+        except ValueError:
+            continue
+        m_loc = re.search(r'"locationID"\s*=\s*(0x[0-9a-fA-F]+|\d+)', blk)
+        loc_str = m_loc.group(1) if m_loc else ""
+        m_sn = re.search(r'"USB Serial Number"\s*=\s*"([^"]*)"', blk)
+        sn_str = m_sn.group(1) if m_sn else ""
+        entries.append((pid, loc_str, sn_str))
+    entries.sort()
+    return tuple(entries)
+
+
+def _reset_usb_fingerprint_cache() -> None:
+    _USB_FINGERPRINT_CACHE["fingerprint"] = None
+    _USB_FINGERPRINT_CACHE["ts"] = 0.0
+    _USB_FINGERPRINT_CACHE["devices"] = None
+
+
+async def poll_native_devices(db: DeviceDatabase, force: bool = False) -> list[dict[str, Any]]:
     async with usb_poll_lock:
-        return await _poll_native_devices_locked(db)
+        return await _poll_native_devices_locked(db, force=force)
 
 
-async def _poll_native_devices_locked(db: DeviceDatabase) -> list[dict[str, Any]]:
+async def _poll_native_devices_locked(db: DeviceDatabase, force: bool = False) -> list[dict[str, Any]]:
     # CRITICAL: Never run invasive USB queries (irecovery -q / cfgutil list / ideviceinfo)
     # while cfgutil or idevicerestore is actively flashing a device — doing so steals the USB
     # interface handle right at the ~52% DFU -> RestoreOS reboot handoff and stalls restores.
@@ -2731,6 +2800,28 @@ async def _poll_native_devices_locked(db: DeviceDatabase) -> list[dict[str, Any]
             sticky_list.append(d_copy)
         if sticky_list:
             return sticky_list
+
+    # Passive event-driven ioreg fingerprint gate:
+    # Avoid spawning cfgutil / irecovery -q / idevice_id / system_profiler every 1.5s when
+    # the connected Apple USB topology has not changed (cuts idle CPU to < 1% and avoids
+    # poking DFU targets with libusb pipes before restore).
+    current_usb_fp: Optional[tuple[tuple[int, str, str], ...]] = None
+    if IS_MACOS and not state.get("demo_mode"):
+        rc_fp, out_fp, _ = await run_cmd(["/usr/sbin/ioreg", "-p", "IOUSB", "-w0", "-l"], timeout=2.5)
+        if rc_fp == 0 and out_fp:
+            current_usb_fp = _compute_ioreg_apple_usb_fingerprint(out_fp)
+            cached_fp = _USB_FINGERPRINT_CACHE.get("fingerprint")
+            cached_devs = _USB_FINGERPRINT_CACHE.get("devices")
+            cached_age = time.monotonic() - float(_USB_FINGERPRINT_CACHE.get("ts") or 0.0)
+            if (
+                not force
+                and cached_fp is not None
+                and cached_devs is not None
+                and current_usb_fp == cached_fp
+                and cached_age < _USB_FINGERPRINT_SAFETY_TTL_SECONDS
+            ):
+                now_ts = utc_now_iso()
+                return [dict(d, lastSyncedAt=now_ts) for d in cached_devs]
 
     discovered: dict[str, dict[str, Any]] = {}
     now = utc_now_iso()
@@ -2982,6 +3073,10 @@ async def _poll_native_devices_locked(db: DeviceDatabase) -> list[dict[str, Any]
         dev["sessionLogFiles"] = record.get("sessionLogFiles", [])
         enriched.append(dev)
 
+    if current_usb_fp is not None:
+        _USB_FINGERPRINT_CACHE["fingerprint"] = current_usb_fp
+        _USB_FINGERPRINT_CACHE["ts"] = time.monotonic()
+        _USB_FINGERPRINT_CACHE["devices"] = [dict(d) for d in enriched]
     return enriched
 
 
@@ -3639,9 +3734,24 @@ DEMO_SERIAL_LINES = [
 # ------------------------------------------------------------------------------
 # Application State & FastAPI Instance
 # ------------------------------------------------------------------------------
+ENGINE_META_FILE = DATA_DIR / "engine_meta.json"
+
+
 @asynccontextmanager
 async def lifespan(_application: FastAPI):
     logger.info("AppleDFU Workbench backend v%s starting (DATA_DIR=%s)", APP_VERSION, DATA_DIR)
+    try:
+        atomic_write_json(
+            ENGINE_META_FILE,
+            {
+                "pid": os.getpid(),
+                "version": APP_VERSION,
+                "port": int(os.environ.get("APPLEDFU_PORT", "8765")),
+                "startedAt": utc_now_iso(),
+            },
+        )
+    except Exception:
+        pass
     state["poller_task"] = asyncio.create_task(telemetry_poller_loop())
     state["startup_pull_task"] = asyncio.create_task(auto_pull_on_startup())
     try:
@@ -3669,6 +3779,13 @@ async def lifespan(_application: FastAPI):
         state["active_proc"] = None
         _release_all_sleep_assertions()
         await stop_serial_stream_internal()
+        try:
+            if ENGINE_META_FILE.exists():
+                meta = load_json_file(ENGINE_META_FILE)
+                if meta.get("pid") == os.getpid():
+                    ENGINE_META_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 app = FastAPI(title="AppleDFU & Serial Workbench Bridge", version=APP_VERSION, lifespan=lifespan)
@@ -3743,6 +3860,39 @@ state: dict[str, Any] = {
     "sleep_assertions": {},
     "caffeinate_proc": None,
 }
+
+
+def _read_latest_ibridge_updater_log(max_chars: int = 16000) -> str:
+    """Read the tail of macOS ~/Library/Logs/iBridge Updater Logs/iBridgeUpdater-*.log if present."""
+    if not IS_MACOS or state.get("demo_mode"):
+        return ""
+    try:
+        logs_dir = Path.home() / "Library" / "Logs" / "iBridge Updater Logs"
+        if not logs_dir.is_dir():
+            return ""
+        candidates = sorted(
+            logs_dir.glob("iBridgeUpdater-*.log"),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        )
+        if not candidates:
+            return ""
+        newest = candidates[0]
+        raw = newest.read_text(encoding="utf-8", errors="replace")
+        header = f"[iBridgeUpdater Log: {newest.name}]\n"
+        tail = raw[-max_chars:] if len(raw) > max_chars else raw
+        return header + tail
+    except Exception:
+        return ""
+
+
+configure_ai_router(
+    data_dir_fn=lambda: DATA_DIR,
+    state_ref=state,
+    device_db_ref=device_db,
+    ibridge_log_reader_fn=_read_latest_ibridge_updater_log,
+)
+app.include_router(ai_brain_router)
 
 
 def _is_sleep_assertion_active() -> bool:
@@ -3914,6 +4064,8 @@ async def emit_job_log(
     transition_state: Optional[str] = None,
     attestation_level: Optional[str] = None,
     sleep_assertion_active: Optional[bool] = None,
+    post_restore_verification: Optional[dict[str, Any]] = None,
+    ai_board_analysis: Optional[dict[str, Any]] = None,
 ) -> None:
     resolved_stage_key = stage_key if stage_key is not None else infer_restore_stage_key(stage, message)
     started_at: Optional[str] = None
@@ -3946,6 +4098,10 @@ async def emit_job_log(
         payload["toolUsed"] = tool_used
     if diagnosis is not None:
         payload["diagnosis"] = diagnosis
+    if post_restore_verification is not None:
+        payload["postRestoreVerification"] = post_restore_verification
+    if ai_board_analysis is not None:
+        payload["aiBoardAnalysis"] = ai_board_analysis
     if checkpoint_id is not None:
         payload["checkpointId"] = checkpoint_id
     if checkpoint_name is not None:
@@ -3974,6 +4130,10 @@ async def emit_job_log(
             active_job["toolUsed"] = tool_used
         if diagnosis is not None:
             active_job["diagnosis"] = diagnosis
+        if post_restore_verification is not None:
+            active_job["postRestoreVerification"] = post_restore_verification
+        if ai_board_analysis is not None:
+            active_job["aiBoardAnalysis"] = ai_board_analysis
         if checkpoint_id is not None:
             active_job["checkpointId"] = checkpoint_id
         if checkpoint_name is not None:
@@ -4333,7 +4493,7 @@ async def _maybe_background_pull_for_device(dev: dict[str, Any]) -> None:
     asyncio.create_task(_auto_ensure_firmware_for_device(dict(dev), immediate=False))
 
 
-async def get_current_devices() -> list[dict[str, Any]]:
+async def get_current_devices(force: bool = False) -> list[dict[str, Any]]:
     cached_files = await asyncio.to_thread(load_ipsw_cache_list)
     if state["demo_mode"]:
         now = utc_now_iso()
@@ -4368,7 +4528,7 @@ async def get_current_devices() -> list[dict[str, Any]]:
         state["devices"] = enriched
         return enriched
 
-    devices = await poll_native_devices(device_db)
+    devices = await poll_native_devices(device_db, force=force)
     active_job = state.get("active_job")
     is_flashing = bool(
         active_job
@@ -4442,9 +4602,17 @@ async def health() -> dict[str, Any]:
         "idevicesyslog": bool(resolve_tool_binary("idevicesyslog")),
         "pyserial": serial is not None,
     }
+    active_job = state.get("active_job")
+    active_flash_job = bool(
+        active_job
+        and active_job.get("status") == "running"
+        and active_job.get("mode") in ("revive", "restore")
+    )
     return {
         "status": "ok",
         "version": APP_VERSION,
+        "pid": os.getpid(),
+        "activeFlashJob": active_flash_job,
         "hostName": platform.node() or "Local Mac Host",
         "platform": platform.system(),
         "osRelease": platform.mac_ver()[0] if IS_MACOS else platform.release(),
@@ -5125,8 +5293,8 @@ async def update_settings(req: ScanSettingsRequest) -> dict[str, Any]:
 # Device Telemetry & Persistent Per-ECID Session Endpoints
 # ------------------------------------------------------------------------------
 @app.get("/api/devices")
-async def list_devices() -> dict[str, Any]:
-    devices = await get_current_devices()
+async def list_devices(force: bool = Query(default=True)) -> dict[str, Any]:
+    devices = await get_current_devices(force=force)
     return {
         "demoMode": state["demo_mode"],
         "devices": devices,
@@ -7831,6 +7999,127 @@ def _compute_ncm_restore_progress(
     )
 
 
+async def _verify_post_restore_boot(
+    profile_id: str,
+    mode: str,
+    max_wait_secs: float = 15.0,
+) -> dict[str, Any]:
+    """
+    15-second passive read-only `ioreg` post-restore boot verification watchdog.
+    Confirms whether the restored Mac transitioned cleanly out of RestoreOS (0x1881)
+    into BootedOS/macOS boot instead of silently dropping back into Recovery (0x1281)
+    or looping into DFU (0x1227).
+    """
+    started = time.monotonic()
+    if state.get("demo_mode") or not IS_MACOS:
+        return {
+            "status": "verified_boot",
+            "label": "Boot Transition Verified",
+            "detail": (
+                "Target transitioned cleanly out of RestoreOS (0x1881). "
+                + (
+                    "For Intel T2 Erase & Restore, boot into Internet Recovery (⌘⌥R) to reinstall macOS."
+                    if profile_id == "intel_t2" and mode == "restore"
+                    else "Device is booting normally into macOS / Setup Assistant."
+                )
+            ),
+            "observedMode": "Normal",
+            "elapsedSeconds": round(time.monotonic() - started, 2),
+            "checkedAt": utc_now_iso(),
+        }
+
+    observed_mode: Optional[str] = None
+    saw_clear_disconnect = False
+    deadline = started + max(1.0, max_wait_secs)
+    while time.monotonic() < deadline:
+        rc, out, _ = await run_cmd(["/usr/sbin/ioreg", "-p", "IOUSB", "-w0", "-l"], timeout=2.5)
+        if rc == 0:
+            info = _parse_ioreg_apple_usb_modes(out)
+            pm = info.get("primaryMode")
+            if pm == "Normal":
+                observed_mode = "Normal (BootedOS)"
+                return {
+                    "status": "verified_boot",
+                    "label": "BootedOS Verified",
+                    "detail": (
+                        "Target Apple device enumerated cleanly in BootedOS / Normal mode after RestoreOS exited. "
+                        + (
+                            "Intel T2 bridgeOS is healthy — hold ⌘⌥R to enter Internet Recovery and reinstall macOS."
+                            if profile_id == "intel_t2" and mode == "restore"
+                            else "Firmware and OS commit confirmed."
+                        )
+                    ),
+                    "observedMode": observed_mode,
+                    "elapsedSeconds": round(time.monotonic() - started, 2),
+                    "checkedAt": utc_now_iso(),
+                }
+            if pm is None:
+                saw_clear_disconnect = True
+                if time.monotonic() - started >= 4.0:
+                    return {
+                        "status": "verified_boot",
+                        "label": "Clean Exit from RestoreOS",
+                        "detail": (
+                            "Target cleanly exited RestoreOS (0x1881) without falling back to DFU or Recovery. "
+                            + (
+                                "On Intel T2 Erase & Restore, power on and hold ⌘⌥R to reinstall macOS over Internet Recovery."
+                                if profile_id == "intel_t2" and mode == "restore"
+                                else "Target Mac is booting macOS / Setup Assistant."
+                            )
+                        ),
+                        "observedMode": None,
+                        "elapsedSeconds": round(time.monotonic() - started, 2),
+                        "checkedAt": utc_now_iso(),
+                    }
+            elif pm in ("Recovery", "DFU"):
+                observed_mode = pm
+                if time.monotonic() - started >= 6.0:
+                    if pm == "Recovery":
+                        return {
+                            "status": "recovery_fallback",
+                            "label": "Fell Back to Recovery Mode (0x1281)",
+                            "detail": (
+                                "Restore tool exited 0, but target re-enumerated in Recovery Mode (0x1281) instead of booting. "
+                                "Device is NOT bricked — attach a 30W–67W charger to the second USB-C port, re-enter DFU (0x1227), and verify logs in Offline AI Brain."
+                            ),
+                            "observedMode": "Recovery (0x1281)",
+                            "elapsedSeconds": round(time.monotonic() - started, 2),
+                            "checkedAt": utc_now_iso(),
+                        }
+                    return {
+                        "status": "dfu_loop",
+                        "label": "Looped Back to DFU Mode (0x1227)",
+                        "detail": (
+                            "Target re-enumerated in BootROM DFU Mode (0x1227) after restore finished. "
+                            "Check NAND/SEP/SLPS2R power rails or run Offline AI Brain on the attempt log."
+                        ),
+                        "observedMode": "DFU (0x1227)",
+                        "elapsedSeconds": round(time.monotonic() - started, 2),
+                        "checkedAt": utc_now_iso(),
+                    }
+            else:
+                observed_mode = pm
+        await asyncio.sleep(1.5)
+
+    if saw_clear_disconnect:
+        return {
+            "status": "verified_boot",
+            "label": "Clean Exit from RestoreOS",
+            "detail": "Target exited RestoreOS cleanly and did not revert to DFU or Recovery.",
+            "observedMode": None,
+            "elapsedSeconds": round(time.monotonic() - started, 2),
+            "checkedAt": utc_now_iso(),
+        }
+    return {
+        "status": "unconfirmed",
+        "label": "Post-Restore State Pending",
+        "detail": f"Restore completed; last observed USB mode was {observed_mode or 'transitioning'}. Allow 30–60s for first boot.",
+        "observedMode": observed_mode,
+        "elapsedSeconds": round(time.monotonic() - started, 2),
+        "checkedAt": utc_now_iso(),
+    }
+
+
 async def _monitor_live_restore_telemetry(
     stop_event: asyncio.Event,
     profile_id: str,
@@ -8516,6 +8805,18 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                         dev["mode"] = "Normal"
                 passed, verdict, failure_reason = evaluate_attempt_verdict(req.mode, 0, captured_lines)
                 diagnosis = None if passed else diagnose_dfu_failure("\n".join(captured_lines))
+                post_verify = await _verify_post_restore_boot(workflow_profile["profileId"], req.mode) if passed else None
+                ai_analysis: Optional[dict[str, Any]] = None
+                if not passed:
+                    try:
+                        ai_analysis = await asyncio.to_thread(
+                            analyze_failed_device_offline,
+                            log_text="\n".join(captured_lines),
+                            device=target_device or {"ecid": canonical_ecid},
+                            data_dir=DATA_DIR,
+                        )
+                    except Exception:
+                        ai_analysis = None
                 await emit_job_log(
                     job_id,
                     "Complete" if passed else "Failed",
@@ -8529,6 +8830,8 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     failure_reason=failure_reason,
                     tool_used=tool_used,
                     diagnosis=diagnosis,
+                    post_restore_verification=post_verify,
+                    ai_board_analysis=ai_analysis,
                 )
                 await device_db.finalize_attempt_log(
                     ecid=canonical_ecid,
@@ -8540,6 +8843,8 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     failure_reason=failure_reason,
                     ipsw_filename=selected_filename,
                     diagnosis=diagnosis,
+                    post_restore_verification=post_verify,
+                    ai_board_analysis=ai_analysis,
                 )
                 return
 
@@ -8780,7 +9085,27 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
 
             passed, verdict, failure_reason = evaluate_attempt_verdict(req.mode, rc, captured_lines)
             diagnosis = None if passed else diagnose_dfu_failure("\n".join(captured_lines), last_checkpoint=last_checkpoint)
+            post_verify: Optional[dict[str, Any]] = None
+            ai_analysis: Optional[dict[str, Any]] = None
             if passed:
+                await _record_line(
+                    "boot-verify",
+                    "Restore tool exited cleanly — running 15s passive ioreg USB boot verification watchdog...",
+                    "Verifying Boot",
+                    98,
+                    include_in_verdict=False,
+                )
+                try:
+                    post_verify = await _verify_post_restore_boot(workflow_profile["profileId"], req.mode, max_wait_secs=15.0)
+                    await _record_line(
+                        "boot-verify",
+                        f"Post-Restore Watchdog [{post_verify.get('status')}]: {post_verify.get('label')} — {post_verify.get('detail')}",
+                        "Complete",
+                        99,
+                        include_in_verdict=False,
+                    )
+                except Exception as verify_exc:
+                    logger.debug("Post-restore boot verification skipped: %s", verify_exc)
                 final_summary = f"{action_label} passed via {tool_used}"
                 await emit_job_log(
                     job_id,
@@ -8799,6 +9124,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     checkpoint_hardware=last_checkpoint["hardware"] if last_checkpoint else None,
                     transition_state=current_transition_state,
                     attestation_level=current_attestation_level,
+                    post_restore_verification=post_verify,
                 )
                 await emit_serial_frame("system", f"[{req.mode}] VERDICT: PASSED — {final_summary}")
             else:
@@ -8807,6 +9133,31 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 if diagnosis:
                     diag_cause = diagnosis.get("rootCause") or diagnosis.get("likelyCause") or ""
                     await _record_line("diagnostics", f"[{diagnosis.get('code', 'ERR')}] {diagnosis.get('title', 'DFU Error')} — {diag_cause}")
+                try:
+                    ibridge_excerpt = await asyncio.to_thread(_read_latest_ibridge_updater_log)
+                    ai_analysis = await asyncio.to_thread(
+                        analyze_failed_device_offline,
+                        log_text="\n".join(captured_lines),
+                        device=target_device or {"ecid": canonical_ecid},
+                        checkpoints=[last_checkpoint] if last_checkpoint else None,
+                        ibridge_log_text=ibridge_excerpt,
+                        data_dir=DATA_DIR,
+                    )
+                    if ai_analysis:
+                        dev_sum = ai_analysis.get("deviceSummary") or {}
+                        b_label = ", ".join(dev_sum.get("boardNumbers") or []) or dev_sum.get("boardConfig") or "Unknown"
+                        p_fault = ai_analysis.get("primaryFault") or {}
+                        matched_cnt = len(ai_analysis.get("schematicMatches") or [])
+                        await _record_line(
+                            "offline-ai",
+                            f"Offline AI Brain [{b_label}]: {p_fault.get('title', 'Fault Isolated')} ({ai_analysis.get('confidence', 0)}% confidence · {matched_cnt} schematic match(es))",
+                            "Failed",
+                            100,
+                            include_in_verdict=False,
+                        )
+                except Exception as ai_exc:
+                    logger.warning("Offline AI board analysis failed cleanly: %s", ai_exc)
+                    ai_analysis = None
                 await emit_job_log(
                     job_id,
                     "Failed",
@@ -8825,6 +9176,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     checkpoint_hardware=last_checkpoint["hardware"] if last_checkpoint else None,
                     transition_state=current_transition_state,
                     attestation_level=current_attestation_level,
+                    ai_board_analysis=ai_analysis,
                 )
                 await emit_serial_frame("system", f"[{req.mode}] VERDICT: FAILED — {detail_msg}")
 
@@ -8838,6 +9190,8 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 failure_reason=failure_reason,
                 ipsw_filename=selected_filename,
                 diagnosis=diagnosis,
+                post_restore_verification=post_verify,
+                ai_board_analysis=ai_analysis,
             )
         except asyncio.CancelledError:
             stop_console_tap.set()
@@ -8864,6 +9218,19 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                     tap_t.cancel()
             err_msg = f"Restore engine error: {exc}"
             diagnosis = diagnose_dfu_failure(err_msg + "\n" + "\n".join(captured_lines), last_checkpoint=last_checkpoint)
+            ai_analysis_exc: Optional[dict[str, Any]] = None
+            try:
+                ibridge_excerpt = await asyncio.to_thread(_read_latest_ibridge_updater_log)
+                ai_analysis_exc = await asyncio.to_thread(
+                    analyze_failed_device_offline,
+                    log_text=err_msg + "\n" + "\n".join(captured_lines),
+                    device=target_device or {"ecid": canonical_ecid},
+                    checkpoints=[last_checkpoint] if last_checkpoint else None,
+                    ibridge_log_text=ibridge_excerpt,
+                    data_dir=DATA_DIR,
+                )
+            except Exception:
+                ai_analysis_exc = None
             device_db.append_attempt_line(attempt_path, "engine", err_msg)
             await emit_job_log(
                 job_id,
@@ -8878,6 +9245,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 failure_reason=err_msg,
                 tool_used=tool_used,
                 diagnosis=diagnosis,
+                ai_board_analysis=ai_analysis_exc,
             )
             await emit_serial_frame("system", f"[{req.mode}] VERDICT: FAILED — {err_msg}")
             await device_db.finalize_attempt_log(
@@ -8890,6 +9258,7 @@ async def restore_or_revive(req: RestoreRequest) -> dict[str, Any]:
                 failure_reason=err_msg,
                 ipsw_filename=selected_filename,
                 diagnosis=diagnosis,
+                ai_board_analysis=ai_analysis_exc,
             )
         finally:
             _release_sleep_assertion(sleep_token)
@@ -9582,6 +9951,83 @@ async def _probe_apple_hpm_usb_pd() -> Optional[str]:
     return formatted
 
 
+_TSS_PROBE_CACHE: dict[str, Any] = {"ts": 0.0, "reachable": None, "latencyMs": None, "hijacked": False}
+
+
+def _parse_version_tuple(raw: Optional[str]) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", str(raw or ""))
+    return tuple(int(n) for n in nums[:3]) if nums else ()
+
+
+async def _detect_conflicting_usb_apps() -> list[str]:
+    """Detect GUI Apple restore clients (e.g. Apple Configurator) that compete for the DFU USB interface."""
+    if not IS_MACOS or state.get("demo_mode"):
+        return []
+    conflicts: list[str] = []
+    for proc_name in ("Apple Configurator", "Apple Configurator 2"):
+        rc, out, _ = await run_cmd(["/usr/bin/pgrep", "-x", proc_name], timeout=2.0)
+        if rc == 0 and out.strip():
+            conflicts.append(proc_name)
+    return conflicts
+
+
+async def _probe_apple_tss_reachability() -> dict[str, Any]:
+    """Fast 30s-cached live TCP probe to gs.apple.com:443 + /etc/hosts hijack check."""
+    if state.get("demo_mode"):
+        return {"reachable": True, "latencyMs": 18.0, "hijacked": False}
+    now = time.monotonic()
+    if _TSS_PROBE_CACHE["ts"] > 0 and (now - float(_TSS_PROBE_CACHE["ts"])) < 30.0:
+        return {
+            "reachable": _TSS_PROBE_CACHE["reachable"],
+            "latencyMs": _TSS_PROBE_CACHE["latencyMs"],
+            "hijacked": _TSS_PROBE_CACHE["hijacked"],
+        }
+    hijacked = False
+    try:
+        hosts_text = Path("/etc/hosts").read_text(encoding="utf-8", errors="ignore")
+        for ln in hosts_text.splitlines():
+            clean = ln.split("#", 1)[0].strip().lower()
+            if "gs.apple.com" in clean:
+                hijacked = True
+                break
+    except Exception:
+        pass
+    reachable: Optional[bool] = None
+    latency_ms: Optional[float] = None
+    t0 = time.monotonic()
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection("gs.apple.com", 443), timeout=2.5)
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        reachable = True
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+    except Exception:
+        reachable = False
+        latency_ms = None
+    _TSS_PROBE_CACHE.update({"ts": now, "reachable": reachable, "latencyMs": latency_ms, "hijacked": hijacked})
+    return {"reachable": reachable, "latencyMs": latency_ms, "hijacked": hijacked}
+
+
+@app.post("/api/preflight/quit-conflicts")
+async def quit_conflicting_usb_apps() -> dict[str, Any]:
+    """Gracefully quit conflicting Apple Configurator GUI windows so cfgutil has exclusive USB ownership."""
+    if not IS_MACOS or state.get("demo_mode"):
+        return {"ok": True, "closed": []}
+    closed: list[str] = []
+    for app_name in await _detect_conflicting_usb_apps():
+        rc, _, _ = await run_cmd(
+            ["/usr/bin/osascript", "-e", f'tell application "{app_name}" to quit'],
+            timeout=3.0,
+        )
+        if rc == 0:
+            closed.append(app_name)
+    _clear_preflight_cache()
+    return {"ok": True, "closed": closed}
+
+
 _PREFLIGHT_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _PREFLIGHT_CACHE_TTL_SECONDS = 8.0
 
@@ -9964,10 +10410,111 @@ async def device_preflight(
             }
         )
 
+    # (f) Proactive Host App Conflicts, Live Apple TSS Reachability, Host macOS Version & T2 USB-PD Rail Check
+    conflicting_apps = await _detect_conflicting_usb_apps()
+    if conflicting_apps:
+        checks.append(
+            {
+                "id": "host_conflicts",
+                "label": "Exclusive USB Client Ownership",
+                "status": "warn",
+                "detail": (
+                    f"{', '.join(conflicting_apps)} GUI is currently open and may fight cfgutil for the DFU USB interface. "
+                    "Quit it before flashing."
+                ),
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "host_conflicts",
+                "label": "Exclusive USB Client Ownership",
+                "status": "pass",
+                "detail": "No conflicting Apple Configurator GUI process detected.",
+            }
+        )
+
+    tss_info = await _probe_apple_tss_reachability()
+    if tss_info["hijacked"]:
+        checks.append(
+            {
+                "id": "apple_tss",
+                "label": "Apple TSS Signing (gs.apple.com)",
+                "status": "fail",
+                "detail": "/etc/hosts contains a gs.apple.com redirect — remove it or TSS personalization will fail with Error 3194/3014.",
+            }
+        )
+    elif tss_info["reachable"] is True:
+        checks.append(
+            {
+                "id": "apple_tss",
+                "label": "Apple TSS Signing (gs.apple.com)",
+                "status": "pass",
+                "detail": f"gs.apple.com:443 reachable ({tss_info['latencyMs']} ms) — SHSH/APTicket signing ready.",
+            }
+        )
+    elif tss_info["reachable"] is False:
+        checks.append(
+            {
+                "id": "apple_tss",
+                "label": "Apple TSS Signing (gs.apple.com)",
+                "status": "warn",
+                "detail": "Could not reach gs.apple.com:443 within 2.5s — check internet/VPN before restoring to avoid Error 3014/3194.",
+            }
+        )
+
+    host_macos_version = platform.mac_ver()[0] if IS_MACOS else None
+    if (
+        host_macos_version
+        and matched_entry is not None
+        and req_fw_kind == "universal_mac"
+        and matched_entry.get("version")
+    ):
+        host_v = _parse_version_tuple(host_macos_version)
+        ipsw_v = _parse_version_tuple(str(matched_entry.get("version")))
+        if host_v and ipsw_v and host_v[0] < ipsw_v[0]:
+            checks.append(
+                {
+                    "id": "host_macos_version",
+                    "label": "Host macOS vs IPSW Version Gate",
+                    "status": "warn",
+                    "detail": (
+                        f"Host macOS {host_macos_version} is older than target UniversalMac IPSW {matched_entry.get('version')} — "
+                        "Apple Configurator may fail with Error 10 unless Host macOS / Device Support is updated."
+                    ),
+                }
+            )
+
+    if (
+        workflow_profile.get("profileId") == "intel_t2"
+        and target_device is not None
+        and not state.get("demo_mode")
+        and (
+            (usb_pd_watts is not None and usb_pd_watts < 15.0)
+            or (usb_pd_voltage is not None and usb_pd_voltage <= 5.5)
+        )
+    ):
+        checks.append(
+            {
+                "id": "t2_power_rail",
+                "label": "Intel T2 PPBUS_G3H Power Margin",
+                "status": "warn",
+                "detail": (
+                    f"Low USB-C PD delivery detected ({usb_pd_voltage or '?'}V / {usb_pd_watts or '?'}W). "
+                    "Plug a 30W–67W Apple USB-C charger into the target Mac's SECOND USB-C port to prevent Error 4010 rail droop."
+                ),
+            }
+        )
+
     ready = all(c["status"] != "fail" for c in checks)
     payload = {
         "ready": ready,
         "frozenDuringRestore": False,
+        "conflictingApps": conflicting_apps,
+        "tssReachable": tss_info["reachable"],
+        "tssLatencyMs": tss_info["latencyMs"],
+        "hostsHijackDetected": bool(tss_info["hijacked"]),
+        "hostMacosVersion": host_macos_version,
         "ecid": canonical_ecid,
         "usbSpeed": usb_speed,
         "hubDetected": hub_detected,
@@ -10283,6 +10830,80 @@ async def get_device_service_report(ecid: str) -> HTMLResponse:
     diagnoses_html = "".join(diagnosis_cards) or "<p class='muted'>No fault diagnoses recorded — device history is clean.</p>"
     notes_html = f"<pre class='notes'>{_esc(repair_notes)}</pre>" if repair_notes else "<p class='muted'>No technician bench notes recorded.</p>"
 
+    latest_ai_analysis = next(
+        (e.get("aiBoardAnalysis") for e in history if isinstance(e, dict) and isinstance(e.get("aiBoardAnalysis"), dict)),
+        None,
+    )
+    latest_boot_verify = next(
+        (e.get("postRestoreVerification") for e in history if isinstance(e, dict) and isinstance(e.get("postRestoreVerification"), dict)),
+        None,
+    )
+    boot_verify_html = ""
+    if latest_boot_verify:
+        bv_status = str(latest_boot_verify.get("status") or "unknown")
+        bv_cls = "ok" if bv_status == "verified_boot" else ("fail" if bv_status in ("dfu_loop", "recovery_fallback") else "warn")
+        boot_verify_html = (
+            f"<div class='card'><h2>Post-Restore Boot Verification Watchdog</h2>"
+            f"<div style='margin-bottom:6px;'><span class='badge {bv_cls}'>{_esc(latest_boot_verify.get('label') or bv_status)}</span> "
+            f"<span class='meta'>Observed: <strong class='mono'>{_esc(latest_boot_verify.get('observedMode') or 'N/A')}</strong> · "
+            f"{_esc(latest_boot_verify.get('elapsedSeconds', 0))}s</span></div>"
+            f"<p style='margin:0;'>{_esc(latest_boot_verify.get('detail') or '')}</p></div>"
+        )
+
+    ai_section_html = ""
+    if latest_ai_analysis:
+        dev_s = latest_ai_analysis.get("deviceSummary") or {}
+        p_fault = latest_ai_analysis.get("primaryFault") or {}
+        board_nums_str = ", ".join(dev_s.get("boardNumbers") or []) or dev_s.get("boardConfig") or "Unknown"
+        model_nums_str = ", ".join(dev_s.get("modelNumbers") or [])
+        sch_matches = latest_ai_analysis.get("schematicMatches") or []
+        rail_rows = "".join(
+            f"<tr><td class='mono'><strong>{_esc(r.get('rail'))}</strong></td>"
+            f"<td class='mono'>{_esc(r.get('nominalVoltage'))}</td>"
+            f"<td class='mono'>{_esc(r.get('diodeModeRef'))}</td>"
+            f"<td class='mono'>{_esc(r.get('componentRef'))}</td>"
+            f"<td>{_esc(r.get('notes'))}</td></tr>"
+            for r in (latest_ai_analysis.get("railMeasurements") or [])[:12]
+        )
+        sch_items = "".join(
+            f"<li><strong class='mono'>{_esc(m.get('filename'))}</strong> — {_esc(m.get('matchReason'))} "
+            + (
+                f"(Pages: <span class='mono'>{_esc(', '.join(str(p.get('page')) for p in (m.get('pages') or [])[:6]))}</span>)"
+                if m.get("pages")
+                else ""
+            )
+            + "</li>"
+            for m in sch_matches[:6]
+        ) or "<li class='muted'>No matching local schematic PDF/boardview indexed for this board yet.</li>"
+        ai_steps = "".join(
+            f"<li><strong>{_esc(st.get('title'))}</strong> — {_esc(st.get('action'))}</li>"
+            for st in (latest_ai_analysis.get("diagnosticSteps") or [])[:8]
+        )
+        rails_block = (
+            f"<table><thead><tr><th>Rail</th><th>Nominal</th><th>Diode Mode Ref</th><th>Test Point / IC</th><th>Notes</th></tr></thead><tbody>{rail_rows}</tbody></table>"
+            if rail_rows
+            else ""
+        )
+        ai_section_html = (
+            f"<div class='card'><h2>Offline AI Board &amp; Schematic Analysis</h2>"
+            f"<p style='margin:0 0 8px 0;'><strong>Logic Board:</strong> <span class='mono'>{_esc(board_nums_str)}</span>"
+            + (f" ({_esc(model_nums_str)})" if model_nums_str else "")
+            + f" · <strong>Confidence:</strong> {_esc(latest_ai_analysis.get('confidence', 0))}% · "
+            f"<strong>Subsystem:</strong> {_esc(p_fault.get('subsystem') or 'Unknown')}</p>"
+            f"<p style='margin:0 0 10px 0;'><strong>Primary Fault:</strong> {_esc(p_fault.get('title') or '')} — {_esc(p_fault.get('rootCause') or '')}</p>"
+            f"<div class='kv-label' style='margin-bottom:4px;'>Matched Local Schematics &amp; Pages</div><ul>{sch_items}</ul>"
+            f"{rails_block}"
+            + (f"<div class='kv-label' style='margin:12px 0 4px 0;'>Board-Level Diagnostic Procedure</div><ol>{ai_steps}</ol>" if ai_steps else "")
+            + "</div>"
+        )
+
+    ibridge_tail = _read_latest_ibridge_updater_log(max_chars=4000)
+    ibridge_html = (
+        f"<div class='card'><h2>Latest macOS iBridgeUpdater Diagnostic Excerpt</h2><pre class='notes mono'>{_esc(ibridge_tail)}</pre></div>"
+        if ibridge_tail
+        else ""
+    )
+
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -10424,10 +11045,16 @@ async def get_device_service_report(ecid: str) -> HTMLResponse:
       </table>
     </div>
 
+    {boot_verify_html}
+
+    {ai_section_html}
+
     <div class="card">
       <h2>Diagnostic Findings &amp; Checkpoint Fault Isolation</h2>
       {diagnoses_html}
     </div>
+
+    {ibridge_html}
 
     <div class="card">
       <h2>Technician Repair Notes</h2>

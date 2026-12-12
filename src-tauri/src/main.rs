@@ -1,21 +1,60 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, RunEvent, WebviewWindowBuilder};
+use tauri::{Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 
 const REQUIRED_PYTHON_IMPORTS: &str =
     "import fastapi, uvicorn, aiohttp, serial, multipart, pydantic, websockets";
 const TRAY_ID: &str = "workbench-tray";
+const ENGINE_PORT: u16 = 8765;
+const ENGINE_ADDR: &str = "127.0.0.1:8765";
+const MAX_ENGINE_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 struct EngineProcess(Arc<Mutex<Option<Child>>>);
+
+struct FlashGuard {
+    active: Arc<AtomicBool>,
+    label: Arc<Mutex<String>>,
+}
+
+impl FlashGuard {
+    fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicBool::new(false)),
+            label: Arc::new(Mutex::new(String::new())),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn current_label(&self) -> String {
+        self.label.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+enum LoopbackHttpResult {
+    Unreachable,
+    Response { status: u16, body: String },
+    InvalidResponse,
+}
+
+enum EngineProbe {
+    NotRunning,
+    HealthyReusable,
+    ActiveFlashJob,
+    StaleOrMismatched,
+}
 
 fn generate_auth_token() -> String {
     let mut bytes = [0u8; 32];
@@ -47,8 +86,245 @@ fn generate_auth_token() -> String {
 }
 
 fn is_engine_running() -> bool {
-    let addr: SocketAddr = "127.0.0.1:8765".parse().expect("valid loopback addr");
+    let addr: SocketAddr = ENGINE_ADDR.parse().expect("valid loopback addr");
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+fn decode_chunked_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(rel_end) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&raw[i..i + rel_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        i += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = i.saturating_add(chunk_len).min(raw.len());
+        out.extend_from_slice(&raw[i..end]);
+        i = end;
+        if raw.get(i..i + 2) == Some(b"\r\n") {
+            i += 2;
+        }
+    }
+    out
+}
+
+fn http_loopback_get(path: &str, auth_token: &str) -> LoopbackHttpResult {
+    let addr: SocketAddr = ENGINE_ADDR.parse().expect("valid loopback addr");
+    let timeout = Duration::from_millis(400);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return LoopbackHttpResult::Unreachable;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {ENGINE_ADDR}\r\nAuthorization: Bearer {auth_token}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return LoopbackHttpResult::InvalidResponse;
+    }
+
+    let mut buf = Vec::new();
+    let _ = stream.take(128 * 1024).read_to_end(&mut buf);
+    if buf.is_empty() {
+        return LoopbackHttpResult::InvalidResponse;
+    }
+
+    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return LoopbackHttpResult::InvalidResponse;
+    };
+    let headers_raw = String::from_utf8_lossy(&buf[..header_end]);
+    let body_bytes = &buf[header_end + 4..];
+
+    let Some(status) = headers_raw
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+    else {
+        return LoopbackHttpResult::InvalidResponse;
+    };
+
+    let is_chunked = headers_raw.lines().skip(1).any(|line| {
+        if let Some((key, val)) = line.split_once(':') {
+            key.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+
+    let body = if is_chunked {
+        String::from_utf8_lossy(&decode_chunked_bytes(body_bytes)).into_owned()
+    } else {
+        String::from_utf8_lossy(body_bytes).into_owned()
+    };
+
+    LoopbackHttpResult::Response { status, body }
+}
+
+fn has_active_flash_job(parsed: Option<&serde_json::Value>, body: &str) -> bool {
+    if let Some(json) = parsed {
+        if let Some(active_flash) = json.get("activeFlashJob") {
+            if active_flash.as_bool() == Some(true)
+                || active_flash.get("status").and_then(|s| s.as_str()) == Some("running")
+            {
+                return true;
+            }
+        }
+        for key in ["activeJob", "active_job"] {
+            if json
+                .get(key)
+                .and_then(|job| job.get("status"))
+                .and_then(|s| s.as_str())
+                == Some("running")
+            {
+                return true;
+            }
+        }
+    }
+    body.contains("\"activeFlashJob\":true") || body.contains("\"activeFlashJob\": true")
+}
+
+fn probe_running_engine_health(auth_token: &str) -> EngineProbe {
+    let (status, body) = match http_loopback_get("/api/health", auth_token) {
+        LoopbackHttpResult::Unreachable => return EngineProbe::NotRunning,
+        LoopbackHttpResult::InvalidResponse => return EngineProbe::StaleOrMismatched,
+        LoopbackHttpResult::Response { status, body } => (status, body),
+    };
+
+    let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+
+    // Never terminate an engine that is currently executing a live restore/flash job.
+    if has_active_flash_job(parsed.as_ref(), &body) {
+        return EngineProbe::ActiveFlashJob;
+    }
+
+    if status != 200 {
+        return EngineProbe::StaleOrMismatched;
+    }
+
+    let expected_version = env!("CARGO_PKG_VERSION");
+    let version_matches = parsed
+        .as_ref()
+        .and_then(|json| json.get("version"))
+        .and_then(|v| v.as_str())
+        .map(|v| v == expected_version)
+        .unwrap_or_else(|| {
+            body.contains(&format!("\"version\":\"{expected_version}\""))
+                || body.contains(&format!("\"version\": \"{expected_version}\""))
+        });
+
+    if !version_matches {
+        return EngineProbe::StaleOrMismatched;
+    }
+
+    // Verify our auth token is accepted by protected API endpoints (since /api/health may be unauthenticated).
+    match http_loopback_get("/api/runtime/install-status", auth_token) {
+        LoopbackHttpResult::Response { status: 200, .. } => EngineProbe::HealthyReusable,
+        _ => EngineProbe::StaleOrMismatched,
+    }
+}
+
+fn read_engine_meta_pid(data_dir: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(data_dir.join("engine_meta.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    json.get("pid")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&pid| pid > 1 && pid != std::process::id())
+}
+
+fn find_listening_pids_on_engine_port() -> Vec<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let lsof_bin = if Path::new("/usr/sbin/lsof").is_file() {
+            "/usr/sbin/lsof"
+        } else {
+            "lsof"
+        };
+        let port_arg = format!("-tiTCP:{ENGINE_PORT}");
+        let Ok(output) = Command::new(lsof_bin)
+            .args([port_arg.as_str(), "-sTCP:LISTEN"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let self_pid = std::process::id();
+        let mut pids = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                if pid > 1 && pid != self_pid && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+fn write_engine_meta(data_dir: &Path, pid: u32) {
+    let meta = serde_json::json!({
+        "pid": pid,
+        "version": env!("CARGO_PKG_VERSION"),
+        "port": ENGINE_PORT,
+    });
+    let tmp_path = data_dir.join("engine_meta.json.tmp");
+    let final_path = data_dir.join("engine_meta.json");
+    if let Ok(serialized) = serde_json::to_string_pretty(&meta) {
+        if fs::write(&tmp_path, serialized).is_ok() {
+            let _ = fs::rename(&tmp_path, &final_path);
+        }
+    }
+}
+
+fn terminate_stale_engine(data_dir: &Path) {
+    let lsof_pids = find_listening_pids_on_engine_port();
+    let target_pids = if !lsof_pids.is_empty() {
+        lsof_pids
+    } else if let Some(meta_pid) = read_engine_meta_pid(data_dir) {
+        vec![meta_pid]
+    } else {
+        Vec::new()
+    };
+
+    for pid in target_pids {
+        let pid_str = pid.to_string();
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        if !is_engine_running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn app_support_data_dir() -> PathBuf {
@@ -76,8 +352,18 @@ fn engine_log_path() -> PathBuf {
     dir.join("engine.log")
 }
 
+fn rotate_log_if_oversized(log_path: &Path) {
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() > MAX_ENGINE_LOG_BYTES {
+            let rotated_path = log_path.with_file_name("engine.log.1");
+            let _ = fs::rename(log_path, &rotated_path);
+        }
+    }
+}
+
 fn open_engine_log_stdio() -> (Stdio, Stdio) {
     let log_path = engine_log_path();
+    rotate_log_if_oversized(&log_path);
     if let Ok(stdout_file) = OpenOptions::new().create(true).append(true).open(&log_path) {
         if let Ok(stderr_file) = stdout_file.try_clone() {
             return (Stdio::from(stdout_file), Stdio::from(stderr_file));
@@ -155,11 +441,18 @@ fn bootstrap_and_launch_engine(
     auth_token: String,
 ) {
     std::thread::spawn(move || {
-        if is_engine_running() {
-            return;
+        let data_dir = app_support_data_dir();
+
+        match probe_running_engine_health(&auth_token) {
+            EngineProbe::HealthyReusable | EngineProbe::ActiveFlashJob => {
+                return;
+            }
+            EngineProbe::StaleOrMismatched => {
+                terminate_stale_engine(&data_dir);
+            }
+            EngineProbe::NotRunning => {}
         }
 
-        let data_dir = app_support_data_dir();
         let path_env = format!(
             "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:{}",
             std::env::var("PATH").unwrap_or_default()
@@ -196,7 +489,7 @@ fn bootstrap_and_launch_engine(
             let mut cmd = Command::new(python_bin);
             cmd.arg(&script_path)
                 .env("APPLEDFU_HOST", "127.0.0.1")
-                .env("APPLEDFU_PORT", "8765")
+                .env("APPLEDFU_PORT", ENGINE_PORT.to_string())
                 .env("APPLEDFU_DATA_DIR", &data_dir)
                 .env("APPLEDFU_AUTH_TOKEN", &auth_token)
                 .env("PATH", &path_env)
@@ -209,6 +502,7 @@ fn bootstrap_and_launch_engine(
             }
 
             if let Ok(child) = cmd.spawn() {
+                write_engine_meta(&data_dir, child.id());
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(child);
                 }
@@ -281,6 +575,19 @@ fn dispatch_frontend_event(app: &tauri::AppHandle, js: &str) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.eval(js);
     }
+}
+
+fn dispatch_quit_blocked_event(app: &tauri::AppHandle, label: &str) {
+    let effective_label = if label.trim().is_empty() {
+        "Firmware restore"
+    } else {
+        label
+    };
+    let detail_json = serde_json::json!({ "label": effective_label }).to_string();
+    let js = format!(
+        "window.dispatchEvent(new CustomEvent('appledfu:quit-blocked', {{ detail: {detail_json} }}));"
+    );
+    dispatch_frontend_event(app, &js);
 }
 
 fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
@@ -492,7 +799,14 @@ fn handle_menu_event(app: &tauri::AppHandle, event_id: &str) {
             focus_main_window(app);
         }
         "tray-quit" => {
-            app.exit(0);
+            let guard = app.state::<FlashGuard>();
+            if guard.is_active() {
+                let label = guard.current_label();
+                focus_main_window(app);
+                dispatch_quit_blocked_event(app, &label);
+            } else {
+                app.exit(0);
+            }
         }
         _ => {}
     }
@@ -548,6 +862,31 @@ fn send_native_notification(title: String, body: String) {
     }
 }
 
+#[tauri::command]
+fn set_flash_in_progress(
+    guard: tauri::State<'_, FlashGuard>,
+    active: bool,
+    label: Option<String>,
+) {
+    guard.active.store(active, Ordering::SeqCst);
+    if let Ok(mut guard_label) = guard.label.lock() {
+        if active {
+            *guard_label = label.unwrap_or_else(|| "Firmware restore".to_string());
+        } else {
+            guard_label.clear();
+        }
+    }
+}
+
+#[tauri::command]
+fn force_quit_app(app: tauri::AppHandle, guard: tauri::State<'_, FlashGuard>) {
+    guard.active.store(false, Ordering::SeqCst);
+    if let Ok(mut guard_label) = guard.label.lock() {
+        guard_label.clear();
+    }
+    app.exit(0);
+}
+
 fn main() {
     let slot = Arc::new(Mutex::new(None));
     let setup_slot = Arc::clone(&slot);
@@ -561,12 +900,40 @@ fn main() {
 
     let app = tauri::Builder::default()
         .manage(EngineProcess(slot))
+        .manage(FlashGuard::new())
         .invoke_handler(tauri::generate_handler![
             update_tray_status,
-            send_native_notification
+            send_native_notification,
+            set_flash_in_progress,
+            force_quit_app
         ])
         .on_menu_event(|app, event| {
             handle_menu_event(app, event.id().as_ref());
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let guard = app.state::<FlashGuard>();
+                if guard.is_active() {
+                    api.prevent_close();
+                    let label = guard.current_label();
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                    dispatch_quit_blocked_event(app, &label);
+                    let active_desc = if label.trim().is_empty() {
+                        "A firmware restore is still running.".to_string()
+                    } else {
+                        format!("{label} is still running.")
+                    };
+                    send_native_notification(
+                        "Restore In Progress — Window Protected".to_string(),
+                        format!(
+                            "{active_desc} The restore is safely running in the background and must finish or be aborted first."
+                        ),
+                    );
+                }
+            }
         })
         .on_page_load(move |webview, _payload| {
             let _ = webview.eval(&page_load_init_script);
@@ -590,10 +957,71 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building AppleDFU Workbench");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            let guard = app_handle.state::<FlashGuard>();
+            if guard.is_active() {
+                api.prevent_exit();
+                let label = guard.current_label();
+                focus_main_window(app_handle);
+                dispatch_quit_blocked_event(app_handle, &label);
+            }
+        }
+        RunEvent::Exit => {
             let state = app_handle.state::<EngineProcess>();
             stop_engine(&state);
         }
+        _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_active_flash_jobs_from_health_payloads() {
+        let bool_true = r#"{"status":"ok","activeFlashJob":true}"#;
+        let parsed = serde_json::from_str::<serde_json::Value>(bool_true).ok();
+        assert!(has_active_flash_job(parsed.as_ref(), bool_true));
+
+        let nested_running = r#"{"status":"ok","activeJob":{"status":"running","mode":"restore"}}"#;
+        let parsed = serde_json::from_str::<serde_json::Value>(nested_running).ok();
+        assert!(has_active_flash_job(parsed.as_ref(), nested_running));
+
+        let idle = r#"{"status":"ok","activeFlashJob":false,"activeJob":null}"#;
+        let parsed = serde_json::from_str::<serde_json::Value>(idle).ok();
+        assert!(!has_active_flash_job(parsed.as_ref(), idle));
+    }
+
+    #[test]
+    fn decodes_http_chunked_body() {
+        let raw = b"f\r\n{\"status\":\"ok\",\r\n11\r\n\"version\":\"2.14\"}\r\n0\r\n\r\n";
+        let decoded = String::from_utf8(decode_chunked_bytes(raw)).unwrap();
+        assert_eq!(decoded, r#"{"status":"ok","version":"2.14"}"#);
+    }
+
+    #[test]
+    fn rotates_engine_log_when_over_threshold() {
+        let dir = std::env::temp_dir().join(format!(
+            "appledfu_log_rotate_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("engine.log");
+        let rotated = log_path.with_file_name("engine.log.1");
+
+        // Write 10 MB + 1 byte
+        let f = File::create(&log_path).unwrap();
+        f.set_len(MAX_ENGINE_LOG_BYTES + 1).unwrap();
+        drop(f);
+
+        rotate_log_if_oversized(&log_path);
+        assert!(!log_path.exists());
+        assert!(rotated.is_file());
+        assert_eq!(fs::metadata(&rotated).unwrap().len(), MAX_ENGINE_LOG_BYTES + 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

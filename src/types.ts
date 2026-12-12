@@ -325,6 +325,8 @@ export interface RestoreJobState {
   attemptLogFile?: string | null;
   failureReason?: string | null;
   diagnosis?: DfuErrorDiagnosis | null;
+  postRestoreVerification?: PostRestoreVerification | null;
+  aiBoardAnalysis?: AiBoardAnalysis | null;
   logs: string[];
   startedAt?: string | null;
   updatedAt: string;
@@ -491,6 +493,12 @@ export interface PreflightReport {
   freeDiskGb: number;
   requiredDiskGb?: number;
   sleepAssertionAvailable?: boolean;
+  frozenDuringRestore?: boolean;
+  conflictingApps?: string[];
+  tssReachable?: boolean | null;
+  tssLatencyMs?: number | null;
+  hostsHijackDetected?: boolean;
+  hostMacosVersion?: string | null;
   manifestVerification?: PreflightManifestVerification | null;
   checks: PreflightCheckItem[];
   workflowProfile?: DeviceWorkflowProfile;
@@ -569,6 +577,122 @@ export interface PermissionDiagnosticReport {
   timestamp: string;
 }
 
+export interface PostRestoreVerification {
+  status: 'verified_boot' | 'recovery_fallback' | 'dfu_loop' | 'restoreos_still_active' | 'unconfirmed';
+  label: string;
+  detail: string;
+  observedMode: string | null;
+  elapsedSeconds: number;
+  checkedAt: string;
+}
+
+export interface SchematicPageHit {
+  page: number;
+  matchedNets: string[];
+  matchedComponents: string[];
+  snippet: string;
+}
+
+export interface SchematicMatchResult {
+  filename: string;
+  path: string;
+  format: string;
+  matchReason: string;
+  matchedBoards: string[];
+  pages: SchematicPageHit[];
+  allMatchedNets: string[];
+  allMatchedComponents: string[];
+}
+
+export interface RailMeasurementRef {
+  rail: string;
+  nominalVoltage: string;
+  diodeModeRef: string;
+  componentRef: string;
+  notes: string;
+}
+
+export interface AiDiagnosticStep {
+  stepNumber: number;
+  phase: string;
+  title: string;
+  action: string;
+  expectedResult: string;
+  schematicHint: string;
+}
+
+export interface AiBoardAnalysis {
+  analysisId: string;
+  generatedAt: string;
+  engine: string;
+  offlineOnly: boolean;
+  confidence: number;
+  severity: 'critical' | 'warning' | 'info';
+  deviceSummary: {
+    modelName: string;
+    productType: string;
+    boardConfig: string | null;
+    chipId: string | null;
+    boardId: string | null;
+    ecid: string | null;
+    architecture: string;
+    boardNumbers: string[];
+    modelNumbers: string[];
+    codename: string | null;
+  };
+  primaryFault: {
+    subsystem: string;
+    title: string;
+    rootCause: string;
+    evidence: string[];
+    errorCodes: string[];
+    checkpoints: string[];
+  };
+  secondarySuspects: Array<{
+    subsystem: string;
+    confidence: number;
+    reason: string;
+    targetNets: string[];
+    targetComponents: string[];
+  }>;
+  schematicMatches: SchematicMatchResult[];
+  schematicCoverage: {
+    matchedCount: number;
+    totalIndexed: number;
+    boardNumbersSearched: string[];
+    hint: string;
+  };
+  railMeasurements: RailMeasurementRef[];
+  diagnosticSteps: AiDiagnosticStep[];
+  localLlmSummary?: string | null;
+}
+
+export interface IndexedSchematicFile {
+  filename: string;
+  path: string;
+  source: 'vault' | 'folder';
+  format: string;
+  sizeBytes: number;
+  pageCount: number;
+  boardNumbers: string[];
+  modelNumbers: string[];
+  codenames: string[];
+  netCount: number;
+  componentCount: number;
+  indexedAt?: string;
+}
+
+export interface AiBrainStatusResponse {
+  ready: boolean;
+  offlineOnly: boolean;
+  engine: string;
+  vaultDir: string;
+  folders: string[];
+  totalSchematics: number;
+  supportedBoardCount: number;
+  localOllamaAvailable: boolean;
+}
+
 export type WorkbenchPage =
   | 'active-target'
   | 'info-puller'
@@ -576,4 +700,5 @@ export type WorkbenchPage =
   | 'ipsw-manager'
   | 'serial-console'
   | 'ecid-sessions'
+  | 'ai-brain'
   | 'dfu-guide';

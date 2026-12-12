@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -17,7 +17,9 @@ import {
   X,
 } from './components/Icons';
 import type {
+  AiBoardAnalysis,
   BridgeHealth,
+  PostRestoreVerification,
   ConnectedDevice,
   DeviceDbRecord,
   DeviceInfoPullReport,
@@ -47,12 +49,25 @@ import {
 } from './data/dfuPorts';
 import { BridgeSetupOverlay } from './components/BridgeSetupOverlay';
 import { ActiveUsbTargetPage } from './components/ActiveUsbTargetPage';
-import { InfoPullerPage } from './components/InfoPullerPage';
 import { DfuRestorePage } from './components/DfuRestorePage';
-import { IpswManagerPage } from './components/IpswManagerPage';
-import { SerialConsolePanel } from './components/SerialConsolePanel';
-import { RepairLogbookView } from './components/RepairLogbookView';
-import { DfuPortGuideView } from './components/DfuPortGuideView';
+const InfoPullerPage = lazy(() =>
+  import('./components/InfoPullerPage').then((m) => ({ default: m.InfoPullerPage }))
+);
+const IpswManagerPage = lazy(() =>
+  import('./components/IpswManagerPage').then((m) => ({ default: m.IpswManagerPage }))
+);
+const SerialConsolePanel = lazy(() =>
+  import('./components/SerialConsolePanel').then((m) => ({ default: m.SerialConsolePanel }))
+);
+const RepairLogbookView = lazy(() =>
+  import('./components/RepairLogbookView').then((m) => ({ default: m.RepairLogbookView }))
+);
+const DfuPortGuideView = lazy(() =>
+  import('./components/DfuPortGuideView').then((m) => ({ default: m.DfuPortGuideView }))
+);
+const OfflineAiBrainPage = lazy(() =>
+  import('./components/OfflineAiBrainPage').then((m) => ({ default: m.OfflineAiBrainPage }))
+);
 import { EraseConfirmModal } from './components/EraseConfirmModal';
 import { APP_VERSION, AppUpdateModal } from './components/AppUpdateModal';
 import { PermissionGateModal } from './components/PermissionGateModal';
@@ -117,6 +132,7 @@ const VALID_PAGES: readonly WorkbenchPage[] = [
   'ipsw-manager',
   'serial-console',
   'ecid-sessions',
+  'ai-brain',
   'dfu-guide',
 ];
 
@@ -127,6 +143,8 @@ const NAV_EVENT_MAP: Record<string, WorkbenchPage> = {
   ipsw: 'ipsw-manager',
   serial: 'serial-console',
   logbook: 'ecid-sessions',
+  ai: 'ai-brain',
+  'ai-brain': 'ai-brain',
   guide: 'dfu-guide',
   'active-target': 'active-target',
   'info-puller': 'info-puller',
@@ -249,6 +267,8 @@ const EMPTY_INFO_PULL_STATE: InfoPullLiveState = {
 
 export function App() {
   const [activePage, setActivePage] = useState<WorkbenchPage>(() => parsePageFromHash());
+  const [aiBrainSeedAnalysis, setAiBrainSeedAnalysis] = useState<AiBoardAnalysis | null>(null);
+  const [aiBrainSeedLog, setAiBrainSeedLog] = useState<string>('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -497,6 +517,15 @@ export function App() {
   // Sync live status into macOS Tauri Menu Bar Tray
   useEffect(() => {
     if (!IS_DESKTOP_APP) return;
+    const activeFlash = Boolean(
+      isJobRunning && activeJob && (activeJob.mode === 'restore' || activeJob.mode === 'revive')
+    );
+    invokeTauriCommand('set_flash_in_progress', {
+      active: activeFlash,
+      label: activeFlash && activeJob
+        ? `${activeJob.mode === 'restore' ? 'Restore' : 'Revive'} ${activeJob.progressPercent}% (${activeDevice?.modelName ?? activeJob.ecid})`
+        : null,
+    });
     if (isJobRunning && activeJob) {
       const opLabel = activeJob.mode === 'restore' ? 'Restore' : 'Revive';
       invokeTauriCommand('update_tray_status', {
@@ -1191,6 +1220,8 @@ export function App() {
       attemptLogFile?: string;
       failureReason?: string;
       diagnosis?: DfuErrorDiagnosis | null;
+      postRestoreVerification?: PostRestoreVerification | null;
+      aiBoardAnalysis?: AiBoardAnalysis | null;
       startedAt?: string | null;
       updatedAt: string;
       lines: string[];
@@ -1264,6 +1295,18 @@ export function App() {
           failureReason: batch.failureReason ?? (sameJob ? (prev?.failureReason ?? null) : null),
           diagnosis:
             batch.diagnosis !== undefined ? batch.diagnosis : sameJob ? (prev?.diagnosis ?? null) : null,
+          postRestoreVerification:
+            batch.postRestoreVerification !== undefined
+              ? batch.postRestoreVerification
+              : sameJob
+                ? (prev?.postRestoreVerification ?? null)
+                : null,
+          aiBoardAnalysis:
+            batch.aiBoardAnalysis !== undefined
+              ? batch.aiBoardAnalysis
+              : sameJob
+                ? (prev?.aiBoardAnalysis ?? null)
+                : null,
           logs: mergedLogs,
           startedAt: batch.startedAt ?? (sameJob ? (prev?.startedAt ?? batch.updatedAt) : batch.updatedAt),
           updatedAt: batch.updatedAt,
@@ -1333,6 +1376,8 @@ export function App() {
           attemptLogFile: rawJob.attemptLogFile ?? null,
           failureReason: rawJob.failureReason ?? null,
           diagnosis: rawJob.diagnosis ?? null,
+          postRestoreVerification: rawJob.postRestoreVerification ?? null,
+          aiBoardAnalysis: rawJob.aiBoardAnalysis ?? null,
           logs: Array.isArray(rawJob.logs) ? rawJob.logs.map((l) => String(l)).slice(-300) : [],
           startedAt: rawJob.startedAt ?? nowIso,
           updatedAt: rawJob.updatedAt ?? nowIso,
@@ -1377,6 +1422,10 @@ export function App() {
         const failureReason =
           typeof msg.failureReason === 'string' ? msg.failureReason : undefined;
         const diagnosis = (msg.diagnosis as DfuErrorDiagnosis | null | undefined) ?? undefined;
+        const postRestoreVerification =
+          (msg.postRestoreVerification as PostRestoreVerification | null | undefined) ?? undefined;
+        const aiBoardAnalysis =
+          (msg.aiBoardAnalysis as AiBoardAnalysis | null | undefined) ?? undefined;
 
         if (!pendingJobUpdate || pendingJobUpdate.jobId !== jobId) {
           pendingJobUpdate = {
@@ -1398,6 +1447,8 @@ export function App() {
             attemptLogFile,
             failureReason,
             diagnosis,
+            postRestoreVerification,
+            aiBoardAnalysis,
             startedAt,
             updatedAt: ts,
             lines: [line],
@@ -1421,6 +1472,8 @@ export function App() {
           if (attemptLogFile !== undefined) pendingJobUpdate.attemptLogFile = attemptLogFile;
           if (failureReason !== undefined) pendingJobUpdate.failureReason = failureReason;
           if (diagnosis !== undefined) pendingJobUpdate.diagnosis = diagnosis;
+          if (postRestoreVerification !== undefined) pendingJobUpdate.postRestoreVerification = postRestoreVerification;
+          if (aiBoardAnalysis !== undefined) pendingJobUpdate.aiBoardAnalysis = aiBoardAnalysis;
           pendingJobUpdate.updatedAt = ts;
           pendingJobUpdate.lines.push(line);
           if (pendingJobUpdate.lines.length > 300) {
@@ -3061,6 +3114,12 @@ export function App() {
       meta: dbRecords.length > 0 ? String(dbRecords.length) : undefined,
     },
     {
+      id: 'ai-brain',
+      label: 'Offline AI Brain',
+      glassIcon: 'ai-brain',
+      meta: 'LOCAL',
+    },
+    {
       id: 'dfu-guide',
       label: 'DFU Port & Cable Guide',
       glassIcon: 'dfu-guide',
@@ -3250,6 +3309,15 @@ export function App() {
         setAbortConfirmOpen(true);
       }
     };
+    const onQuitBlocked = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ label?: string }>).detail;
+      const lbl = detail?.label ? ` (${detail.label})` : '';
+      showToastRef.current(
+        'error',
+        `Quit blocked while firmware flash is active${lbl}. Wait for completion or click Abort Operation first.`
+      );
+      setActivePage('dfu-restore');
+    };
     const onMenuNavigate = (ev: Event) => {
       const detail = String((ev as CustomEvent<string>).detail ?? '').trim();
       const mapped = NAV_EVENT_MAP[detail];
@@ -3263,12 +3331,14 @@ export function App() {
     window.addEventListener('appledfu:refresh-usb', onMenuRefresh);
     window.addEventListener('appledfu:abort-job', onMenuAbort);
     window.addEventListener('appledfu:navigate', onMenuNavigate);
+    window.addEventListener('appledfu:quit-blocked', onQuitBlocked);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('appledfu:command-palette', onMenuPalette);
       window.removeEventListener('appledfu:refresh-usb', onMenuRefresh);
       window.removeEventListener('appledfu:abort-job', onMenuAbort);
       window.removeEventListener('appledfu:navigate', onMenuNavigate);
+      window.removeEventListener('appledfu:quit-blocked', onQuitBlocked);
     };
   }, []);
 
@@ -4003,6 +4073,13 @@ export function App() {
               />
             )}
 
+            <Suspense
+              fallback={
+                <div className="wb-card p-8 flex items-center justify-center gap-2 text-xs font-mono text-[var(--wb-text-muted)]">
+                  <span>Loading workbench module...</span>
+                </div>
+              }
+            >
             {activePage === 'info-puller' && (
               <InfoPullerPage
                 health={health}
@@ -4051,6 +4128,11 @@ export function App() {
                 onNavigate={setActivePage}
                 preflightNonce={preflightNonce}
                 onOpenServiceReport={handleOpenServiceReport}
+                onOpenAiAnalysis={(analysis, logText) => {
+                  setAiBrainSeedAnalysis(analysis);
+                  if (logText) setAiBrainSeedLog(logText);
+                  setActivePage('ai-brain');
+                }}
               />
             )}
 
@@ -4105,6 +4187,11 @@ export function App() {
                 apiBaseUrl={API_BASE}
                 authToken={authToken}
                 previewMode={previewMode}
+                onSendToAiBrain={(capturedLog) => {
+                  setAiBrainSeedLog(capturedLog);
+                  setAiBrainSeedAnalysis(null);
+                  setActivePage('ai-brain');
+                }}
               />
             )}
 
@@ -4123,12 +4210,26 @@ export function App() {
               />
             )}
 
+            {activePage === 'ai-brain' && (
+              <OfflineAiBrainPage
+                apiBaseUrl={API_BASE}
+                authToken={authToken}
+                activeDevice={activeDevice}
+                restoreJob={activeJob}
+                initialAnalysis={aiBrainSeedAnalysis}
+                initialLogText={aiBrainSeedLog}
+                previewMode={previewMode}
+                onNavigate={setActivePage}
+              />
+            )}
+
             {activePage === 'dfu-guide' && (
               <DfuPortGuideView
                 activeDevice={activeDevice}
                 isDesktopApp={IS_DESKTOP_APP}
               />
             )}
+            </Suspense>
           </div>
         </main>
       </div>

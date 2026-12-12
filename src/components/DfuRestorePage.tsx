@@ -38,6 +38,7 @@ import {
 } from './Icons';
 import { GlassWorkbenchIcon } from './GlassIcons';
 import type {
+  AiBoardAnalysis,
   BridgeHealth,
   ConnectedDevice,
   DfuErrorDiagnosis,
@@ -92,6 +93,7 @@ interface DfuRestorePageProps {
   onNavigate: (page: WorkbenchPage) => void;
   preflightNonce?: number;
   onOpenServiceReport?: (ecid: string) => void;
+  onOpenAiAnalysis?: (analysis: AiBoardAnalysis | null, logText?: string) => void;
 }
 
 type MetronomeProfileId = 'apple_silicon' | 'intel_t2' | 'mac_desktop';
@@ -267,6 +269,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
   onNavigate,
   preflightNonce = 0,
   onOpenServiceReport,
+  onOpenAiAnalysis,
 }) => {
   // Ignore background IPSW download jobs for flash pipeline & live console states
   const restoreJob = useMemo(() => {
@@ -1002,6 +1005,7 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
   };
 
   const [openingReport, setOpeningReport] = useState(false);
+  const [quittingConflicts, setQuittingConflicts] = useState(false);
 
   const handlePrintServiceReport = async () => {
     const dev = displayDevice;
@@ -1051,6 +1055,25 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
       }
     } finally {
       setOpeningReport(false);
+    }
+  };
+
+  const handleQuitConflictingApps = async () => {
+    if (previewMode || quittingConflicts) return;
+    setQuittingConflicts(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+        headers['X-Workbench-Token'] = authToken;
+      }
+      await fetch(`${apiBaseUrl}/api/preflight/quit-conflicts`, {
+        method: 'POST',
+        headers,
+      });
+      await fetchPreflight(true);
+    } finally {
+      setQuittingConflicts(false);
     }
   };
 
@@ -1591,6 +1614,30 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
               </div>
             ) : (
               <>
+                {preflightReport.conflictingApps && preflightReport.conflictingApps.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/45 bg-rose-500/12 px-3 py-2 text-xs text-rose-100">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+                      <span>
+                        Conflicting Apple USB client detected:{' '}
+                        <strong className="font-mono text-white">
+                          {preflightReport.conflictingApps.join(', ')}
+                        </strong>{' '}
+                        — quit before flashing so only one restore engine owns the DFU device.
+                      </span>
+                    </div>
+                    {!previewMode && (
+                      <button
+                        type="button"
+                        disabled={quittingConflicts}
+                        onClick={() => void handleQuitConflictingApps()}
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-400/50 bg-rose-500/25 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500/40 disabled:opacity-50 shrink-0"
+                      >
+                        {quittingConflicts ? 'Closing...' : 'Quit Conflicting App'}
+                      </button>
+                    )}
+                  </div>
+                )}
                 {preflightReport.hubDetected && (
                   <div className="flex items-center gap-2 rounded-lg border border-amber-500/45 bg-amber-500/12 px-3 py-2 text-xs text-amber-200">
                     <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
@@ -2410,6 +2457,42 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
         previewMode={previewMode}
       />
 
+      {/* Post-Restore 15s Passive ioreg Boot Verification Watchdog Result */}
+      {restoreJob?.status === 'completed' && restoreJob.postRestoreVerification && (
+        <section
+          className={`rounded-xl border p-4 space-y-2 ${
+            restoreJob.postRestoreVerification.status === 'verified_boot'
+              ? 'border-emerald-400/45 bg-emerald-500/12'
+              : restoreJob.postRestoreVerification.status === 'recovery_fallback' ||
+                  restoreJob.postRestoreVerification.status === 'dfu_loop'
+                ? 'border-rose-400/45 bg-rose-500/12'
+                : 'border-cyan-400/40 bg-cyan-500/10'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {restoreJob.postRestoreVerification.status === 'verified_boot' ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-300 shrink-0" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 text-amber-300 shrink-0" />
+              )}
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                Post-Restore Boot Watchdog: {restoreJob.postRestoreVerification.label}
+              </h3>
+            </div>
+            <span className="rounded-full border border-white/15 bg-black/30 px-2.5 py-0.5 font-mono text-[10px] text-slate-200">
+              {restoreJob.postRestoreVerification.observedMode
+                ? `Observed: ${restoreJob.postRestoreVerification.observedMode}`
+                : 'Boot Transition Confirmed'}{' '}
+              · {restoreJob.postRestoreVerification.elapsedSeconds.toFixed(1)}s
+            </span>
+          </div>
+          <p className="text-xs text-slate-200/90 leading-relaxed">
+            {restoreJob.postRestoreVerification.detail}
+          </p>
+        </section>
+      )}
+
       {/* Post-Restore Next-Step Technician Card (Explains T2 Wiped-Key Boot Loop & Cmd+Opt+R Steps) */}
       {restoreJob?.status === 'completed' && isT2Profile && restoreJob.mode === 'restore' && (
         <section className="rounded-xl border border-amber-400/45 bg-amber-500/12 p-5 space-y-3">
@@ -2999,6 +3082,96 @@ export const DfuRestorePage: React.FC<DfuRestorePageProps> = ({
           )}
         </div>
       </section>
+
+      {/* Automatic Offline AI Hardware Brain & Schematic Match Card (Auto-Triggered on Restore Failure) */}
+      {restoreJob?.aiBoardAnalysis && (
+        <section className="rounded-xl border border-fuchsia-400/45 bg-gradient-to-br from-fuchsia-950/35 via-slate-950/75 to-cyan-950/25 p-5 space-y-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 rounded-full border border-fuchsia-400/45 bg-fuchsia-500/20 px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-fuchsia-200">
+                  <Cpu className="h-3 w-3" />
+                  <span>Offline AI Brain · {restoreJob.aiBoardAnalysis.confidence}% Confidence</span>
+                </span>
+                {restoreJob.aiBoardAnalysis.deviceSummary.boardNumbers.map((bn) => (
+                  <span
+                    key={bn}
+                    className="rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-200"
+                  >
+                    Board {bn}
+                  </span>
+                ))}
+                {restoreJob.aiBoardAnalysis.schematicMatches.length > 0 && (
+                  <span className="rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                    {restoreJob.aiBoardAnalysis.schematicMatches.length} Schematic Matched
+                  </span>
+                )}
+              </div>
+              <h3 className="text-sm font-bold text-slate-100">
+                {restoreJob.aiBoardAnalysis.primaryFault.title}
+              </h3>
+              <p className="text-xs text-slate-200/90 leading-relaxed">
+                {restoreJob.aiBoardAnalysis.primaryFault.rootCause}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (onOpenAiAnalysis) {
+                  onOpenAiAnalysis(
+                    restoreJob.aiBoardAnalysis ?? null,
+                    restoreJob.logs?.join('\n') ?? ''
+                  );
+                } else {
+                  onNavigate('ai-brain');
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-400/50 bg-fuchsia-500/25 px-3 py-1.5 text-xs font-semibold text-white hover:bg-fuchsia-500/35 shrink-0"
+            >
+              <span>Open Full AI &amp; Schematic Report</span>
+            </button>
+          </div>
+
+          {restoreJob.aiBoardAnalysis.schematicMatches.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-400/30 bg-black/30 px-3 py-2 text-[11px]">
+              <span className="font-mono font-bold text-amber-200">Pulled Schematic:</span>
+              <span className="font-mono text-slate-100">
+                {restoreJob.aiBoardAnalysis.schematicMatches[0].filename}
+              </span>
+              {restoreJob.aiBoardAnalysis.schematicMatches[0].pages.slice(0, 3).map((pg) => (
+                <a
+                  key={pg.page}
+                  href={`${apiBaseUrl}/api/ai/schematics/file/${encodeURIComponent(
+                    restoreJob.aiBoardAnalysis!.schematicMatches[0].filename
+                  )}${authToken ? `?token=${encodeURIComponent(authToken)}` : ''}#page=${pg.page}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="rounded border border-cyan-400/40 bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                >
+                  Open Page {pg.page} ({pg.matchedComponents.slice(0, 2).join(', ') || pg.matchedNets.slice(0, 2).join(', ') || 'Area'})
+                </a>
+              ))}
+            </div>
+          )}
+
+          {restoreJob.aiBoardAnalysis.railMeasurements.length > 0 && (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {restoreJob.aiBoardAnalysis.railMeasurements.slice(0, 3).map((r) => (
+                <div
+                  key={r.rail}
+                  className="rounded-lg border border-white/10 bg-black/30 px-3 py-2 text-[11px]"
+                >
+                  <div className="font-mono font-bold text-emerald-300">{r.rail}</div>
+                  <div className="font-mono text-[10px] text-slate-200">
+                    {r.nominalVoltage} · Diode {r.diodeModeRef}
+                  </div>
+                  <div className="font-mono text-[10px] text-fuchsia-200">{r.componentRef}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Integrated Apple DFU Error Diagnostics & Triage Decoder */}
       <DfuErrorDiagnosticsPanel
